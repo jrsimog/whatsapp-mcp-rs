@@ -711,3 +711,333 @@ async fn occupied_port_falls_back_to_ephemeral_and_updates_api_url_discovery() {
         DEFAULT_API_URL
     );
 }
+
+fn parse_mcp_http_json(bytes: &[u8]) -> serde_json::Value {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return val;
+    }
+    for line in trimmed.lines() {
+        if let Some(rest) = line.strip_prefix("data:")
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest.trim())
+        {
+            return val;
+        }
+    }
+    panic!("unexpected MCP HTTP payload: {text}");
+}
+
+async fn mcp_http_open_session(app: &axum::Router, token: &str) -> String {
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test-http", "version": "1.0"}
+        }
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", format!("Bearer {token}"))
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(Body::from(init_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let session_id = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("missing mcp-session-id header")
+        .to_string();
+
+    let initialized_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let notif_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", format!("Bearer {token}"))
+                .header("mcp-session-id", &session_id)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(Body::from(initialized_notif.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(notif_resp.status().is_success());
+    session_id
+}
+
+#[tokio::test]
+async fn streamable_http_mcp_shares_pending_confirm_store_across_sessions() {
+    use whatsapp_mcp_rs::domain::models::DraftConfirmation;
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("messages.db")).unwrap();
+    let mock = Arc::new(MockGateway::default());
+    let policy = SecurityPolicy::new(false, Some("15550002222"))
+        .unwrap()
+        .with_confirm_send(true)
+        .with_store_dir(Some(dir.path()));
+
+    let app = build_router_full(
+        mock.clone(),
+        Arc::new(PairingHub::new()),
+        Some("secret-tok".to_string()),
+        policy,
+        Some(store),
+        None,
+        ToolsetsFilter::all(),
+        dir.path().to_path_buf(),
+        true,
+    );
+
+    // Session 1 stages send_message -> returns confirm_token without sending yet
+    let s1 = mcp_http_open_session(&app, "secret-tok").await;
+    let stage_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "send_message",
+            "arguments": {
+                "recipient": "15550002222",
+                "message": "Hola via HTTP MCP"
+            }
+        }
+    });
+    let stage_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer secret-tok")
+                .header("mcp-session-id", &s1)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(Body::from(stage_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stage_resp.status(), StatusCode::OK);
+    let stage_body = to_bytes(stage_resp.into_body(), 32 * 1024).await.unwrap();
+    let stage_json = parse_mcp_http_json(&stage_body);
+    let draft_text = stage_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("missing staged draft text");
+    let draft: DraftConfirmation = serde_json::from_str(draft_text).unwrap();
+    assert_eq!(draft.status, "confirmation_required");
+    assert!(mock.calls.lock().unwrap().is_empty());
+
+    // Session 2 confirms the token created in Session 1 -> succeeds and dispatches once
+    let s2 = mcp_http_open_session(&app, "secret-tok").await;
+    assert_ne!(s1, s2);
+    let confirm_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "confirm_send",
+            "arguments": {
+                "confirm_token": draft.confirm_token
+            }
+        }
+    });
+    let confirm_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer secret-tok")
+                .header("mcp-session-id", &s2)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(Body::from(confirm_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirm_resp.status(), StatusCode::OK);
+    let confirm_body = to_bytes(confirm_resp.into_body(), 32 * 1024).await.unwrap();
+    let confirm_text = String::from_utf8_lossy(&confirm_body);
+    assert!(
+        confirm_text.contains("id-text-1"),
+        "expected confirmed send result, got: {confirm_text}"
+    );
+    assert_eq!(mock.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn http_routes_audit_mutations_dedup_internal_header_and_enforce_lid_allowlist() {
+    use whatsapp_mcp_rs::domain::security::INTERNAL_AUDITED_HEADER;
+    use whatsapp_mcp_rs::domain::telemetry::{AuditEntry, AuditLogger};
+
+    let dir = TempDir::new().unwrap();
+    let store_dir = dir.path().join("store");
+    let store = SqliteMessageStore::open(&store_dir.join("messages.db")).unwrap();
+    store
+        .upsert_lid_mapping("100000000000001@lid", "15550002222@s.whatsapp.net")
+        .unwrap();
+
+    let audit = Arc::new(AuditLogger::new(&store_dir).unwrap());
+    let policy = SecurityPolicy::new(false, Some("15550002222"))
+        .unwrap()
+        .with_allowed_chats(Some("15550002222"))
+        .unwrap()
+        .with_store_dir(Some(&store_dir));
+
+    let app = build_router_full(
+        Arc::new(MockGateway::default()),
+        Arc::new(PairingHub::new()),
+        Some("secret-tok".to_string()),
+        policy,
+        Some(store),
+        Some(audit.clone()),
+        ToolsetsFilter::all(),
+        store_dir.clone(),
+        false,
+    );
+
+    // Direct /api/react and /api/delete on mapped @lid succeed and log to audit.jsonl
+    for (uri, body) in [
+        (
+            "/api/react",
+            json!({"chat_jid": "100000000000001@lid", "message_id": "m1", "emoji": "👍"}),
+        ),
+        (
+            "/api/delete",
+            json!({"chat_jid": "100000000000001@lid", "message_id": "m1"}),
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected OK on {uri}");
+    }
+
+    // Internal x-wa-mcp-audited header suppresses duplicate http-api audit entry
+    let dedup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/send")
+                .header("authorization", "Bearer secret-tok")
+                .header(INTERNAL_AUDITED_HEADER, "1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"recipient": "15550002222", "message": "Auditado por MCP"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dedup_resp.status(), StatusCode::OK);
+
+    // Disallowed chats are rejected on /api/download, /api/fetch-history, and /api/forward
+    for (uri, body) in [
+        (
+            "/api/download",
+            json!({"message_id": "m9", "chat_jid": "15550009999@s.whatsapp.net", "transcribe": false}),
+        ),
+        (
+            "/api/fetch-history",
+            json!({"chat_jid": "15550009999@s.whatsapp.net", "count": 10}),
+        ),
+        (
+            "/api/forward",
+            json!({
+                "source_chat_jid": "15550009999@s.whatsapp.net",
+                "message_id": "m9",
+                "target_recipient": "15550002222"
+            }),
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", "Bearer secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 on disallowed chat for {uri}"
+        );
+    }
+
+    // Allowed @lid on /api/download succeeds
+    let ok_dl = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/download")
+                .header("authorization", "Bearer secret-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"message_id": "m1", "chat_jid": "100000000000001@lid", "transcribe": false})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_dl.status(), StatusCode::OK);
+
+    // Verify audit.jsonl contains react_message, delete_message, and the 2 failed mutations (fetch_history, forward_message),
+    // and ZERO entries for the x-wa-mcp-audited /api/send call!
+    let raw_audit = std::fs::read_to_string(audit.path()).unwrap();
+    let entries: Vec<AuditEntry> = raw_audit
+        .lines()
+        .map(|l| serde_json::from_str::<AuditEntry>(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0].tool, "react_message");
+    assert_eq!(entries[0].outcome, "ok");
+    assert_eq!(entries[1].tool, "delete_message");
+    assert_eq!(entries[1].outcome, "ok");
+    assert_eq!(entries[2].tool, "fetch_history");
+    assert_eq!(entries[2].outcome, "error");
+    assert_eq!(entries[3].tool, "forward_message");
+    assert_eq!(entries[3].outcome, "error");
+    assert!(!entries.iter().any(|e| e.tool == "send_message"));
+}

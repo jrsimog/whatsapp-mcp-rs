@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -647,6 +647,45 @@ impl SqliteMessageStore {
         Ok(resolved.unwrap_or_else(|| jid.trim().to_string()))
     }
 
+    /// Returns all known equivalent JIDs (`@lid` and `@s.whatsapp.net`) for `raw_jid` using `lid_mappings`.
+    pub fn resolve_jid_equivalents(&self, raw_jid: &str) -> Vec<String> {
+        let trimmed = raw_jid.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut seeds = BTreeSet::new();
+        seeds.insert(trimmed.to_string());
+        if let Ok(norm) = normalize_recipient(trimmed) {
+            seeds.insert(norm);
+        }
+
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let current: Vec<String> = seeds.iter().cloned().collect();
+        for item in current {
+            if let Ok(mut stmt) =
+                conn.prepare_cached("SELECT pn_jid FROM lid_mappings WHERE lid = ?1")
+                && let Ok(rows) = stmt.query_map([&item], |r| r.get::<_, String>(0))
+            {
+                for pn in rows.flatten() {
+                    if !pn.trim().is_empty() {
+                        seeds.insert(pn);
+                    }
+                }
+            }
+            if let Ok(mut stmt) =
+                conn.prepare_cached("SELECT lid FROM lid_mappings WHERE pn_jid = ?1")
+                && let Ok(rows) = stmt.query_map([&item], |r| r.get::<_, String>(0))
+            {
+                for lid in rows.flatten() {
+                    if !lid.trim().is_empty() {
+                        seeds.insert(lid);
+                    }
+                }
+            }
+        }
+        seeds.into_iter().collect()
+    }
+
     pub fn upsert_reaction(
         &self,
         chat_jid: &str,
@@ -656,13 +695,46 @@ impl SqliteMessageStore {
         timestamp: DateTime<Utc>,
     ) -> AppResult<()> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let chat_variants = expand_single_jid(&conn, chat_jid)?;
+        let sender_variants = expand_single_jid(&conn, sender)?;
+        if chat_variants.is_empty() || sender_variants.is_empty() {
+            return Ok(());
+        }
+
         let emoji_trim = emoji.trim();
         if emoji_trim.is_empty() {
-            conn.execute(
-                "DELETE FROM reactions WHERE message_id = ?1 AND chat_jid = ?2 AND sender = ?3",
-                params![message_id.trim(), chat_jid.trim(), sender.trim()],
-            )?;
+            let chat_ph = vec!["?"; chat_variants.len()].join(", ");
+            let sender_ph = vec!["?"; sender_variants.len()].join(", ");
+            let sql = format!(
+                "DELETE FROM reactions WHERE message_id = ? AND chat_jid IN ({chat_ph}) AND sender IN ({sender_ph})"
+            );
+            let mut params_vec =
+                Vec::with_capacity(1 + chat_variants.len() + sender_variants.len());
+            params_vec.push(Value::Text(message_id.trim().to_string()));
+            for c in chat_variants {
+                params_vec.push(Value::Text(c));
+            }
+            for s in sender_variants {
+                params_vec.push(Value::Text(s));
+            }
+            conn.execute(&sql, params_from_iter(params_vec))?;
         } else {
+            let chat_ph = vec!["?"; chat_variants.len()].join(", ");
+            let find_chat_sql = format!(
+                "SELECT chat_jid FROM messages WHERE id = ? AND chat_jid IN ({chat_ph}) LIMIT 1"
+            );
+            let mut lookup_params = Vec::with_capacity(1 + chat_variants.len());
+            lookup_params.push(Value::Text(message_id.trim().to_string()));
+            for c in &chat_variants {
+                lookup_params.push(Value::Text(c.clone()));
+            }
+            let canonical_chat: String = conn
+                .query_row(&find_chat_sql, params_from_iter(lookup_params), |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .unwrap_or_else(|| chat_jid.trim().to_string());
+
             conn.execute(
                 r#"
                 INSERT INTO reactions (message_id, chat_jid, sender, emoji, timestamp)
@@ -673,7 +745,7 @@ impl SqliteMessageStore {
                 "#,
                 params![
                     message_id.trim(),
-                    chat_jid.trim(),
+                    canonical_chat,
                     sender.trim(),
                     emoji_trim,
                     timestamp.timestamp()
@@ -689,16 +761,27 @@ impl SqliteMessageStore {
         message_id: &str,
     ) -> AppResult<Vec<ReactionRecord>> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
-        let mut stmt = conn.prepare_cached(
+        let chat_variants = expand_single_jid(&conn, chat_jid)?;
+        if chat_variants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chat_ph = vec!["?"; chat_variants.len()].join(", ");
+        let sql = format!(
             r#"
             SELECT COALESCE(lm.pn_jid, r.sender), r.emoji, r.timestamp
             FROM reactions r
             LEFT JOIN lid_mappings lm ON r.sender = lm.lid
-            WHERE r.chat_jid = ?1 AND r.message_id = ?2
+            WHERE r.message_id = ? AND r.chat_jid IN ({chat_ph})
             ORDER BY r.timestamp ASC
-            "#,
-        )?;
-        let rows = stmt.query_map(params![chat_jid.trim(), message_id.trim()], |row| {
+            "#
+        );
+        let mut params_vec = Vec::with_capacity(1 + chat_variants.len());
+        params_vec.push(Value::Text(message_id.trim().to_string()));
+        for c in chat_variants {
+            params_vec.push(Value::Text(c));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params_vec), |row| {
             let ts: i64 = row.get(2)?;
             Ok(ReactionRecord {
                 sender: row.get(0)?,
@@ -716,20 +799,36 @@ impl SqliteMessageStore {
         new_content: &str,
     ) -> AppResult<()> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
-        conn.execute(
+        let chat_variants = expand_single_jid(&conn, chat_jid)?;
+        if chat_variants.is_empty() {
+            return Ok(());
+        }
+        let chat_ph = vec!["?"; chat_variants.len()].join(", ");
+        let sql = format!(
             r#"
             UPDATE messages
-            SET content = ?1, is_edited = 1
-            WHERE id = ?2 AND chat_jid = ?3
-            "#,
-            params![new_content, message_id.trim(), chat_jid.trim()],
-        )?;
+            SET content = ?, is_edited = 1
+            WHERE id = ? AND chat_jid IN ({chat_ph})
+            "#
+        );
+        let mut params_vec = Vec::with_capacity(2 + chat_variants.len());
+        params_vec.push(Value::Text(new_content.to_string()));
+        params_vec.push(Value::Text(message_id.trim().to_string()));
+        for c in chat_variants {
+            params_vec.push(Value::Text(c));
+        }
+        conn.execute(&sql, params_from_iter(params_vec))?;
         Ok(())
     }
 
     pub fn mark_message_deleted(&self, chat_jid: &str, message_id: &str) -> AppResult<()> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
-        conn.execute(
+        let chat_variants = expand_single_jid(&conn, chat_jid)?;
+        if chat_variants.is_empty() {
+            return Ok(());
+        }
+        let chat_ph = vec!["?"; chat_variants.len()].join(", ");
+        let sql = format!(
             r#"
             UPDATE messages
             SET content = '',
@@ -743,10 +842,15 @@ impl SqliteMessageStore {
                 file_sha256 = NULL,
                 file_enc_sha256 = NULL,
                 file_length = NULL
-            WHERE id = ?1 AND chat_jid = ?2
-            "#,
-            params![message_id.trim(), chat_jid.trim()],
-        )?;
+            WHERE id = ? AND chat_jid IN ({chat_ph})
+            "#
+        );
+        let mut params_vec = Vec::with_capacity(1 + chat_variants.len());
+        params_vec.push(Value::Text(message_id.trim().to_string()));
+        for c in chat_variants {
+            params_vec.push(Value::Text(c));
+        }
+        conn.execute(&sql, params_from_iter(params_vec))?;
         Ok(())
     }
 
@@ -904,6 +1008,18 @@ impl SqliteMessageStore {
         let mut wheres = Vec::new();
         let mut params_vec: Vec<Value> = Vec::new();
 
+        if let Some(ref allowed) = query.allowed_chats {
+            let expanded = expand_allowed_jids(&conn, allowed)?;
+            if expanded.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders = vec!["?"; expanded.len()].join(", ");
+            wheres.push(format!("m.chat_jid IN ({placeholders})"));
+            for jid in expanded {
+                params_vec.push(Value::Text(jid));
+            }
+        }
+
         if let Some(ref text_query) = query.query {
             let trimmed = text_query.trim();
             if !trimmed.is_empty() {
@@ -981,6 +1097,28 @@ impl SqliteMessageStore {
         sort_by: ChatSortBy,
         include_broadcasts: bool,
     ) -> AppResult<Vec<ChatSummary>> {
+        self.list_chats_scoped(
+            query,
+            limit,
+            page,
+            include_last_message,
+            sort_by,
+            include_broadcasts,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_chats_scoped(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+        page: usize,
+        include_last_message: bool,
+        sort_by: ChatSortBy,
+        include_broadcasts: bool,
+        allowed_chats: Option<&HashSet<String>>,
+    ) -> AppResult<Vec<ChatSummary>> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
         let limit = limit.clamp(1, 200) as i64;
         let offset = (page.saturating_mul(limit as usize)) as i64;
@@ -1025,6 +1163,18 @@ impl SqliteMessageStore {
 
         let mut wheres = Vec::new();
         let mut params_vec: Vec<Value> = Vec::new();
+
+        if let Some(allowed) = allowed_chats {
+            let expanded = expand_allowed_jids(&conn, allowed)?;
+            if expanded.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders = vec!["?"; expanded.len()].join(", ");
+            wheres.push(format!("c.jid IN ({placeholders})"));
+            for jid in expanded {
+                params_vec.push(Value::Text(jid));
+            }
+        }
 
         if !include_broadcasts {
             wheres.push("c.jid <> 'status@broadcast' AND c.jid NOT LIKE '%@broadcast'".to_string());
@@ -1088,7 +1238,7 @@ impl SqliteMessageStore {
                 LIMIT 1
             )
             LEFT JOIN lid_mappings lm_s ON lm.sender = lm_s.lid
-            WHERE c.jid = ?1 OR lidm.pn_jid = ?1
+            WHERE c.jid = ?1 OR lidm.pn_jid = ?1 OR c.jid IN (SELECT pn_jid FROM lid_mappings WHERE lid = ?1)
             LIMIT 1
             "#
         );
@@ -1147,10 +1297,44 @@ impl SqliteMessageStore {
         limit: usize,
         page: usize,
     ) -> AppResult<Vec<ChatSummary>> {
+        self.get_contact_chats_scoped(jid, limit, page, None)
+    }
+
+    pub fn get_contact_chats_scoped(
+        &self,
+        jid: &str,
+        limit: usize,
+        page: usize,
+        allowed_chats: Option<&HashSet<String>>,
+    ) -> AppResult<Vec<ChatSummary>> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
         let limit = limit.clamp(1, 200) as i64;
         let offset = (page.saturating_mul(limit as usize)) as i64;
         let target = jid.trim();
+
+        let mut params_vec: Vec<Value> = vec![
+            Value::Text(target.to_string()),
+            Value::Text(target.to_string()),
+            Value::Text(target.to_string()),
+            Value::Text(target.to_string()),
+        ];
+
+        let scope_clause = if let Some(allowed) = allowed_chats {
+            let expanded = expand_allowed_jids(&conn, allowed)?;
+            if expanded.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders = vec!["?"; expanded.len()].join(", ");
+            for item in expanded {
+                params_vec.push(Value::Text(item));
+            }
+            format!(" AND c.jid IN ({placeholders})")
+        } else {
+            String::new()
+        };
+
+        params_vec.push(Value::Integer(limit));
+        params_vec.push(Value::Integer(offset));
 
         let sql = format!(
             r#"
@@ -1177,31 +1361,44 @@ impl SqliteMessageStore {
                 LIMIT 1
             )
             LEFT JOIN lid_mappings lm_s ON lm.sender = lm_s.lid
-            WHERE c.jid = ?1 OR lidm.pn_jid = ?1 OR m.sender = ?1 OR ms.pn_jid = ?1
+            WHERE (c.jid = ? OR lidm.pn_jid = ? OR m.sender = ? OR ms.pn_jid = ?){scope_clause}
             ORDER BY COALESCE(sort_ts, 0) DESC
-            LIMIT ?2 OFFSET ?3
+            LIMIT ? OFFSET ?
             "#
         );
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![target, limit, offset], map_chat_row)?;
+        let rows = stmt.query_map(params_from_iter(params_vec), map_chat_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
     }
 
     pub fn get_last_interaction(&self, jid: &str) -> AppResult<Option<MessageRecord>> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
-        let target = jid.trim();
-
+        let variants = expand_single_jid(&conn, jid)?;
+        if variants.is_empty() {
+            return Ok(None);
+        }
+        let ph = vec!["?"; variants.len()].join(", ");
         let sql = format!(
             r#"
             {BASE_MESSAGE_SELECT}
-            WHERE m.sender = ?1 OR m.chat_jid = ?1 OR lm_sender.pn_jid = ?1 OR lm_chat.pn_jid = ?1
+            WHERE m.sender IN ({ph}) OR m.chat_jid IN ({ph})
             ORDER BY m.timestamp DESC
             LIMIT 1
             "#
         );
 
-        let mut msg = conn.query_row(&sql, [target], map_message_row).optional()?;
+        let mut params_vec = Vec::with_capacity(variants.len() * 2);
+        for v in &variants {
+            params_vec.push(Value::Text(v.clone()));
+        }
+        for v in variants {
+            params_vec.push(Value::Text(v));
+        }
+
+        let mut msg = conn
+            .query_row(&sql, params_from_iter(params_vec), map_message_row)
+            .optional()?;
         if let Some(ref mut m) = msg {
             let slice = std::slice::from_mut(m);
             attach_reactions(&conn, slice)?;
@@ -1215,17 +1412,60 @@ impl SqliteMessageStore {
         before: usize,
         after: usize,
     ) -> AppResult<MessageContext> {
+        self.get_message_context_scoped(message_id, before, after, None, None)
+    }
+
+    pub fn get_message_context_scoped(
+        &self,
+        message_id: &str,
+        before: usize,
+        after: usize,
+        chat_jid: Option<&str>,
+        allowed_chats: Option<&HashSet<String>>,
+    ) -> AppResult<MessageContext> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let mut wheres = vec!["m.id = ?".to_string()];
+        let mut params_vec = vec![Value::Text(message_id.trim().to_string())];
+
+        if let Some(cj) = chat_jid.map(str::trim).filter(|s| !s.is_empty()) {
+            let chat_variants = expand_single_jid(&conn, cj)?;
+            if chat_variants.is_empty() {
+                return Err(AppError::NotFound(format!(
+                    "message '{message_id}' not found"
+                )));
+            }
+            let ph = vec!["?"; chat_variants.len()].join(", ");
+            wheres.push(format!("m.chat_jid IN ({ph})"));
+            for v in chat_variants {
+                params_vec.push(Value::Text(v));
+            }
+        }
+
+        if let Some(allowed) = allowed_chats {
+            let expanded = expand_allowed_jids(&conn, allowed)?;
+            if expanded.is_empty() {
+                return Err(AppError::Validation(format!(
+                    "message '{message_id}' is not in the configured --allow-chats allowlist"
+                )));
+            }
+            let ph = vec!["?"; expanded.len()].join(", ");
+            wheres.push(format!("m.chat_jid IN ({ph})"));
+            for v in expanded {
+                params_vec.push(Value::Text(v));
+            }
+        }
+
         let target_sql = format!(
             r#"
             {BASE_MESSAGE_SELECT}
-            WHERE m.id = ?1
+            WHERE {}
             LIMIT 1
-            "#
+            "#,
+            wheres.join(" AND ")
         );
 
         let mut target = conn
-            .query_row(&target_sql, [message_id.trim()], map_message_row)
+            .query_row(&target_sql, params_from_iter(params_vec), map_message_row)
             .optional()?
             .ok_or_else(|| AppError::NotFound(format!("message '{message_id}' not found")))?;
 
@@ -1291,20 +1531,26 @@ impl SqliteMessageStore {
         chat_jid: &str,
     ) -> AppResult<Option<MessageRecord>> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let chat_variants = expand_single_jid(&conn, chat_jid)?;
+        if chat_variants.is_empty() {
+            return Ok(None);
+        }
+        let ph = vec!["?"; chat_variants.len()].join(", ");
         let sql = format!(
             r#"
             {BASE_MESSAGE_SELECT}
-            WHERE m.id = ?1 AND (m.chat_jid = ?2 OR lm_chat.pn_jid = ?2)
+            WHERE m.id = ? AND m.chat_jid IN ({ph})
             LIMIT 1
             "#
         );
+        let mut params_vec = Vec::with_capacity(1 + chat_variants.len());
+        params_vec.push(Value::Text(message_id.trim().to_string()));
+        for c in chat_variants {
+            params_vec.push(Value::Text(c));
+        }
 
         let mut msg = conn
-            .query_row(
-                &sql,
-                params![message_id.trim(), chat_jid.trim()],
-                map_message_row,
-            )
+            .query_row(&sql, params_from_iter(params_vec), map_message_row)
             .optional()?;
         if let Some(ref mut m) = msg {
             attach_reactions(&conn, std::slice::from_mut(m))?;
@@ -1315,18 +1561,82 @@ impl SqliteMessageStore {
     /// Returns the oldest persisted message in `chat_jid`, used for on-demand history backfill.
     pub fn get_oldest_message_in_chat(&self, chat_jid: &str) -> AppResult<Option<MessageRecord>> {
         let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let chat_variants = expand_single_jid(&conn, chat_jid)?;
+        if chat_variants.is_empty() {
+            return Ok(None);
+        }
+        let ph = vec!["?"; chat_variants.len()].join(", ");
         let sql = format!(
             r#"
             {BASE_MESSAGE_SELECT}
-            WHERE m.chat_jid = ?1 OR lm_chat.pn_jid = ?1
+            WHERE m.chat_jid IN ({ph})
             ORDER BY m.timestamp ASC, m.id ASC
             LIMIT 1
             "#
         );
-        conn.query_row(&sql, [chat_jid.trim()], map_message_row)
+        conn.query_row(&sql, params_from_iter(chat_variants), map_message_row)
             .optional()
             .map_err(AppError::from)
     }
+}
+
+fn expand_single_jid(conn: &Connection, raw_jid: &str) -> AppResult<Vec<String>> {
+    let trimmed = raw_jid.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut set = HashSet::with_capacity(1);
+    set.insert(trimmed.to_string());
+    expand_allowed_jids(conn, &set)
+}
+
+fn expand_allowed_jids(conn: &Connection, allowed: &HashSet<String>) -> AppResult<Vec<String>> {
+    if allowed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut expanded = BTreeSet::new();
+    for raw in allowed {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            expanded.insert(trimmed.to_string());
+            if let Ok(norm) = normalize_recipient(trimmed) {
+                expanded.insert(norm);
+            }
+        }
+    }
+    if expanded.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let seeds: Vec<String> = expanded.iter().cloned().collect();
+    let placeholders = vec!["?"; seeds.len()].join(", ");
+
+    let sql_lid = format!("SELECT lid FROM lid_mappings WHERE pn_jid IN ({placeholders})");
+    {
+        let mut stmt = conn.prepare(&sql_lid)?;
+        let rows = stmt.query_map(params_from_iter(seeds.iter()), |r| r.get::<_, String>(0))?;
+        for lid in rows {
+            let lid = lid?;
+            if !lid.trim().is_empty() {
+                expanded.insert(lid);
+            }
+        }
+    }
+
+    let sql_pn = format!("SELECT pn_jid FROM lid_mappings WHERE lid IN ({placeholders})");
+    {
+        let mut stmt = conn.prepare(&sql_pn)?;
+        let rows = stmt.query_map(params_from_iter(seeds.iter()), |r| r.get::<_, String>(0))?;
+        for pn in rows {
+            let pn = pn?;
+            if !pn.trim().is_empty() {
+                expanded.insert(pn);
+            }
+        }
+    }
+
+    Ok(expanded.into_iter().collect())
 }
 
 fn attach_reactions(conn: &Connection, records: &mut [MessageRecord]) -> AppResult<()> {

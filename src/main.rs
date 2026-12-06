@@ -18,8 +18,8 @@ use whatsapp_mcp_rs::daemon::http_api::build_router_full;
 use whatsapp_mcp_rs::domain::pairing::PairingHub;
 use whatsapp_mcp_rs::domain::security::{
     SecurityPolicy, api_token_path, api_url_path, load_existing_api_token,
-    load_or_create_api_token, read_active_api_url, remove_active_api_url, resolve_api_url,
-    write_active_api_url,
+    load_or_create_api_token, read_active_api_url, remove_active_api_url_if_matches,
+    resolve_api_url, write_active_api_url,
 };
 use whatsapp_mcp_rs::domain::telemetry::{AuditLogger, UsageSummary};
 use whatsapp_mcp_rs::mcp::server::WhatsAppMcpServer;
@@ -467,7 +467,7 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     let serve_result = server.await;
     let _ = shutdown_tx.send(true);
     let _ = supervisor_handle.await;
-    remove_active_api_url(&opts.store_dir);
+    remove_active_api_url_if_matches(&opts.store_dir, &actual_url);
 
     serve_result.context("HTTP control server failed")?;
     Ok(())
@@ -506,8 +506,9 @@ async fn run_mcp(opts: McpOptions) -> anyhow::Result<()> {
     }
 
     let audit = AuditLogger::new(&opts.store_dir).ok().map(Arc::new);
-    let gateway: Arc<dyn WhatsAppGateway> =
-        Arc::new(HttpWhatsAppGateway::new(resolved_url.clone(), token));
+    let gateway: Arc<dyn WhatsAppGateway> = Arc::new(
+        HttpWhatsAppGateway::new(resolved_url.clone(), token).with_caller_audit(audit.is_some()),
+    );
     let server = WhatsAppMcpServer::new_with_options(
         store,
         gateway,

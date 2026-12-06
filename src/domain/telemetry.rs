@@ -204,7 +204,7 @@ pub fn collect_process_stats(store_dir: &Path) -> SystemResourceSnapshot {
         messages_wal_bytes: file_len(&store_dir.join("messages.db-wal")),
         session_db_bytes: file_len(&store_dir.join("session.db")),
         audit_log_bytes: file_len(&store_dir.join("audit.jsonl")),
-        media_dir_bytes: dir_bytes_shallow(&store_dir.join("media")),
+        media_dir_bytes: dir_bytes_recursive(&store_dir.join("media"), 4),
         ..Default::default()
     };
 
@@ -259,16 +259,27 @@ fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-fn dir_bytes_shallow(path: &Path) -> u64 {
+fn dir_bytes_recursive(path: &Path, max_depth: usize) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
     };
-    entries
-        .flatten()
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if ft.is_dir() && max_depth > 0 {
+            total = total.saturating_add(dir_bytes_recursive(&entry_path, max_depth - 1));
+        }
+    }
+    total
 }
 
 /// Computes percentile from a sorted slice (`p` in `0.0..=1.0`).
@@ -318,8 +329,17 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
+        let nested_media_dir = store.join("media").join("15550002222_s.whatsapp.net");
+        std::fs::create_dir_all(&nested_media_dir).unwrap();
+        let media_file = nested_media_dir.join("m1_doc.pdf");
+        std::fs::write(&media_file, b"%PDF-1.4 sample payload").unwrap();
+
         let stats = collect_process_stats(&store);
         assert!(stats.audit_log_bytes > 0);
+        assert_eq!(
+            stats.media_dir_bytes,
+            b"%PDF-1.4 sample payload".len() as u64
+        );
         assert!(stats.pid.is_some());
     }
 }

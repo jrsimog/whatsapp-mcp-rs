@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::domain::qr::render_svg_qr;
+use crate::domain::security::constant_time_eq;
 use crate::error::AppResult;
 
 /// Real-time state pushed to the single-socket browser pairing window.
@@ -115,7 +116,13 @@ impl PairingHub {
             return Err(PairingTokenError::AlreadyCompleted);
         }
         match guard.token.as_deref() {
-            Some(expected) if !token.is_empty() && expected == token => Ok(()),
+            Some(expected)
+                if !expected.is_empty()
+                    && !token.is_empty()
+                    && constant_time_eq(expected, token) =>
+            {
+                Ok(())
+            }
             _ => Err(PairingTokenError::InvalidToken),
         }
     }

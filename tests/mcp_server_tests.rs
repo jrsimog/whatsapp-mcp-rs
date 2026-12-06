@@ -651,3 +651,256 @@ async fn mcp_tool_invocations_read_sqlite_and_run_all_actions() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn allow_chats_with_lid_mapping_paginates_and_validates_reads_and_writes() {
+    use chrono::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let store_dir = dir.path().join("store");
+    let store = SqliteMessageStore::open(&store_dir.join("messages.db")).unwrap();
+
+    let allowed_pn = "15550002222@s.whatsapp.net";
+    let allowed_lid = "100000000000001@lid";
+    store.upsert_lid_mapping(allowed_lid, allowed_pn).unwrap();
+
+    // Oldest allowed message stored under @lid
+    store
+        .upsert_message(&UpsertMessage {
+            id: "m-lid-allowed".to_string(),
+            chat_jid: allowed_lid.to_string(),
+            chat_name: Some("Alice LID".to_string()),
+            sender: allowed_lid.to_string(),
+            content: "Proyecto aprobado".to_string(),
+            timestamp: Utc::now() - Duration::seconds(500),
+            is_from_me: false,
+            media_type: None,
+            filename: None,
+            mime_type: None,
+            quoted_message_id: None,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: None,
+            media_url: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+        })
+        .unwrap();
+
+    // 24 newer disallowed chats that would fill page 0 if filtering happened after SQL LIMIT
+    for i in 1..=24 {
+        let jid = format!("15550004{:03}@s.whatsapp.net", i);
+        store
+            .upsert_message(&UpsertMessage {
+                id: format!("m-blocked-{i}"),
+                chat_jid: jid.clone(),
+                chat_name: Some(format!("Contact {i}")),
+                sender: jid,
+                content: "Mensaje no autorizado".to_string(),
+                timestamp: Utc::now() - Duration::seconds(i),
+                is_from_me: false,
+                media_type: None,
+                filename: None,
+                mime_type: None,
+                quoted_message_id: None,
+                is_edited: false,
+                is_deleted: false,
+                is_forwarded: false,
+                direct_path: None,
+                media_url: None,
+                media_key: None,
+                file_sha256: None,
+                file_enc_sha256: None,
+                file_length: None,
+            })
+            .unwrap();
+    }
+
+    let policy = SecurityPolicy::new(false, Some("15550002222"))
+        .unwrap()
+        .with_allowed_chats(Some("15550002222"))
+        .unwrap()
+        .with_store_dir(Some(&store_dir));
+
+    let server = WhatsAppMcpServer::new_with_options(
+        store,
+        Arc::new(TestGateway),
+        policy,
+        ToolsetsFilter::all(),
+        None,
+        "mcp-stdio".to_string(),
+        store_dir,
+    );
+
+    let chats = server
+        .list_chats(Parameters(ListChatsArgs {
+            query: None,
+            limit: Some(5),
+            page: Some(0),
+            include_last_message: Some(true),
+            sort_by: Some("last_active".to_string()),
+            include_broadcasts: None,
+        }))
+        .await
+        .unwrap();
+    let chats_text = chats.content[0].as_text().unwrap().text.clone();
+    assert!(chats_text.contains(allowed_lid));
+    assert!(!chats_text.contains("15550004001"));
+
+    let msgs = server
+        .list_messages(Parameters(ListMessagesArgs {
+            after: None,
+            before: None,
+            sender_phone_number: None,
+            chat_jid: None,
+            query: None,
+            limit: Some(5),
+            page: Some(0),
+            include_context: None,
+            context_before: None,
+            context_after: None,
+        }))
+        .await
+        .unwrap();
+    let msgs_text = msgs.content[0].as_text().unwrap().text.clone();
+    assert!(msgs_text.contains("m-lid-allowed"));
+    assert!(!msgs_text.contains("m-blocked-1"));
+
+    // Writing to mapped @lid succeeds; writing to unmapped @lid is rejected
+    assert!(
+        server
+            .send_message(Parameters(SendMessageArgs {
+                recipient: allowed_lid.to_string(),
+                message: "Permitido por equivalencia LID".to_string(),
+                reply_to_message_id: None,
+                mentions: None,
+                typing_seconds: None,
+            }))
+            .await
+            .is_ok()
+    );
+    assert!(
+        server
+            .send_message(Parameters(SendMessageArgs {
+                recipient: "100000000000999@lid".to_string(),
+                message: "Denegado".to_string(),
+                reply_to_message_id: None,
+                mentions: None,
+                typing_seconds: None,
+            }))
+            .await
+            .is_err()
+    );
+
+    // Context lookup on disallowed message is rejected; on allowed @lid message succeeds
+    assert!(
+        server
+            .get_message_context(Parameters(GetMessageContextArgs {
+                message_id: "m-blocked-1".to_string(),
+                before: Some(1),
+                after: Some(1),
+            }))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .get_message_context(Parameters(GetMessageContextArgs {
+                message_id: "m-lid-allowed".to_string(),
+                before: Some(1),
+                after: Some(1),
+            }))
+            .await
+            .is_ok()
+    );
+
+    // Duplicate message_id in both a blocked chat and an allowed chat resolves the allowed chat
+    let dup_store = SqliteMessageStore::open(&dir.path().join("dup.db")).unwrap();
+    dup_store
+        .upsert_lid_mapping(allowed_lid, allowed_pn)
+        .unwrap();
+    dup_store
+        .upsert_message(&UpsertMessage {
+            id: "dup-1".to_string(),
+            chat_jid: "15550009999@s.whatsapp.net".to_string(),
+            chat_name: Some("Blocked".to_string()),
+            sender: "15550009999@s.whatsapp.net".to_string(),
+            content: "No permitido".to_string(),
+            timestamp: Utc::now(),
+            is_from_me: false,
+            media_type: None,
+            filename: None,
+            mime_type: None,
+            quoted_message_id: None,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: None,
+            media_url: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+        })
+        .unwrap();
+    dup_store
+        .upsert_message(&UpsertMessage {
+            id: "dup-1".to_string(),
+            chat_jid: allowed_lid.to_string(),
+            chat_name: Some("Allowed".to_string()),
+            sender: allowed_lid.to_string(),
+            content: "Contexto permitido".to_string(),
+            timestamp: Utc::now(),
+            is_from_me: false,
+            media_type: None,
+            filename: None,
+            mime_type: None,
+            quoted_message_id: None,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: None,
+            media_url: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+        })
+        .unwrap();
+
+    let short_policy = SecurityPolicy::new(false, None)
+        .unwrap()
+        .with_allowed_chats(Some("15550002222, 1555000"))
+        .unwrap();
+    let dup_srv =
+        WhatsAppMcpServer::new_with_policy(dup_store, Arc::new(TestGateway), short_policy);
+    let dup_ctx = dup_srv
+        .get_message_context(Parameters(GetMessageContextArgs {
+            message_id: "dup-1".to_string(),
+            before: Some(1),
+            after: Some(1),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        dup_ctx.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("Contexto permitido")
+    );
+
+    // Substring LIKE match ('1555000' inside '15550009999@s.whatsapp.net') is rejected
+    use whatsapp_mcp_rs::mcp::server::GetDirectChatByContactArgs;
+    assert!(
+        dup_srv
+            .get_direct_chat_by_contact(Parameters(GetDirectChatByContactArgs {
+                sender_phone_number: "1555000".to_string(),
+            }))
+            .await
+            .is_err()
+    );
+}

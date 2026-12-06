@@ -390,3 +390,153 @@ fn fts5_and_chat_queries_stay_sub_50ms_at_10k_messages() {
         chats_elapsed
     );
 }
+
+#[test]
+fn allow_chats_pushdown_preserves_pagination_and_lid_equivalence() {
+    use std::collections::HashSet;
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("scoped.db")).unwrap();
+
+    let allowed_pn = "15550002222@s.whatsapp.net";
+    let allowed_lid = "100000000000001@lid";
+    store.upsert_lid_mapping(allowed_lid, allowed_pn).unwrap();
+
+    // Oldest chat (#25) is stored under @lid
+    store
+        .upsert_message(&sample_msg(
+            "m-oldest-lid",
+            allowed_lid,
+            allowed_lid,
+            "Mensaje permitido en LID",
+            1,
+            false,
+        ))
+        .unwrap();
+
+    // 24 newer chats from disallowed contacts
+    for i in 1..=24 {
+        let jid = format!("15550003{:03}@s.whatsapp.net", i);
+        store
+            .upsert_message(&sample_msg(
+                &format!("m-other-{i}"),
+                &jid,
+                &jid,
+                "Ruido externo",
+                100 + i,
+                false,
+            ))
+            .unwrap();
+    }
+
+    let allowed_set = HashSet::from([allowed_pn.to_string()]);
+
+    let scoped_chats = store
+        .list_chats_scoped(
+            None,
+            5,
+            0,
+            true,
+            ChatSortBy::LastActive,
+            false,
+            Some(&allowed_set),
+        )
+        .unwrap();
+    assert_eq!(scoped_chats.len(), 1);
+    assert_eq!(scoped_chats[0].jid, allowed_lid);
+
+    let scoped_msgs = store
+        .list_messages(&MessageQuery {
+            allowed_chats: Some(allowed_set),
+            limit: 5,
+            page: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(scoped_msgs.len(), 1);
+    assert_eq!(scoped_msgs[0].id, "m-oldest-lid");
+}
+
+#[test]
+fn bidirectional_lid_equivalence_purges_deleted_fts_and_resolves_edits_and_lookups() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("bidir_lid.db")).unwrap();
+
+    let pn_jid = "15550002222@s.whatsapp.net";
+    let lid_jid = "100000000000001@lid";
+    store.upsert_lid_mapping(lid_jid, pn_jid).unwrap();
+
+    // Stored under @lid, mutated using @s.whatsapp.net
+    store
+        .upsert_message(&sample_msg(
+            "m-lid-1",
+            lid_jid,
+            lid_jid,
+            "Clave confidencial inicial",
+            10,
+            true,
+        ))
+        .unwrap();
+
+    store
+        .upsert_reaction(pn_jid, "m-lid-1", pn_jid, "✅", Utc::now())
+        .unwrap();
+    assert_eq!(store.get_reactions(pn_jid, "m-lid-1").unwrap().len(), 1);
+
+    store
+        .apply_message_edit(pn_jid, "m-lid-1", "Clave confidencial actualizada")
+        .unwrap();
+    let edited = store
+        .get_message_by_id_and_chat("m-lid-1", pn_jid)
+        .unwrap()
+        .unwrap();
+    assert!(edited.is_edited);
+    assert_eq!(edited.content, "Clave confidencial actualizada");
+    assert_eq!(edited.reactions.len(), 1);
+
+    store
+        .upsert_reaction(pn_jid, "m-lid-1", lid_jid, "", Utc::now())
+        .unwrap();
+    assert!(store.get_reactions(lid_jid, "m-lid-1").unwrap().is_empty());
+
+    // Revoking via @s.whatsapp.net purges the @lid row and its FTS5 tokens
+    store.mark_message_deleted(pn_jid, "m-lid-1").unwrap();
+    let deleted = store
+        .get_message_by_id_and_chat("m-lid-1", lid_jid)
+        .unwrap()
+        .unwrap();
+    assert!(deleted.is_deleted);
+    assert!(deleted.content.is_empty());
+    let fts_after = store
+        .list_messages(&MessageQuery {
+            query: Some("confidencial".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(fts_after.is_empty());
+
+    // Stored under @s.whatsapp.net, queried using @lid
+    store
+        .upsert_message(&sample_msg(
+            "m-pn-2",
+            pn_jid,
+            pn_jid,
+            "Mensaje almacenado en PN",
+            50,
+            false,
+        ))
+        .unwrap();
+    assert_eq!(
+        store
+            .get_message_by_id_and_chat("m-pn-2", lid_jid)
+            .unwrap()
+            .unwrap()
+            .id,
+        "m-pn-2"
+    );
+    assert_eq!(
+        store.get_last_interaction(lid_jid).unwrap().unwrap().id,
+        "m-pn-2"
+    );
+}

@@ -18,7 +18,7 @@ use tracing::debug;
 
 use crate::config::ToolsetsFilter;
 use crate::domain::pairing::{PairingHub, PairingTokenError, PairingUpdate, SocketLease};
-use crate::domain::security::SecurityPolicy;
+use crate::domain::security::{INTERNAL_AUDITED_HEADER, SecurityPolicy, constant_time_eq};
 use crate::domain::telemetry::AuditLogger;
 use crate::error::AppError;
 use crate::mcp::server::WhatsAppMcpServer;
@@ -32,6 +32,7 @@ pub struct ApiState {
     pub pairing: Arc<PairingHub>,
     pub api_token: Option<String>,
     pub security: SecurityPolicy,
+    pub store: Option<SqliteMessageStore>,
     pub audit: Option<Arc<AuditLogger>>,
 }
 
@@ -241,6 +242,7 @@ pub fn build_router_full(
         pairing,
         api_token,
         security: security.clone(),
+        store: store.clone(),
         audit: audit.clone(),
     };
 
@@ -262,28 +264,22 @@ pub fn build_router_full(
         .route("/qr/ws", get(handle_qr_ws));
 
     if enable_http_mcp && let Some(msg_store) = store {
-        let mcp_gateway = gateway;
-        let mcp_security = security;
-        let mcp_audit = audit;
-        let mcp_toolsets = toolsets;
-        let mcp_store_dir = store_dir;
+        let shared_mcp_server = WhatsAppMcpServer::new_with_options(
+            msg_store,
+            gateway,
+            security,
+            toolsets,
+            audit,
+            "mcp-http".to_string(),
+            store_dir,
+        );
 
         let config = StreamableHttpServerConfig::default()
             .with_json_response(true)
             .enforce_origin_validation();
 
         let mcp_service = StreamableHttpService::new(
-            move || {
-                Ok(WhatsAppMcpServer::new_with_options(
-                    msg_store.clone(),
-                    mcp_gateway.clone(),
-                    mcp_security.clone(),
-                    mcp_toolsets.clone(),
-                    mcp_audit.clone(),
-                    "mcp-http".to_string(),
-                    mcp_store_dir.clone(),
-                ))
-            },
+            move || Ok(shared_mcp_server.clone()),
             Arc::new(LocalSessionManager::default()),
             config,
         );
@@ -319,7 +315,7 @@ fn verify_bearer(state: &ApiState, headers: &HeaderMap) -> Result<(), ApiError> 
         .map(str::trim);
 
     match supplied {
-        Some(tok) if !expected.is_empty() && tok == expected => Ok(()),
+        Some(tok) if !expected.is_empty() && constant_time_eq(expected, tok) => Ok(()),
         _ => Err(ApiError::Unauthorized),
     }
 }
@@ -348,22 +344,69 @@ async fn handle_list_groups(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     verify_bearer(&state, &headers)?;
-    let groups = state.gateway.list_groups().await?;
+    let mut groups = state.gateway.list_groups().await?;
+    if state.security.allowed_chats.is_some() {
+        groups.retain(|g| {
+            let candidates = resolve_candidates(&state, &g.jid);
+            state.security.is_any_chat_allowed(&candidates)
+        });
+    }
     Ok(Json(groups))
 }
 
-fn audit_http_write(
+fn resolve_candidates(state: &ApiState, raw_jid: &str) -> Vec<String> {
+    match state.store {
+        Some(ref store) => store.resolve_jid_equivalents(raw_jid),
+        None => vec![raw_jid.trim().to_string()],
+    }
+}
+
+fn check_api_read(state: &ApiState, chat_jid: &str) -> Result<(), ApiError> {
+    let candidates = resolve_candidates(state, chat_jid);
+    state
+        .security
+        .check_chat_read_candidates(chat_jid, &candidates)
+        .map_err(ApiError::from)
+}
+
+fn check_api_write(state: &ApiState, target: &str) -> Result<(), ApiError> {
+    let candidates = resolve_candidates(state, target);
+    state
+        .security
+        .check_write_candidates(Some(target), &candidates)
+        .map_err(ApiError::from)
+}
+
+fn audit_http_mutation<T>(
     state: &ApiState,
+    headers: &HeaderMap,
     tool: &str,
     target: Option<&str>,
     start: Instant,
-    res: &Result<(), ApiError>,
+    res: &Result<T, ApiError>,
 ) {
-    if let Some(ref audit) = state.audit {
-        let lat = start.elapsed().as_secs_f64() * 1000.0;
-        let outcome = if res.is_ok() { "ok" } else { "error" };
-        let _ = audit.log("http-api", tool, target, outcome, lat, None);
+    if headers.contains_key(INTERNAL_AUDITED_HEADER) {
+        return;
     }
+    let Some(ref audit) = state.audit else {
+        return;
+    };
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let (outcome, detail) = match res {
+        Ok(_) => ("ok", None),
+        Err(ApiError::Unauthorized) => {
+            ("error", Some("missing or invalid bearer token".to_string()))
+        }
+        Err(ApiError::App(err)) => ("error", Some(err.to_string())),
+    };
+    let _ = audit.log(
+        "http-api",
+        tool,
+        target,
+        outcome,
+        latency_ms,
+        detail.as_deref(),
+    );
 }
 
 async fn handle_send(
@@ -373,70 +416,63 @@ async fn handle_send(
 ) -> Result<impl IntoResponse, ApiError> {
     let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    state
-        .security
-        .check_write_allowed(Some(&payload.recipient))?;
-
-    let media_path = payload
+    let has_media = payload
         .media_path
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let message = payload
-        .message
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .is_some_and(|s| !s.trim().is_empty());
+    let tool_name = if has_media {
+        "send_file"
+    } else {
+        "send_message"
+    };
+    let target = payload.recipient.clone();
 
-    let result = match (media_path, message) {
-        (Some(path), caption) => {
-            let canon = state.security.check_send_file_allowed(path)?;
-            let safe = canon.to_string_lossy().to_string();
-            let res = state
-                .gateway
-                .send_file(&payload.recipient, &safe, caption)
-                .await
-                .map_err(ApiError::from);
-            audit_http_write(
-                &state,
-                "send_file",
-                Some(&payload.recipient),
-                start,
-                &res.as_ref().map(|_| ()).map_err(|_| ApiError::Unauthorized),
-            );
-            res?
-        }
-        (None, Some(text)) => {
-            let mentions = payload.mentions.unwrap_or_default();
-            let res = state
-                .gateway
-                .send_text(
-                    &payload.recipient,
-                    text,
-                    payload.reply_to_message_id.as_deref(),
-                    &mentions,
-                    payload.typing_seconds,
-                )
-                .await
-                .map_err(ApiError::from);
-            audit_http_write(
-                &state,
-                "send_text",
-                Some(&payload.recipient),
-                start,
-                &res.as_ref().map(|_| ()).map_err(|_| ApiError::Unauthorized),
-            );
-            res?
-        }
-        (None, None) => {
-            return Err(AppError::Validation(
+    let res: Result<_, ApiError> = async {
+        check_api_write(&state, &payload.recipient)?;
+
+        let media_path = payload
+            .media_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = payload
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match (media_path, message) {
+            (Some(path), caption) => {
+                let canon = state.security.check_send_file_allowed(path)?;
+                let safe = canon.to_string_lossy().to_string();
+                Ok(state
+                    .gateway
+                    .send_file(&payload.recipient, &safe, caption)
+                    .await?)
+            }
+            (None, Some(text)) => {
+                let mentions = payload.mentions.unwrap_or_default();
+                Ok(state
+                    .gateway
+                    .send_text(
+                        &payload.recipient,
+                        text,
+                        payload.reply_to_message_id.as_deref(),
+                        &mentions,
+                        payload.typing_seconds,
+                    )
+                    .await?)
+            }
+            (None, None) => Err(AppError::Validation(
                 "either 'message' or 'media_path' must be provided".to_string(),
             )
-            .into());
+            .into()),
         }
-    };
+    }
+    .await;
 
-    Ok(Json(result))
+    audit_http_mutation(&state, &headers, tool_name, Some(&target), start, &res);
+    Ok(Json(res?))
 }
 
 async fn handle_send_audio(
@@ -446,25 +482,24 @@ async fn handle_send_audio(
 ) -> Result<impl IntoResponse, ApiError> {
     let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    state
-        .security
-        .check_write_allowed(Some(&payload.recipient))?;
-    let canon = state
-        .security
-        .check_send_file_allowed(&payload.media_path)?;
-    let safe = canon.to_string_lossy().to_string();
-    let res = state.gateway.send_audio(&payload.recipient, &safe).await;
-    let ok = res.is_ok();
-    if let Some(ref audit) = state.audit {
-        let _ = audit.log(
-            "http-api",
-            "send_audio",
-            Some(&payload.recipient),
-            if ok { "ok" } else { "error" },
-            start.elapsed().as_secs_f64() * 1000.0,
-            None,
-        );
+    let target = payload.recipient.clone();
+    let res: Result<_, ApiError> = async {
+        check_api_write(&state, &payload.recipient)?;
+        let canon = state
+            .security
+            .check_send_file_allowed(&payload.media_path)?;
+        let safe = canon.to_string_lossy().to_string();
+        Ok(state.gateway.send_audio(&payload.recipient, &safe).await?)
     }
+    .await;
+    audit_http_mutation(
+        &state,
+        &headers,
+        "send_audio_message",
+        Some(&target),
+        start,
+        &res,
+    );
     Ok(Json(res?))
 }
 
@@ -475,28 +510,21 @@ async fn handle_send_poll(
 ) -> Result<impl IntoResponse, ApiError> {
     let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    state
-        .security
-        .check_write_allowed(Some(&payload.recipient))?;
-    let res = state
-        .gateway
-        .send_poll(
-            &payload.recipient,
-            &payload.question,
-            &payload.options,
-            payload.selectable_count,
-        )
-        .await;
-    if let Some(ref audit) = state.audit {
-        let _ = audit.log(
-            "http-api",
-            "send_poll",
-            Some(&payload.recipient),
-            if res.is_ok() { "ok" } else { "error" },
-            start.elapsed().as_secs_f64() * 1000.0,
-            None,
-        );
+    let target = payload.recipient.clone();
+    let res: Result<_, ApiError> = async {
+        check_api_write(&state, &payload.recipient)?;
+        Ok(state
+            .gateway
+            .send_poll(
+                &payload.recipient,
+                &payload.question,
+                &payload.options,
+                payload.selectable_count,
+            )
+            .await?)
     }
+    .await;
+    audit_http_mutation(&state, &headers, "send_poll", Some(&target), start, &res);
     Ok(Json(res?))
 }
 
@@ -506,6 +534,7 @@ async fn handle_download(
     Json(payload): Json<DownloadPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
     verify_bearer(&state, &headers)?;
+    check_api_read(&state, &payload.chat_jid)?;
     let result = state
         .gateway
         .download_media(&payload.message_id, &payload.chat_jid, payload.transcribe)
@@ -518,21 +547,32 @@ async fn handle_react(
     headers: HeaderMap,
     Json(payload): Json<ReactPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    state
-        .security
-        .check_write_allowed(Some(&payload.chat_jid))?;
-    let res = state
-        .gateway
-        .react_message(
-            &payload.chat_jid,
-            &payload.message_id,
-            &payload.emoji,
-            payload.sender_jid.as_deref(),
-            payload.from_me,
-        )
-        .await?;
-    Ok(Json(res))
+    let target = payload.chat_jid.clone();
+    let res: Result<_, ApiError> = async {
+        check_api_write(&state, &payload.chat_jid)?;
+        Ok(state
+            .gateway
+            .react_message(
+                &payload.chat_jid,
+                &payload.message_id,
+                &payload.emoji,
+                payload.sender_jid.as_deref(),
+                payload.from_me,
+            )
+            .await?)
+    }
+    .await;
+    audit_http_mutation(
+        &state,
+        &headers,
+        "react_message",
+        Some(&target),
+        start,
+        &res,
+    );
+    Ok(Json(res?))
 }
 
 async fn handle_edit(
@@ -540,15 +580,19 @@ async fn handle_edit(
     headers: HeaderMap,
     Json(payload): Json<EditPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    state
-        .security
-        .check_write_allowed(Some(&payload.chat_jid))?;
-    let res = state
-        .gateway
-        .edit_message(&payload.chat_jid, &payload.message_id, &payload.new_text)
-        .await?;
-    Ok(Json(res))
+    let target = payload.chat_jid.clone();
+    let res: Result<_, ApiError> = async {
+        check_api_write(&state, &payload.chat_jid)?;
+        Ok(state
+            .gateway
+            .edit_message(&payload.chat_jid, &payload.message_id, &payload.new_text)
+            .await?)
+    }
+    .await;
+    audit_http_mutation(&state, &headers, "edit_message", Some(&target), start, &res);
+    Ok(Json(res?))
 }
 
 async fn handle_delete(
@@ -556,19 +600,30 @@ async fn handle_delete(
     headers: HeaderMap,
     Json(payload): Json<DeletePayload>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    state
-        .security
-        .check_write_allowed(Some(&payload.chat_jid))?;
-    let res = state
-        .gateway
-        .delete_message(
-            &payload.chat_jid,
-            &payload.message_id,
-            payload.admin_sender_jid.as_deref(),
-        )
-        .await?;
-    Ok(Json(res))
+    let target = payload.chat_jid.clone();
+    let res: Result<_, ApiError> = async {
+        check_api_write(&state, &payload.chat_jid)?;
+        Ok(state
+            .gateway
+            .delete_message(
+                &payload.chat_jid,
+                &payload.message_id,
+                payload.admin_sender_jid.as_deref(),
+            )
+            .await?)
+    }
+    .await;
+    audit_http_mutation(
+        &state,
+        &headers,
+        "delete_message",
+        Some(&target),
+        start,
+        &res,
+    );
+    Ok(Json(res?))
 }
 
 async fn handle_forward(
@@ -576,19 +631,31 @@ async fn handle_forward(
     headers: HeaderMap,
     Json(payload): Json<ForwardPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    state
-        .security
-        .check_write_allowed(Some(&payload.target_recipient))?;
-    let res = state
-        .gateway
-        .forward_message(
-            &payload.source_chat_jid,
-            &payload.message_id,
-            &payload.target_recipient,
-        )
-        .await?;
-    Ok(Json(res))
+    let target = payload.target_recipient.clone();
+    let res: Result<_, ApiError> = async {
+        check_api_read(&state, &payload.source_chat_jid)?;
+        check_api_write(&state, &payload.target_recipient)?;
+        Ok(state
+            .gateway
+            .forward_message(
+                &payload.source_chat_jid,
+                &payload.message_id,
+                &payload.target_recipient,
+            )
+            .await?)
+    }
+    .await;
+    audit_http_mutation(
+        &state,
+        &headers,
+        "forward_message",
+        Some(&target),
+        start,
+        &res,
+    );
+    Ok(Json(res?))
 }
 
 async fn handle_mark_read(
@@ -596,19 +663,23 @@ async fn handle_mark_read(
     headers: HeaderMap,
     Json(payload): Json<MarkReadPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    state
-        .security
-        .check_write_allowed(Some(&payload.chat_jid))?;
-    let res = state
-        .gateway
-        .mark_read(
-            &payload.chat_jid,
-            &payload.message_ids,
-            payload.sender_jid.as_deref(),
-        )
-        .await?;
-    Ok(Json(res))
+    let target = payload.chat_jid.clone();
+    let res: Result<_, ApiError> = async {
+        check_api_write(&state, &payload.chat_jid)?;
+        Ok(state
+            .gateway
+            .mark_read(
+                &payload.chat_jid,
+                &payload.message_ids,
+                payload.sender_jid.as_deref(),
+            )
+            .await?)
+    }
+    .await;
+    audit_http_mutation(&state, &headers, "mark_read", Some(&target), start, &res);
+    Ok(Json(res?))
 }
 
 async fn handle_fetch_history(
@@ -616,12 +687,26 @@ async fn handle_fetch_history(
     headers: HeaderMap,
     Json(payload): Json<FetchHistoryPayload>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let start = Instant::now();
     verify_bearer(&state, &headers)?;
-    let res = state
-        .gateway
-        .fetch_history(&payload.chat_jid, payload.count)
-        .await?;
-    Ok(Json(res))
+    let target = payload.chat_jid.clone();
+    let res: Result<_, ApiError> = async {
+        check_api_read(&state, &payload.chat_jid)?;
+        Ok(state
+            .gateway
+            .fetch_history(&payload.chat_jid, payload.count)
+            .await?)
+    }
+    .await;
+    audit_http_mutation(
+        &state,
+        &headers,
+        "fetch_history",
+        Some(&target),
+        start,
+        &res,
+    );
+    Ok(Json(res?))
 }
 
 fn no_store_headers() -> HeaderMap {

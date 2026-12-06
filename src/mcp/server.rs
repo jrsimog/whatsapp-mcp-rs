@@ -385,6 +385,25 @@ impl WhatsAppMcpServer {
         self.tool_router.list_all()
     }
 
+    fn check_chat_read(&self, raw_jid: &str) -> Result<(), McpError> {
+        let candidates = self.store.resolve_jid_equivalents(raw_jid);
+        self.security
+            .check_chat_read_candidates(raw_jid, &candidates)
+            .map_err(to_mcp_err)
+    }
+
+    fn check_write(&self, target: &str) -> Result<(), McpError> {
+        let candidates = self.store.resolve_jid_equivalents(target);
+        self.security
+            .check_write_candidates(Some(target), &candidates)
+            .map_err(to_mcp_err)
+    }
+
+    fn is_chat_allowed_resolved(&self, raw_jid: &str) -> bool {
+        let candidates = self.store.resolve_jid_equivalents(raw_jid);
+        self.security.is_any_chat_allowed(&candidates)
+    }
+
     fn record_outcome(
         &self,
         tool: &str,
@@ -519,7 +538,7 @@ impl WhatsAppMcpServer {
                 .search_contacts(&args.query)
                 .map_err(to_mcp_err)?;
             if self.security.allowed_chats.is_some() {
-                contacts.retain(|c| self.security.is_chat_allowed(&c.jid));
+                contacts.retain(|c| self.is_chat_allowed_resolved(&c.jid));
             }
             if self.security.scrub_inbound {
                 for c in &mut contacts {
@@ -547,9 +566,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let res = (|| {
             if let Some(ref chat_jid) = args.chat_jid {
-                self.security
-                    .check_chat_read_allowed(chat_jid)
-                    .map_err(to_mcp_err)?;
+                self.check_chat_read(chat_jid)?;
             }
             let after = parse_opt_iso8601(args.after.as_deref(), "after")?;
             let before = parse_opt_iso8601(args.before.as_deref(), "before")?;
@@ -560,14 +577,12 @@ impl WhatsAppMcpServer {
                 sender_phone_number: args.sender_phone_number,
                 chat_jid: args.chat_jid,
                 query: args.query,
+                allowed_chats: self.security.allowed_chats.clone(),
                 limit: args.limit.unwrap_or(20),
                 page: args.page.unwrap_or(0),
             };
 
-            let mut messages = self.store.list_messages(&query).map_err(to_mcp_err)?;
-            if self.security.allowed_chats.is_some() {
-                messages.retain(|m| self.security.is_chat_allowed(&m.chat_jid));
-            }
+            let messages = self.store.list_messages(&query).map_err(to_mcp_err)?;
 
             let include_context = args.include_context.unwrap_or(false);
             if !include_context {
@@ -582,7 +597,13 @@ impl WhatsAppMcpServer {
             let ctx_after = args.context_after.unwrap_or(1);
             let mut items = Vec::with_capacity(messages.len());
             for m in messages {
-                match self.store.get_message_context(&m.id, ctx_before, ctx_after) {
+                match self.store.get_message_context_scoped(
+                    &m.id,
+                    ctx_before,
+                    ctx_after,
+                    Some(&m.chat_jid),
+                    self.security.allowed_chats.as_ref(),
+                ) {
                     Ok(ctx) => items.push(ListMessagesItem::WithContext(MessageContext {
                         message: self.scrub_message(ctx.message),
                         before: ctx
@@ -619,20 +640,18 @@ impl WhatsAppMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let start = Instant::now();
         let res = (|| {
-            let mut chats = self
+            let chats = self
                 .store
-                .list_chats(
+                .list_chats_scoped(
                     args.query.as_deref(),
                     args.limit.unwrap_or(20),
                     args.page.unwrap_or(0),
                     args.include_last_message.unwrap_or(true),
                     ChatSortBy::parse(args.sort_by.as_deref()),
                     args.include_broadcasts.unwrap_or(false),
+                    self.security.allowed_chats.as_ref(),
                 )
                 .map_err(to_mcp_err)?;
-            if self.security.allowed_chats.is_some() {
-                chats.retain(|c| self.security.is_chat_allowed(&c.jid));
-            }
             let scrubbed: Vec<ChatSummary> =
                 chats.into_iter().map(|c| self.scrub_chat(c)).collect();
             json_ok(&scrubbed)
@@ -656,9 +675,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let chat_jid = args.chat_jid.clone();
         let res = (|| {
-            self.security
-                .check_chat_read_allowed(&args.chat_jid)
-                .map_err(to_mcp_err)?;
+            self.check_chat_read(&args.chat_jid)?;
             let chat = self
                 .store
                 .get_chat(&args.chat_jid, args.include_last_message.unwrap_or(true))
@@ -685,14 +702,15 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let phone = args.sender_phone_number.clone();
         let res = (|| {
-            self.security
-                .check_chat_read_allowed(&args.sender_phone_number)
-                .map_err(to_mcp_err)?;
+            self.check_chat_read(&args.sender_phone_number)?;
             let chat = self
                 .store
                 .get_direct_chat_by_contact(&args.sender_phone_number)
-                .map_err(to_mcp_err)?
-                .map(|c| self.scrub_chat(c));
+                .map_err(to_mcp_err)?;
+            if let Some(ref c) = chat {
+                self.check_chat_read(&c.jid)?;
+            }
+            let chat = chat.map(|c| self.scrub_chat(c));
             json_ok(&chat)
         })();
         self.record_outcome(
@@ -720,13 +738,15 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.jid.clone();
         let res = (|| {
-            let mut chats = self
+            let chats = self
                 .store
-                .get_contact_chats(&args.jid, args.limit.unwrap_or(20), args.page.unwrap_or(0))
+                .get_contact_chats_scoped(
+                    &args.jid,
+                    args.limit.unwrap_or(20),
+                    args.page.unwrap_or(0),
+                    self.security.allowed_chats.as_ref(),
+                )
                 .map_err(to_mcp_err)?;
-            if self.security.allowed_chats.is_some() {
-                chats.retain(|c| self.security.is_chat_allowed(&c.jid));
-            }
             let scrubbed: Vec<ChatSummary> =
                 chats.into_iter().map(|c| self.scrub_chat(c)).collect();
             json_ok(&scrubbed)
@@ -750,9 +770,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.jid.clone();
         let res = (|| {
-            self.security
-                .check_chat_read_allowed(&args.jid)
-                .map_err(to_mcp_err)?;
+            self.check_chat_read(&args.jid)?;
             let msg = self
                 .store
                 .get_last_interaction(&args.jid)
@@ -781,15 +799,15 @@ impl WhatsAppMcpServer {
         let res = (|| {
             let ctx = self
                 .store
-                .get_message_context(
+                .get_message_context_scoped(
                     &args.message_id,
                     args.before.unwrap_or(5),
                     args.after.unwrap_or(5),
+                    None,
+                    self.security.allowed_chats.as_ref(),
                 )
                 .map_err(to_mcp_err)?;
-            self.security
-                .check_chat_read_allowed(&ctx.message.chat_jid)
-                .map_err(to_mcp_err)?;
+            self.check_chat_read(&ctx.message.chat_jid)?;
             let clean = MessageContext {
                 message: self.scrub_message(ctx.message),
                 before: ctx
@@ -822,7 +840,7 @@ impl WhatsAppMcpServer {
         let res = async {
             let mut groups = self.gateway.list_groups().await.map_err(to_mcp_err)?;
             if self.security.allowed_chats.is_some() {
-                groups.retain(|g| self.security.is_chat_allowed(&g.jid));
+                groups.retain(|g| self.is_chat_allowed_resolved(&g.jid));
             }
             if self.security.scrub_inbound {
                 for g in &mut groups {
@@ -851,9 +869,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let chat = args.chat_jid.clone();
         let res = async {
-            self.security
-                .check_chat_read_allowed(&args.chat_jid)
-                .map_err(to_mcp_err)?;
+            self.check_chat_read(&args.chat_jid)?;
             let _ = normalize_recipient(&args.chat_jid).map_err(to_mcp_err)?;
             let out = self
                 .gateway
@@ -882,9 +898,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.recipient.clone();
         let res = async {
-            self.security
-                .check_write_allowed(Some(&args.recipient))
-                .map_err(to_mcp_err)?;
+            self.check_write(&args.recipient)?;
             let norm = normalize_recipient(&args.recipient).map_err(to_mcp_err)?;
             let mentions = args.mentions.unwrap_or_default();
             let typing_seconds = args.typing_seconds.unwrap_or(0);
@@ -939,9 +953,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.recipient.clone();
         let res = async {
-            self.security
-                .check_write_allowed(Some(&args.recipient))
-                .map_err(to_mcp_err)?;
+            self.check_write(&args.recipient)?;
             let norm = normalize_recipient(&args.recipient).map_err(to_mcp_err)?;
             let canon = self
                 .security
@@ -991,9 +1003,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.recipient.clone();
         let res = async {
-            self.security
-                .check_write_allowed(Some(&args.recipient))
-                .map_err(to_mcp_err)?;
+            self.check_write(&args.recipient)?;
             let norm = normalize_recipient(&args.recipient).map_err(to_mcp_err)?;
             let canon = self
                 .security
@@ -1042,9 +1052,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.recipient.clone();
         let res = async {
-            self.security
-                .check_write_allowed(Some(&args.recipient))
-                .map_err(to_mcp_err)?;
+            self.check_write(&args.recipient)?;
             let norm = normalize_recipient(&args.recipient).map_err(to_mcp_err)?;
             let count = args.selectable_count.unwrap_or(1);
 
@@ -1104,9 +1112,7 @@ impl WhatsAppMcpServer {
                     typing_seconds,
                 } => {
                     target_label = Some(recipient.clone());
-                    self.security
-                        .check_write_allowed(Some(&recipient))
-                        .map_err(to_mcp_err)?;
+                    self.check_write(&recipient)?;
                     let out = self
                         .gateway
                         .send_text(
@@ -1126,9 +1132,7 @@ impl WhatsAppMcpServer {
                     caption,
                 } => {
                     target_label = Some(recipient.clone());
-                    self.security
-                        .check_write_allowed(Some(&recipient))
-                        .map_err(to_mcp_err)?;
+                    self.check_write(&recipient)?;
                     let canon = self
                         .security
                         .check_send_file_allowed(&media_path)
@@ -1145,9 +1149,7 @@ impl WhatsAppMcpServer {
                     media_path,
                 } => {
                     target_label = Some(recipient.clone());
-                    self.security
-                        .check_write_allowed(Some(&recipient))
-                        .map_err(to_mcp_err)?;
+                    self.check_write(&recipient)?;
                     let canon = self
                         .security
                         .check_send_file_allowed(&media_path)
@@ -1165,9 +1167,8 @@ impl WhatsAppMcpServer {
                     target_recipient,
                 } => {
                     target_label = Some(target_recipient.clone());
-                    self.security
-                        .check_write_allowed(Some(&target_recipient))
-                        .map_err(to_mcp_err)?;
+                    self.check_chat_read(&source_chat_jid)?;
+                    self.check_write(&target_recipient)?;
                     let out = self
                         .gateway
                         .forward_message(&source_chat_jid, &message_id, &target_recipient)
@@ -1182,9 +1183,7 @@ impl WhatsAppMcpServer {
                     selectable_count,
                 } => {
                     target_label = Some(recipient.clone());
-                    self.security
-                        .check_write_allowed(Some(&recipient))
-                        .map_err(to_mcp_err)?;
+                    self.check_write(&recipient)?;
                     let out = self
                         .gateway
                         .send_poll(&recipient, &question, &options, selectable_count)
@@ -1198,9 +1197,7 @@ impl WhatsAppMcpServer {
                     admin_sender_jid,
                 } => {
                     target_label = Some(chat_jid.clone());
-                    self.security
-                        .check_write_allowed(Some(&chat_jid))
-                        .map_err(to_mcp_err)?;
+                    self.check_write(&chat_jid)?;
                     let out = self
                         .gateway
                         .delete_message(&chat_jid, &message_id, admin_sender_jid.as_deref())
@@ -1230,9 +1227,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.chat_jid.clone();
         let res = async {
-            self.security
-                .check_chat_read_allowed(&args.chat_jid)
-                .map_err(to_mcp_err)?;
+            self.check_chat_read(&args.chat_jid)?;
             let _ = normalize_recipient(&args.chat_jid).map_err(to_mcp_err)?;
             let mut out = self
                 .gateway
@@ -1268,9 +1263,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.chat_jid.clone();
         let res = async {
-            self.security
-                .check_write_allowed(Some(&args.chat_jid))
-                .map_err(to_mcp_err)?;
+            self.check_write(&args.chat_jid)?;
             let _ = normalize_recipient(&args.chat_jid).map_err(to_mcp_err)?;
             let out = self
                 .gateway
@@ -1305,9 +1298,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.chat_jid.clone();
         let res = async {
-            self.security
-                .check_write_allowed(Some(&args.chat_jid))
-                .map_err(to_mcp_err)?;
+            self.check_write(&args.chat_jid)?;
             let _ = normalize_recipient(&args.chat_jid).map_err(to_mcp_err)?;
             let out = self
                 .gateway
@@ -1336,9 +1327,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.chat_jid.clone();
         let res = async {
-            self.security
-                .check_write_allowed(Some(&args.chat_jid))
-                .map_err(to_mcp_err)?;
+            self.check_write(&args.chat_jid)?;
             let norm = normalize_recipient(&args.chat_jid).map_err(to_mcp_err)?;
 
             if self.security.confirm_send {
@@ -1387,12 +1376,8 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.target_recipient.clone();
         let res = async {
-            self.security
-                .check_chat_read_allowed(&args.source_chat_jid)
-                .map_err(to_mcp_err)?;
-            self.security
-                .check_write_allowed(Some(&args.target_recipient))
-                .map_err(to_mcp_err)?;
+            self.check_chat_read(&args.source_chat_jid)?;
+            self.check_write(&args.target_recipient)?;
             let _ = normalize_recipient(&args.source_chat_jid).map_err(to_mcp_err)?;
             let norm_target = normalize_recipient(&args.target_recipient).map_err(to_mcp_err)?;
 
@@ -1442,9 +1427,7 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let target = args.chat_jid.clone();
         let res = async {
-            self.security
-                .check_write_allowed(Some(&args.chat_jid))
-                .map_err(to_mcp_err)?;
+            self.check_write(&args.chat_jid)?;
             let _ = normalize_recipient(&args.chat_jid).map_err(to_mcp_err)?;
             let out = self
                 .gateway

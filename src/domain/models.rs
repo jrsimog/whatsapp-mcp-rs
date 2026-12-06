@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +123,7 @@ pub struct MessageQuery {
     pub sender_phone_number: Option<String>,
     pub chat_jid: Option<String>,
     pub query: Option<String>,
+    pub allowed_chats: Option<HashSet<String>>,
     pub limit: usize,
     pub page: usize,
 }

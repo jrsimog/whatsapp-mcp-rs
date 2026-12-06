@@ -12,6 +12,21 @@ use crate::error::{AppError, AppResult};
 const PENDING_SEND_TTL_SECS: i64 = 300;
 const PENDING_SEND_MAX_ENTRIES: usize = 64;
 
+/// Internal HTTP header indicating that the local MCP caller has already written an `audit.jsonl` record.
+pub const INTERNAL_AUDITED_HEADER: &str = "x-wa-mcp-audited";
+
+/// Constant-time byte comparison for secret tokens (`Bearer` API token and QR pairing token).
+pub fn constant_time_eq(expected: &str, supplied: &str) -> bool {
+    let exp = expected.as_bytes();
+    let sup = supplied.as_bytes();
+    let mut diff = exp.len() ^ sup.len();
+    for (i, &e) in exp.iter().enumerate() {
+        let s = sup.get(i).copied().unwrap_or(0);
+        diff |= usize::from(e ^ s);
+    }
+    diff == 0
+}
+
 /// Enforces `0700` directory permissions on Unix so keys, messages, and tokens stay private.
 pub fn enforce_private_dir(path: &Path) -> AppResult<()> {
     std::fs::create_dir_all(path)?;
@@ -67,6 +82,14 @@ pub fn read_active_api_url(store_dir: &Path) -> Option<String> {
 /// Removes `store_dir/.api_url` cleanly during graceful daemon shutdown.
 pub fn remove_active_api_url(store_dir: &Path) {
     let _ = std::fs::remove_file(api_url_path(store_dir));
+}
+
+/// Removes `store_dir/.api_url` only if its current contents match `expected_url`,
+/// preventing an exiting older daemon from deleting a `.api_url` written by a newer instance.
+pub fn remove_active_api_url_if_matches(store_dir: &Path, expected_url: &str) {
+    if read_active_api_url(store_dir).as_deref() == Some(expected_url.trim()) {
+        remove_active_api_url(store_dir);
+    }
 }
 
 /// Resolves the daemon base URL: explicit CLI/env override -> `store_dir/.api_url` -> `default_url`.
@@ -269,11 +292,24 @@ impl SecurityPolicy {
         }
     }
 
+    /// Checks whether reading any of `candidates` (e.g., LID + phone JID equivalents) is permitted.
+    pub fn is_any_chat_allowed(&self, candidates: &[String]) -> bool {
+        if self.allowed_chats.is_none() {
+            return true;
+        }
+        candidates.iter().any(|c| self.is_chat_allowed(c))
+    }
+
     /// Validates that reading a chat is allowed when `--allow-chats` is configured.
     pub fn check_chat_read_allowed(&self, chat_jid: &str) -> AppResult<()> {
-        if self.allowed_chats.is_some() && !self.is_chat_allowed(chat_jid) {
+        self.check_chat_read_candidates(chat_jid, &[chat_jid.to_string()])
+    }
+
+    /// Validates that reading `label` (or any equivalent JID in `candidates`) is permitted.
+    pub fn check_chat_read_candidates(&self, label: &str, candidates: &[String]) -> AppResult<()> {
+        if self.allowed_chats.is_some() && !self.is_any_chat_allowed(candidates) {
             return Err(AppError::Validation(format!(
-                "chat '{chat_jid}' is not in the configured --allow-chats allowlist"
+                "chat '{label}' is not in the configured --allow-chats allowlist"
             )));
         }
         Ok(())
@@ -281,26 +317,46 @@ impl SecurityPolicy {
 
     /// Validates whether a mutating operation targeting `recipient` is permitted.
     pub fn check_write_allowed(&self, recipient: Option<&str>) -> AppResult<()> {
+        self.check_write_candidates(recipient, &[])
+    }
+
+    /// Validates whether a mutating operation targeting `target` (or any equivalent JID in `candidates`) is permitted.
+    pub fn check_write_candidates(
+        &self,
+        target: Option<&str>,
+        candidates: &[String],
+    ) -> AppResult<()> {
         if self.read_only {
             return Err(AppError::Validation(
                 "operation rejected: whatsapp-mcp-rs is running in read-only mode".to_string(),
             ));
         }
 
-        if let Some(target) = recipient {
-            let normalized = normalize_recipient(target)?;
+        if let Some(raw_target) = target {
+            let primary = normalize_recipient(raw_target)?;
+            let mut normalized_candidates = vec![primary.clone()];
+            for cand in candidates {
+                if let Ok(norm) = normalize_recipient(cand)
+                    && !normalized_candidates.contains(&norm)
+                {
+                    normalized_candidates.push(norm);
+                }
+            }
+
             if let Some(ref allowed) = self.allowed_recipients
-                && !allowed.contains(&normalized)
+                && !normalized_candidates.iter().any(|c| allowed.contains(c))
             {
                 return Err(AppError::Validation(format!(
-                    "recipient '{normalized}' is not in the configured allowlist"
+                    "recipient '{primary}' is not in the configured allowlist"
                 )));
             }
             if let Some(ref allowed_chats) = self.allowed_chats
-                && !allowed_chats.contains(&normalized)
+                && !normalized_candidates
+                    .iter()
+                    .any(|c| allowed_chats.contains(c))
             {
                 return Err(AppError::Validation(format!(
-                    "recipient '{normalized}' is not in the configured --allow-chats allowlist"
+                    "recipient '{primary}' is not in the configured --allow-chats allowlist"
                 )));
             }
         }
@@ -648,8 +704,48 @@ mod tests {
             ),
             "http://127.0.0.1:9999"
         );
-        remove_active_api_url(&store);
+        remove_active_api_url_if_matches(&store, "http://127.0.0.1:59999");
+        assert_eq!(
+            read_active_api_url(&store).as_deref(),
+            Some("http://127.0.0.1:41234")
+        );
+        remove_active_api_url_if_matches(&store, "http://127.0.0.1:41234");
         assert!(read_active_api_url(&store).is_none());
+    }
+
+    #[test]
+    fn candidate_aware_checks_accept_lid_equivalent() {
+        let policy = SecurityPolicy::new(false, Some("15550002222"))
+            .unwrap()
+            .with_allowed_chats(Some("15550002222"))
+            .unwrap();
+
+        let candidates = vec![
+            "100000000000001@lid".to_string(),
+            "15550002222@s.whatsapp.net".to_string(),
+        ];
+        assert!(
+            policy
+                .check_chat_read_candidates("100000000000001@lid", &candidates)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_write_candidates(Some("100000000000001@lid"), &candidates)
+                .is_ok()
+        );
+
+        let unmapped = vec!["100000000000999@lid".to_string()];
+        assert!(
+            policy
+                .check_chat_read_candidates("100000000000999@lid", &unmapped)
+                .is_err()
+        );
+        assert!(
+            policy
+                .check_write_candidates(Some("100000000000999@lid"), &unmapped)
+                .is_err()
+        );
     }
 
     #[test]
@@ -670,5 +766,14 @@ mod tests {
         assert_eq!(draft.status, "confirmation_required");
         assert!(store.take(&draft.confirm_token).is_ok());
         assert!(store.take(&draft.confirm_token).is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_matches_exact_secrets_only() {
+        assert!(constant_time_eq("secret-token-123", "secret-token-123"));
+        assert!(!constant_time_eq("secret-token-123", "secret-token-124"));
+        assert!(!constant_time_eq("secret-token-123", "secret-token-12"));
+        assert!(!constant_time_eq("secret-token-123", "secret-token-1234"));
+        assert!(!constant_time_eq("secret-token-123", ""));
     }
 }

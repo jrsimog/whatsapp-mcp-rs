@@ -9,6 +9,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 use whatsapp_rust::bot::{Bot, BotRunOutcome};
 use whatsapp_rust::download::{DownloadLimits, DownloadParams};
 use whatsapp_rust::features::{MediaRetryResult, MediaReuploadRequest};
@@ -350,13 +351,10 @@ impl NativeWhatsAppAdapter {
     }
 
     async fn convert_to_ogg_opus(&self, input_path: &Path) -> AppResult<PathBuf> {
-        let tmp_path = std::env::temp_dir().join(format!(
-            "wa_voice_{}_{}.ogg",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
+        let tmp_root = ensure_private_tmp_dir(&self.config.store_dir)?;
+        let tmp_path = tmp_root.join(format!("wa_voice_{}.ogg", Uuid::new_v4()));
 
-        let output = Command::new("ffmpeg")
+        let output = match Command::new("ffmpeg")
             .arg("-y")
             .arg("-i")
             .arg(input_path)
@@ -369,19 +367,25 @@ impl NativeWhatsAppAdapter {
             .arg(&tmp_path)
             .output()
             .await
-            .map_err(|e| {
-                AppError::Gateway(format!(
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(AppError::Gateway(format!(
                     "failed invoking ffmpeg for voice conversion (is ffmpeg installed?): {e}"
-                ))
-            })?;
+                )));
+            }
+        };
 
         if !output.status.success() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(AppError::Gateway(format!(
                 "ffmpeg failed converting audio to Ogg Opus: {stderr}"
             )));
         }
 
+        let _ = enforce_private_file(&tmp_path);
         Ok(tmp_path)
     }
 
@@ -653,10 +657,11 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             (converted.clone(), Some(converted))
         };
 
-        let bytes = tokio::fs::read(&upload_path).await?;
+        let read_res = tokio::fs::read(&upload_path).await;
         if let Some(tmp) = cleanup_tmp {
             let _ = tokio::fs::remove_file(tmp).await;
         }
+        let bytes = read_res?;
 
         let media_info = crate::domain::media::MediaInfo {
             category: MediaCategory::Audio,
@@ -872,7 +877,7 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
         .to_string();
 
         if transcribe && media_type_str == "audio" {
-            match transcribe_audio_local(&target_path).await {
+            match transcribe_audio_local(&self.config.store_dir, &target_path).await {
                 Some(txt) => transcript = Some(txt),
                 None => extra_note.push_str("; whisper CLI not installed, transcription skipped"),
             }
@@ -1107,9 +1112,10 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
                 ))
             })?;
 
+        let anchor_chat = Jid::from_str(&oldest.chat_jid).unwrap_or(chat);
         let req_id = client
             .fetch_message_history(
-                &chat,
+                &anchor_chat,
                 &oldest.id,
                 oldest.is_from_me,
                 oldest.timestamp.timestamp_millis(),
@@ -1251,34 +1257,42 @@ fn build_forward_protobuf(record: &MessageRecord) -> AppResult<wa::Message> {
     Ok(msg)
 }
 
-async fn transcribe_audio_local(audio_path: &Path) -> Option<String> {
-    let out_dir = std::env::temp_dir().join(format!("wa_whisper_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&out_dir);
+fn ensure_private_tmp_dir(store_dir: &Path) -> AppResult<PathBuf> {
+    let tmp_root = store_dir.join(".tmp");
+    crate::domain::security::enforce_private_dir(&tmp_root)?;
+    Ok(tmp_root)
+}
 
-    let result = Command::new("whisper")
-        .arg(audio_path)
-        .args(["--model", "base", "--output_format", "txt", "--output_dir"])
-        .arg(&out_dir)
-        .output()
-        .await;
-
-    let Ok(output) = result else {
-        let _ = std::fs::remove_dir_all(&out_dir);
-        return None;
-    };
-    if !output.status.success() {
-        let _ = std::fs::remove_dir_all(&out_dir);
+async fn transcribe_audio_local(store_dir: &Path, audio_path: &Path) -> Option<String> {
+    let tmp_root = ensure_private_tmp_dir(store_dir).ok()?;
+    let out_dir = tmp_root.join(format!("whisper_{}", Uuid::new_v4()));
+    if crate::domain::security::enforce_private_dir(&out_dir).is_err() {
         return None;
     }
 
-    let stem = audio_path.file_stem()?.to_string_lossy().to_string();
-    let txt_path = out_dir.join(format!("{stem}.txt"));
-    let text = tokio::fs::read_to_string(&txt_path)
-        .await
-        .ok()
-        .map(|s| s.trim().to_string());
+    let text = async {
+        let output = Command::new("whisper")
+            .arg(audio_path)
+            .args(["--model", "base", "--output_format", "txt", "--output_dir"])
+            .arg(&out_dir)
+            .output()
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stem = audio_path.file_stem()?.to_string_lossy().to_string();
+        let txt_path = out_dir.join(format!("{stem}.txt"));
+        tokio::fs::read_to_string(&txt_path)
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    .await;
+
     let _ = std::fs::remove_dir_all(&out_dir);
-    text.filter(|s| !s.is_empty())
+    text
 }
 
 #[allow(clippy::too_many_arguments)]

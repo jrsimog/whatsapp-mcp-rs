@@ -5,6 +5,7 @@ use reqwest::Client;
 use serde::Serialize;
 
 use crate::domain::models::{ActionResult, DownloadResult, GroupInfo, HealthResponse, SendResult};
+use crate::domain::security::INTERNAL_AUDITED_HEADER;
 use crate::domain::telemetry::UsageSummary;
 use crate::error::{AppError, AppResult};
 use crate::ports::gateway::WhatsAppGateway;
@@ -15,6 +16,7 @@ use crate::ports::gateway::WhatsAppGateway;
 pub struct HttpWhatsAppGateway {
     base_url: String,
     api_token: Option<String>,
+    audited_by_caller: bool,
     client: Client,
 }
 
@@ -114,8 +116,16 @@ impl HttpWhatsAppGateway {
         Self {
             base_url,
             api_token,
+            audited_by_caller: false,
             client,
         }
+    }
+
+    /// Marks mutating HTTP requests with `x-wa-mcp-audited: 1` when the caller (`mcp-stdio`)
+    /// already writes its own structured entry to `store/audit.jsonl`, preventing duplicate rows.
+    pub fn with_caller_audit(mut self, enabled: bool) -> Self {
+        self.audited_by_caller = enabled;
+        self
     }
 
     async fn get_json<R: serde::de::DeserializeOwned>(&self, path: &str) -> AppResult<R> {
@@ -155,6 +165,9 @@ impl HttpWhatsAppGateway {
         let mut req = self.client.post(&url).json(body);
         if let Some(ref tok) = self.api_token {
             req = req.bearer_auth(tok);
+        }
+        if self.audited_by_caller {
+            req = req.header(INTERNAL_AUDITED_HEADER, "1");
         }
 
         let resp = req
