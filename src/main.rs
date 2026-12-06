@@ -1,0 +1,793 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use rmcp::{ServiceExt, transport::stdio};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+use whatsapp_mcp_rs::adapters::http_gateway::HttpWhatsAppGateway;
+use whatsapp_mcp_rs::adapters::whatsapp_native::NativeWhatsAppAdapter;
+use whatsapp_mcp_rs::config::{
+    AppConfig, DEFAULT_API_BIND, DEFAULT_API_URL, QrMode, ToolsetsFilter,
+};
+use whatsapp_mcp_rs::daemon::http_api::build_router_full;
+use whatsapp_mcp_rs::domain::pairing::PairingHub;
+use whatsapp_mcp_rs::domain::security::{
+    SecurityPolicy, api_token_path, api_url_path, load_existing_api_token,
+    load_or_create_api_token, read_active_api_url, remove_active_api_url, resolve_api_url,
+    write_active_api_url,
+};
+use whatsapp_mcp_rs::domain::telemetry::{AuditLogger, UsageSummary};
+use whatsapp_mcp_rs::mcp::server::WhatsAppMcpServer;
+use whatsapp_mcp_rs::ports::gateway::WhatsAppGateway;
+use whatsapp_mcp_rs::storage::sqlite::SqliteMessageStore;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "whatsapp-mcp-rs",
+    version,
+    about = "High-performance native Rust WhatsApp daemon and MCP server"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the persistent WhatsApp protocol daemon + local HTTP control API (+ optional /mcp).
+    Daemon {
+        /// Directory holding `session.db`, `messages.db`, `.api_token`, and downloaded media.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Socket bind address for the local control HTTP API.
+        #[arg(long, env = "WA_MCP_API_BIND", default_value = DEFAULT_API_BIND)]
+        api_bind: String,
+        /// Fail instead of falling back to an ephemeral free port if `api_bind` is occupied.
+        #[arg(long, env = "WA_MCP_STRICT_PORT", default_value_t = false)]
+        strict_port: bool,
+        /// Optional bearer token protecting `/api/*` and `/mcp` (defaults to `store/.api_token`).
+        #[arg(long, env = "WA_MCP_API_TOKEN")]
+        api_token: Option<String>,
+        /// Optional WhatsApp Web version override (`MAJOR.MINOR.PATCH`).
+        #[arg(long, env = "WA_VERSION")]
+        wa_version: Option<String>,
+        /// Optional phone number (digits with country code) to pair via code instead of QR.
+        #[arg(long, env = "WA_PAIR_PHONE")]
+        pair_phone: Option<String>,
+        /// Device name shown in WhatsApp -> Linked Devices.
+        #[arg(long, env = "WA_DEVICE_NAME", default_value = "whatsapp-mcp-rs")]
+        device_name: String,
+        /// Linked Device icon/platform (desktop, chrome, firefox, safari, edge, opera, catalina).
+        #[arg(long, env = "WA_DEVICE_PLATFORM", default_value = "desktop")]
+        device_platform: String,
+        /// How pairing QR codes are displayed (`web`, `terminal`, or `none`).
+        #[arg(long, env = "WA_QR_MODE", default_value = "web")]
+        qr_mode: String,
+        /// Reject all mutating `/api/*` and `/mcp` write actions cleanly.
+        #[arg(long, env = "WA_MCP_READ_ONLY", default_value_t = false)]
+        read_only: bool,
+        /// Comma-separated list of permitted recipient phone numbers or JIDs.
+        #[arg(long, env = "WA_ALLOW_RECIPIENTS")]
+        allow_recipients: Option<String>,
+        /// Comma-separated list of permitted chat JIDs for both reads and writes.
+        #[arg(long, env = "WA_ALLOW_CHATS")]
+        allow_chats: Option<String>,
+        /// Colon-separated allowed root directories for outbound `send_file` / `send_audio`.
+        #[arg(long, env = "WA_SEND_DIRS")]
+        send_dirs: Option<String>,
+        /// Require two-step draft + `confirm_send` for outbound MCP messages and deletes.
+        #[arg(long, env = "WA_CONFIRM_SEND", default_value_t = false)]
+        confirm_send: bool,
+        /// Disable inbound Unicode bidi/control-char scrubbing (enabled by default).
+        #[arg(long, env = "WA_NO_SCRUB", default_value_t = false)]
+        no_scrub: bool,
+        /// Comma-separated MCP toolsets for `/mcp` (`all` or subset of `core,messaging,media,admin`).
+        #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "all")]
+        toolsets: String,
+        /// Expose Streamable HTTP MCP endpoint on `/mcp` protected by Bearer auth.
+        #[arg(long, env = "WA_ENABLE_HTTP_MCP", default_value_t = true)]
+        enable_http_mcp: bool,
+    },
+    /// Run the MCP server over stdio (logs to stderr only).
+    Mcp {
+        /// Directory holding `messages.db` and `.api_token`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Base URL of the running `whatsapp-mcp-rs daemon` HTTP API (auto-discovers `.api_url` when omitted).
+        #[arg(long, env = "WA_MCP_API_URL")]
+        api_url: Option<String>,
+        /// Optional bearer token (defaults to reading `store/.api_token` if present).
+        #[arg(long, env = "WA_MCP_API_TOKEN")]
+        api_token: Option<String>,
+        /// Reject all mutating MCP write tools cleanly (prompt-injection protection).
+        #[arg(long, env = "WA_MCP_READ_ONLY", default_value_t = false)]
+        read_only: bool,
+        /// Comma-separated list of permitted recipient phone numbers or JIDs.
+        #[arg(long, env = "WA_ALLOW_RECIPIENTS")]
+        allow_recipients: Option<String>,
+        /// Comma-separated list of permitted chat JIDs for both reads and writes.
+        #[arg(long, env = "WA_ALLOW_CHATS")]
+        allow_chats: Option<String>,
+        /// Colon-separated allowed root directories for outbound `send_file` / `send_audio`.
+        #[arg(long, env = "WA_SEND_DIRS")]
+        send_dirs: Option<String>,
+        /// Require two-step draft + `confirm_send` for outbound MCP messages and deletes.
+        #[arg(long, env = "WA_CONFIRM_SEND", default_value_t = false)]
+        confirm_send: bool,
+        /// Disable inbound Unicode bidi/control-char scrubbing (enabled by default).
+        #[arg(long, env = "WA_NO_SCRUB", default_value_t = false)]
+        no_scrub: bool,
+        /// Comma-separated MCP toolsets (`all` or subset of `core,messaging,media,admin`).
+        #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "all")]
+        toolsets: String,
+    },
+    /// Query `/api/health` on the running daemon and print JSON diagnostics.
+    Health {
+        /// Directory holding `.api_token` and `.api_url`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Base URL of the running `whatsapp-mcp-rs daemon` HTTP API (auto-discovers `.api_url` when omitted).
+        #[arg(long, env = "WA_MCP_API_URL")]
+        api_url: Option<String>,
+        /// Optional bearer token (defaults to reading `store/.api_token` if present).
+        #[arg(long, env = "WA_MCP_API_TOKEN")]
+        api_token: Option<String>,
+    },
+    /// Print live RAM/CPU/disk consumption and per-tool latency/token usage stats.
+    Stats {
+        /// Directory holding `messages.db`, `.api_token`, and `.api_url`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Base URL of the running `whatsapp-mcp-rs daemon` HTTP API (auto-discovers `.api_url` when omitted).
+        #[arg(long, env = "WA_MCP_API_URL")]
+        api_url: Option<String>,
+        /// Optional bearer token (defaults to reading `store/.api_token` if present).
+        #[arg(long, env = "WA_MCP_API_TOKEN")]
+        api_token: Option<String>,
+        /// Aggregation window in hours (default 24).
+        #[arg(long, default_value_t = 24)]
+        window_hours: u64,
+        /// Output raw JSON instead of a human-readable summary table.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run a local security, SQLite, LID-mapping, and connectivity self-check.
+    Doctor {
+        /// Directory holding `session.db`, `messages.db`, `.api_token`, `.api_url`, and media.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Base URL of the running `whatsapp-mcp-rs daemon` HTTP API (auto-discovers `.api_url` when omitted).
+        #[arg(long, env = "WA_MCP_API_URL")]
+        api_url: Option<String>,
+        /// Optional bearer token (defaults to reading `store/.api_token` if present).
+        #[arg(long, env = "WA_MCP_API_TOKEN")]
+        api_token: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let cli = Cli::parse();
+
+    match cli.command {
+        Command::Daemon {
+            store_dir,
+            api_bind,
+            strict_port,
+            api_token,
+            wa_version,
+            pair_phone,
+            device_name,
+            device_platform,
+            qr_mode,
+            read_only,
+            allow_recipients,
+            allow_chats,
+            send_dirs,
+            confirm_send,
+            no_scrub,
+            toolsets,
+            enable_http_mcp,
+        } => {
+            run_daemon(DaemonOptions {
+                store_dir,
+                api_bind,
+                strict_port,
+                api_token,
+                wa_version,
+                pair_phone,
+                device_name,
+                device_platform,
+                qr_mode,
+                read_only,
+                allow_recipients,
+                allow_chats,
+                send_dirs,
+                confirm_send,
+                scrub_inbound: !no_scrub,
+                toolsets,
+                enable_http_mcp,
+            })
+            .await
+        }
+        Command::Mcp {
+            store_dir,
+            api_url,
+            api_token,
+            read_only,
+            allow_recipients,
+            allow_chats,
+            send_dirs,
+            confirm_send,
+            no_scrub,
+            toolsets,
+        } => {
+            run_mcp(McpOptions {
+                store_dir,
+                api_url,
+                api_token,
+                read_only,
+                allow_recipients,
+                allow_chats,
+                send_dirs,
+                confirm_send,
+                scrub_inbound: !no_scrub,
+                toolsets,
+            })
+            .await
+        }
+        Command::Health {
+            store_dir,
+            api_url,
+            api_token,
+        } => run_health(store_dir, api_url, api_token).await,
+        Command::Stats {
+            store_dir,
+            api_url,
+            api_token,
+            window_hours,
+            json,
+        } => run_stats(store_dir, api_url, api_token, window_hours, json).await,
+        Command::Doctor {
+            store_dir,
+            api_url,
+            api_token,
+        } => run_doctor(store_dir, api_url, api_token).await,
+    }
+}
+
+struct DaemonOptions {
+    store_dir: PathBuf,
+    api_bind: String,
+    strict_port: bool,
+    api_token: Option<String>,
+    wa_version: Option<String>,
+    pair_phone: Option<String>,
+    device_name: String,
+    device_platform: String,
+    qr_mode: String,
+    read_only: bool,
+    allow_recipients: Option<String>,
+    allow_chats: Option<String>,
+    send_dirs: Option<String>,
+    confirm_send: bool,
+    scrub_inbound: bool,
+    toolsets: String,
+    enable_http_mcp: bool,
+}
+
+struct McpOptions {
+    store_dir: PathBuf,
+    api_url: Option<String>,
+    api_token: Option<String>,
+    read_only: bool,
+    allow_recipients: Option<String>,
+    allow_chats: Option<String>,
+    send_dirs: Option<String>,
+    confirm_send: bool,
+    scrub_inbound: bool,
+    toolsets: String,
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("whatsapp_mcp_rs=info,warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+}
+
+fn build_security_policy(
+    read_only: bool,
+    allow_recipients: Option<&str>,
+    allow_chats: Option<&str>,
+    send_dirs: Option<&str>,
+    store_dir: &Path,
+    confirm_send: bool,
+    scrub_inbound: bool,
+) -> anyhow::Result<SecurityPolicy> {
+    let policy = SecurityPolicy::new(read_only, allow_recipients)
+        .context("invalid --allow-recipients")?
+        .with_allowed_chats(allow_chats)
+        .context("invalid --allow-chats")?
+        .with_store_dir(Some(store_dir))
+        .with_send_dirs(send_dirs)
+        .context("invalid --send-dirs")?
+        .with_confirm_send(confirm_send)
+        .with_scrub_inbound(scrub_inbound);
+    Ok(policy)
+}
+
+async fn bind_with_fallback(requested: &str, strict_port: bool) -> anyhow::Result<TcpListener> {
+    match TcpListener::bind(requested).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && !strict_port => {
+            let host = requested
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .filter(|h| !h.is_empty())
+                .unwrap_or("127.0.0.1");
+            let fallback_bind = format!("{host}:0");
+            let listener = TcpListener::bind(&fallback_bind).await.with_context(|| {
+                format!("port '{requested}' in use and fallback bind '{fallback_bind}' failed")
+            })?;
+            let actual = listener.local_addr()?;
+            warn!(
+                requested,
+                fallback = %actual,
+                "requested port already in use; bound free ephemeral port"
+            );
+            Ok(listener)
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("failed binding HTTP control API to {requested}"))
+        }
+    }
+}
+
+async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
+    let qr_mode = QrMode::parse(&opts.qr_mode).context("invalid --qr-mode")?;
+    let toolsets = ToolsetsFilter::parse(&opts.toolsets).context("invalid --toolsets")?;
+    let token = load_or_create_api_token(&opts.store_dir, opts.api_token.as_deref())
+        .context("failed provisioning daemon API token")?;
+    let security = build_security_policy(
+        opts.read_only,
+        opts.allow_recipients.as_deref(),
+        opts.allow_chats.as_deref(),
+        opts.send_dirs.as_deref(),
+        &opts.store_dir,
+        opts.confirm_send,
+        opts.scrub_inbound,
+    )?;
+
+    let listener = bind_with_fallback(&opts.api_bind, opts.strict_port).await?;
+    let bound_addr = listener.local_addr()?.to_string();
+
+    let mut config = AppConfig {
+        store_dir: opts.store_dir.clone(),
+        api_bind: bound_addr.clone(),
+        api_url: format!("http://{bound_addr}"),
+        strict_port: opts.strict_port,
+        api_token: Some(token.clone()),
+        wa_version: opts.wa_version,
+        pair_phone: opts.pair_phone,
+        device_name: opts.device_name,
+        device_platform: opts.device_platform,
+        qr_mode,
+        read_only: opts.read_only,
+        allow_recipients: opts.allow_recipients,
+        allow_chats: opts.allow_chats,
+        send_dirs: opts.send_dirs,
+        confirm_send: opts.confirm_send,
+        scrub_inbound: opts.scrub_inbound,
+        toolsets: opts.toolsets,
+        enable_http_mcp: opts.enable_http_mcp,
+    };
+    let actual_url = config.local_browser_base_url();
+    config.api_url = actual_url.clone();
+    if let Err(err) = write_active_api_url(&opts.store_dir, &actual_url) {
+        warn!("failed writing .api_url discovery file: {err}");
+    }
+
+    let store = SqliteMessageStore::open(&config.messages_db_path())
+        .context("failed opening SQLite message store")?;
+    let audit = match AuditLogger::new(&opts.store_dir) {
+        Ok(logger) => {
+            if let Ok(pruned) = logger.prune_old_entries(30, false)
+                && pruned > 0
+            {
+                info!(pruned, "pruned old audit log entries");
+            }
+            Some(Arc::new(logger))
+        }
+        Err(err) => {
+            warn!("failed initializing audit logger: {err}");
+            None
+        }
+    };
+
+    let pairing = Arc::new(PairingHub::new());
+    let adapter = Arc::new(
+        NativeWhatsAppAdapter::new(config.clone(), store.clone(), pairing.clone())
+            .context("failed initializing native WhatsApp adapter")?,
+    );
+
+    let router = build_router_full(
+        adapter.clone(),
+        pairing,
+        Some(token),
+        security,
+        Some(store),
+        audit,
+        toolsets,
+        opts.store_dir.clone(),
+        opts.enable_http_mcp,
+    );
+    info!(
+        bind = %bound_addr,
+        api_url = %actual_url,
+        read_only = opts.read_only,
+        http_mcp = opts.enable_http_mcp,
+        "HTTP control API listening (bearer auth enabled)"
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let supervisor_adapter = adapter.clone();
+    let supervisor_handle = tokio::spawn(async move {
+        if let Err(err) = supervisor_adapter.run_supervisor(shutdown_rx).await {
+            error!("whatsapp supervisor exited with error: {err}");
+        }
+    });
+
+    let mut http_shutdown_rx = shutdown_tx.subscribe();
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        while !*http_shutdown_rx.borrow() {
+            if http_shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let ctrl_c_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("shutdown signal received, stopping daemon...");
+        let _ = ctrl_c_tx.send(true);
+    });
+
+    let serve_result = server.await;
+    let _ = shutdown_tx.send(true);
+    let _ = supervisor_handle.await;
+    remove_active_api_url(&opts.store_dir);
+
+    serve_result.context("HTTP control server failed")?;
+    Ok(())
+}
+
+async fn run_mcp(opts: McpOptions) -> anyhow::Result<()> {
+    let toolsets = ToolsetsFilter::parse(&opts.toolsets).context("invalid --toolsets")?;
+    let token = load_existing_api_token(&opts.store_dir, opts.api_token.as_deref())
+        .context("failed reading API token")?;
+    let resolved_url = resolve_api_url(&opts.store_dir, opts.api_url.as_deref(), DEFAULT_API_URL);
+    let security = build_security_policy(
+        opts.read_only,
+        opts.allow_recipients.as_deref(),
+        opts.allow_chats.as_deref(),
+        opts.send_dirs.as_deref(),
+        &opts.store_dir,
+        opts.confirm_send,
+        opts.scrub_inbound,
+    )?;
+
+    let config = AppConfig {
+        store_dir: opts.store_dir.clone(),
+        api_url: resolved_url.clone(),
+        ..Default::default()
+    };
+
+    let store = SqliteMessageStore::open(&config.messages_db_path())
+        .context("failed opening SQLite message store")?;
+    if let Ok(stats) = store.stats()
+        && stats.lid_mappings == 0
+        && config.session_db_path().exists()
+        && let Ok(synced) = store.sync_lid_mappings_from_session_db(&config.session_db_path())
+        && synced > 0
+    {
+        info!(synced, "synced LID mappings from session.db on MCP startup");
+    }
+
+    let audit = AuditLogger::new(&opts.store_dir).ok().map(Arc::new);
+    let gateway: Arc<dyn WhatsAppGateway> =
+        Arc::new(HttpWhatsAppGateway::new(resolved_url.clone(), token));
+    let server = WhatsAppMcpServer::new_with_options(
+        store,
+        gateway,
+        security,
+        toolsets,
+        audit,
+        "mcp-stdio".to_string(),
+        opts.store_dir,
+    );
+
+    info!(
+        api_url = %resolved_url,
+        read_only = opts.read_only,
+        confirm_send = opts.confirm_send,
+        tools = server.active_tools().len(),
+        "starting WhatsApp MCP server on stdio"
+    );
+    let running = server.serve(stdio()).await?;
+    running.waiting().await?;
+    Ok(())
+}
+
+async fn run_health(
+    store_dir: PathBuf,
+    api_url: Option<String>,
+    api_token: Option<String>,
+) -> anyhow::Result<()> {
+    let token = load_existing_api_token(&store_dir, api_token.as_deref())
+        .context("failed reading API token")?;
+    let resolved_url = resolve_api_url(&store_dir, api_url.as_deref(), DEFAULT_API_URL);
+    let gateway = HttpWhatsAppGateway::new(resolved_url, token);
+    let health = gateway.health().await?;
+    println!("{}", serde_json::to_string_pretty(&health)?);
+    Ok(())
+}
+
+async fn run_stats(
+    store_dir: PathBuf,
+    api_url: Option<String>,
+    api_token: Option<String>,
+    window_hours: u64,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let token = load_existing_api_token(&store_dir, api_token.as_deref())
+        .context("failed reading API token")?;
+    let resolved_url = resolve_api_url(&store_dir, api_url.as_deref(), DEFAULT_API_URL);
+    let gateway = HttpWhatsAppGateway::new(resolved_url, token);
+
+    let summary: UsageSummary = match gateway.usage_stats(window_hours).await {
+        Ok(live) => live,
+        Err(err) => {
+            let db_path = store_dir.join("messages.db");
+            if !db_path.exists() {
+                return Err(err.into());
+            }
+            let store = SqliteMessageStore::open(&db_path)?;
+            store.usage_stats(window_hours, &store_dir)?
+        }
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
+    print_stats_table(&summary);
+    Ok(())
+}
+
+fn print_stats_table(s: &UsageSummary) {
+    println!(
+        "=== whatsapp-mcp-rs v{} — Consumo y Uso ({}h) ===",
+        env!("CARGO_PKG_VERSION"),
+        s.window_hours
+    );
+    println!(
+        "Proceso PID {:?} | Threads: {:?} | CPU acumulada: {:?} ms",
+        s.resources.pid, s.resources.threads, s.resources.cpu_time_ms
+    );
+    println!(
+        "RAM privada real (Private_Dirty): {} KB | PSS: {} KB | RSS: {} KB | Swap: {} KB",
+        s.resources.private_dirty_kb.unwrap_or(0),
+        s.resources.pss_kb.unwrap_or(0),
+        s.resources.rss_kb.unwrap_or(0),
+        s.resources.swap_kb.unwrap_or(0),
+    );
+    println!(
+        "Disco store: messages.db={:.2} MB, WAL={:.2} MB, session.db={:.2} MB, audit={:.1} KB, media={:.2} MB",
+        s.resources.messages_db_bytes as f64 / 1_048_576.0,
+        s.resources.messages_wal_bytes as f64 / 1_048_576.0,
+        s.resources.session_db_bytes as f64 / 1_048_576.0,
+        s.resources.audit_log_bytes as f64 / 1024.0,
+        s.resources.media_dir_bytes as f64 / 1_048_576.0,
+    );
+    println!(
+        "Indice SQLite: {} chats | {} mensajes | {} contactos | {} mapeos LID | {} reacciones",
+        s.store.chats, s.store.messages, s.store.contacts, s.store.lid_mappings, s.store.reactions
+    );
+    println!(
+        "Uso ventana ({}h): {} llamadas | {} errores | {} bytes (~{} tokens estimados)",
+        s.window_hours, s.total_calls, s.total_errors, s.total_response_bytes, s.total_est_tokens
+    );
+
+    if s.by_tool.is_empty() {
+        println!("(sin llamadas registradas en la ventana)");
+        return;
+    }
+
+    println!(
+        "\n{:<26} {:>6} {:>6} {:>8} {:>8} {:>8} {:>10} {:>9}",
+        "Herramienta", "Calls", "Errs", "Avg(ms)", "p50(ms)", "p95(ms)", "Bytes", "~Tokens"
+    );
+    println!("{}", "-".repeat(87));
+    for t in &s.by_tool {
+        println!(
+            "{:<26} {:>6} {:>6} {:>8.2} {:>8.2} {:>8.2} {:>10} {:>9}",
+            t.tool, t.calls, t.errors, t.avg_ms, t.p50_ms, t.p95_ms, t.total_bytes, t.est_tokens
+        );
+    }
+}
+
+async fn run_doctor(
+    store_dir: PathBuf,
+    api_url: Option<String>,
+    api_token: Option<String>,
+) -> anyhow::Result<()> {
+    let mut warnings = 0u32;
+    let mut failures = 0u32;
+
+    println!(
+        "=== whatsapp-mcp-rs v{} Doctor ===",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("Store dir: {}", store_dir.display());
+    let discovered_url = read_active_api_url(&store_dir);
+    let resolved_url = resolve_api_url(&store_dir, api_url.as_deref(), DEFAULT_API_URL);
+    let url_source = if api_url.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        "CLI/env override"
+    } else if discovered_url.is_some() {
+        ".api_url autodiscovery"
+    } else {
+        "default port 18785"
+    };
+    println!("API URL: {} (origen: {})", resolved_url, url_source);
+    if api_url_path(&store_dir).exists() && discovered_url.is_none() {
+        println!("[WARN] .api_url existe pero está vacío");
+        warnings += 1;
+    }
+
+    if store_dir.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&store_dir)?.permissions().mode() & 0o777;
+            if mode == 0o700 {
+                println!("[PASS] Permisos store_dir: {:03o}", mode);
+            } else {
+                println!("[WARN] Permisos store_dir: {:03o} (esperado 700)", mode);
+                warnings += 1;
+            }
+        }
+    } else {
+        println!("[FAIL] store_dir no existe todavía");
+        failures += 1;
+    }
+
+    let tok_path = api_token_path(&store_dir);
+    if tok_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&tok_path)?.permissions().mode() & 0o777;
+            if mode == 0o600 {
+                println!("[PASS] Bearer token en .api_token ({:03o})", mode);
+            } else {
+                println!("[WARN] .api_token con permisos {:03o} (esperado 600)", mode);
+                warnings += 1;
+            }
+        }
+    } else {
+        println!("[WARN] .api_token no encontrado");
+        warnings += 1;
+    }
+
+    let msg_db = store_dir.join("messages.db");
+    if msg_db.exists() {
+        match SqliteMessageStore::open(&msg_db) {
+            Ok(store) => match store.stats() {
+                Ok(st) => {
+                    println!(
+                        "[PASS] messages.db WAL+FTS5: {} chats, {} msgs, {} contactos, {} LID mappings",
+                        st.chats, st.messages, st.contacts, st.lid_mappings
+                    );
+                    if st.lid_mappings == 0 && store_dir.join("session.db").exists() {
+                        println!(
+                            "[WARN] lid_mappings=0 en messages.db (reinicia daemon para sincronizar)"
+                        );
+                        warnings += 1;
+                    }
+                }
+                Err(e) => {
+                    println!("[FAIL] Error leyendo stats SQLite: {e}");
+                    failures += 1;
+                }
+            },
+            Err(e) => {
+                println!("[FAIL] No se pudo abrir messages.db: {e}");
+                failures += 1;
+            }
+        }
+    } else {
+        println!("[WARN] messages.db aún no existe");
+        warnings += 1;
+    }
+
+    let sess_db = store_dir.join("session.db");
+    if sess_db.exists() {
+        let own = SqliteMessageStore::read_own_pn_from_session_db(&sess_db);
+        println!("[PASS] session.db presente (own_jid={:?})", own);
+    } else {
+        println!("[WARN] session.db no encontrado (requiere vinculación QR/código)");
+        warnings += 1;
+    }
+
+    let token = load_existing_api_token(&store_dir, api_token.as_deref())?;
+    let gateway = HttpWhatsAppGateway::new(resolved_url.clone(), token.clone());
+    match gateway.health().await {
+        Ok(h) => {
+            println!(
+                "[PASS] Daemon /api/health: status={:?}, jid={:?}, source={:?}, uptime={}s",
+                h.protocol.status,
+                h.protocol.connected_jid,
+                h.protocol.version_source,
+                h.protocol.uptime_seconds
+            );
+        }
+        Err(e) => {
+            println!("[FAIL] Daemon no responde en {}: {e}", resolved_url);
+            failures += 1;
+        }
+    }
+
+    for tool_bin in ["ffmpeg", "whisper"] {
+        let found = which_in_path(tool_bin);
+        if found {
+            println!("[PASS] Binario opcional '{tool_bin}' disponible en PATH");
+        } else {
+            println!("[INFO] Binario opcional '{tool_bin}' no encontrado en PATH");
+        }
+    }
+
+    println!(
+        "\nResumen Doctor: {} fallos, {} advertencias",
+        failures, warnings
+    );
+    if failures > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn which_in_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("failed installing SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

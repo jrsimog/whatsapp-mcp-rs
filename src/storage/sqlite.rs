@@ -1,0 +1,1440 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter, types::Value,
+};
+
+use crate::domain::jid::{extract_phone, is_group_jid, normalize_recipient};
+use crate::domain::models::{
+    ChatSortBy, ChatSummary, ContactRecord, MessageContext, MessageQuery, MessageRecord,
+    ReactionRecord, StoreStats,
+};
+use crate::domain::security::{enforce_private_dir, enforce_private_file};
+use crate::domain::telemetry::{
+    ToolUsageStat, UsageSummary, collect_process_stats, percentile_sorted,
+};
+use crate::error::{AppError, AppResult};
+
+/// Input record for inserting or updating a chat row.
+#[derive(Debug, Clone)]
+pub struct UpsertChat<'a> {
+    pub jid: &'a str,
+    pub name: Option<&'a str>,
+    pub last_message_time: Option<DateTime<Utc>>,
+}
+
+/// Input record for inserting or updating a contact row.
+#[derive(Debug, Clone)]
+pub struct UpsertContact<'a> {
+    pub jid: &'a str,
+    pub phone: &'a str,
+    pub push_name: Option<&'a str>,
+    pub full_name: Option<&'a str>,
+}
+
+/// Input record for inserting or updating a message row (also updates FTS5 via triggers).
+#[derive(Debug, Clone)]
+pub struct UpsertMessage {
+    pub id: String,
+    pub chat_jid: String,
+    pub chat_name: Option<String>,
+    pub sender: String,
+    pub content: String,
+    pub timestamp: DateTime<Utc>,
+    pub is_from_me: bool,
+    pub media_type: Option<String>,
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub quoted_message_id: Option<String>,
+    pub is_edited: bool,
+    pub is_deleted: bool,
+    pub is_forwarded: bool,
+    pub direct_path: Option<String>,
+    pub media_url: Option<String>,
+    pub media_key: Option<Vec<u8>>,
+    pub file_sha256: Option<Vec<u8>>,
+    pub file_enc_sha256: Option<Vec<u8>>,
+    pub file_length: Option<u64>,
+}
+
+/// High-performance SQLite WAL store with FTS5 indexing, LID resolution, and reactions.
+#[derive(Clone)]
+pub struct SqliteMessageStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+const BASE_MESSAGE_SELECT: &str = r#"
+SELECT
+    m.id,
+    m.chat_jid,
+    COALESCE(lm_sender.pn_jid, m.sender) AS resolved_sender,
+    COALESCE(
+        NULLIF(ct.full_name, ''),
+        NULLIF(ct_pn.full_name, ''),
+        NULLIF(ct.push_name, ''),
+        NULLIF(ct_pn.push_name, ''),
+        (SELECT COALESCE(NULLIF(ct2.full_name, ''), NULLIF(ct2.push_name, ''))
+         FROM lid_mappings lm_s2
+         JOIN contacts ct2 ON ct2.jid = lm_s2.lid
+         WHERE lm_s2.pn_jid = m.sender
+           AND (COALESCE(ct2.full_name, '') <> '' OR COALESCE(ct2.push_name, '') <> '')
+         LIMIT 1),
+        NULLIF(sc.name, '')
+    ) AS sender_name,
+    CASE
+        WHEN c.is_group = 1 THEN NULLIF(c.name, '')
+        ELSE COALESCE(
+            NULLIF(c_ct.full_name, ''),
+            NULLIF(c_pn_ct.full_name, ''),
+            NULLIF(c_ct.push_name, ''),
+            NULLIF(c_pn_ct.push_name, ''),
+            (SELECT COALESCE(NULLIF(ct3.full_name, ''), NULLIF(ct3.push_name, ''))
+             FROM lid_mappings lm_c2
+             JOIN contacts ct3 ON ct3.jid = lm_c2.lid
+             WHERE lm_c2.pn_jid = m.chat_jid
+               AND (COALESCE(ct3.full_name, '') <> '' OR COALESCE(ct3.push_name, '') <> '')
+             LIMIT 1),
+            NULLIF(c.name, ''),
+            NULLIF(c_pn.name, '')
+        )
+    END AS chat_name,
+    m.content,
+    m.timestamp,
+    m.is_from_me,
+    m.media_type,
+    m.filename,
+    m.mime_type,
+    m.quoted_message_id,
+    m.is_edited,
+    m.is_deleted,
+    m.is_forwarded,
+    m.direct_path,
+    m.media_url,
+    m.media_key,
+    m.file_sha256,
+    m.file_enc_sha256,
+    m.file_length
+FROM messages m
+LEFT JOIN lid_mappings lm_sender ON m.sender = lm_sender.lid
+LEFT JOIN lid_mappings lm_chat ON m.chat_jid = lm_chat.lid
+LEFT JOIN chats c ON m.chat_jid = c.jid
+LEFT JOIN chats c_pn ON lm_chat.pn_jid = c_pn.jid
+LEFT JOIN contacts ct ON m.sender = ct.jid
+LEFT JOIN contacts ct_pn ON lm_sender.pn_jid = ct_pn.jid
+LEFT JOIN contacts c_ct ON m.chat_jid = c_ct.jid
+LEFT JOIN contacts c_pn_ct ON lm_chat.pn_jid = c_pn_ct.jid
+LEFT JOIN chats sc ON COALESCE(lm_sender.pn_jid, m.sender) = sc.jid
+"#;
+
+const CHAT_DISPLAY_NAME_EXPR: &str = r#"
+CASE
+    WHEN c.is_group = 1 THEN NULLIF(c.name, '')
+    ELSE COALESCE(
+        NULLIF(ct_direct.full_name, ''),
+        NULLIF(ct.full_name, ''),
+        NULLIF(ct_direct.push_name, ''),
+        NULLIF(ct.push_name, ''),
+        (SELECT COALESCE(NULLIF(ct2.full_name, ''), NULLIF(ct2.push_name, ''))
+         FROM lid_mappings lm2
+         JOIN contacts ct2 ON ct2.jid = lm2.lid
+         WHERE lm2.pn_jid = c.jid
+           AND (COALESCE(ct2.full_name, '') <> '' OR COALESCE(ct2.push_name, '') <> '')
+         LIMIT 1),
+        NULLIF(c.name, ''),
+        NULLIF(cp.name, '')
+    )
+END
+"#;
+
+impl SqliteMessageStore {
+    /// Opens (or creates) a WAL-enabled SQLite database at `path` with strict `0700`/`0600` perms.
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            enforce_private_dir(parent)?;
+        }
+
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA cache_size = -16000;
+            "#,
+        )?;
+
+        Self::init_schema(&conn)?;
+        enforce_private_file(path)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn init_schema(conn: &Connection) -> AppResult<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS chats (
+                jid TEXT PRIMARY KEY,
+                name TEXT,
+                is_group INTEGER NOT NULL DEFAULT 0,
+                last_message_time INTEGER,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                jid TEXT PRIMARY KEY,
+                phone TEXT NOT NULL,
+                push_name TEXT,
+                full_name TEXT,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT NOT NULL,
+                chat_jid TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                timestamp INTEGER NOT NULL,
+                is_from_me INTEGER NOT NULL DEFAULT 0,
+                media_type TEXT,
+                filename TEXT,
+                mime_type TEXT,
+                quoted_message_id TEXT,
+                is_edited INTEGER NOT NULL DEFAULT 0,
+                is_deleted INTEGER NOT NULL DEFAULT 0,
+                is_forwarded INTEGER NOT NULL DEFAULT 0,
+                direct_path TEXT,
+                media_url TEXT,
+                media_key BLOB,
+                file_sha256 BLOB,
+                file_enc_sha256 BLOB,
+                file_length INTEGER,
+                PRIMARY KEY (id, chat_jid)
+            );
+
+            CREATE TABLE IF NOT EXISTS lid_mappings (
+                lid TEXT PRIMARY KEY,
+                pn_jid TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS reactions (
+                message_id TEXT NOT NULL,
+                chat_jid TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                PRIMARY KEY (message_id, chat_jid, sender)
+            );
+
+            CREATE TABLE IF NOT EXISTS tool_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                latency_ms REAL NOT NULL,
+                response_bytes INTEGER NOT NULL,
+                est_tokens INTEGER NOT NULL,
+                success INTEGER NOT NULL
+            );
+            "#,
+        )?;
+
+        Self::migrate_messages_columns(conn)?;
+
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON messages(sender, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_chats_last_time ON chats(last_message_time DESC);
+            CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
+            CREATE INDEX IF NOT EXISTS idx_lid_pn ON lid_mappings(pn_jid);
+            CREATE INDEX IF NOT EXISTS idx_reactions_msg ON reactions(chat_jid, message_id);
+            CREATE INDEX IF NOT EXISTS idx_tool_usage_ts ON tool_usage(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_tool_usage_tool ON tool_usage(tool);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                content,
+                content='messages',
+                content_rowid='rowid',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+                INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+            END;
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn migrate_messages_columns(conn: &Connection) -> AppResult<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<HashSet<_>, _>>()?;
+
+        let additions = [
+            (
+                "quoted_message_id",
+                "ALTER TABLE messages ADD COLUMN quoted_message_id TEXT",
+            ),
+            (
+                "is_edited",
+                "ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "is_deleted",
+                "ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "is_forwarded",
+                "ALTER TABLE messages ADD COLUMN is_forwarded INTEGER NOT NULL DEFAULT 0",
+            ),
+        ];
+
+        for (col, ddl) in additions {
+            if !cols.contains(col) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stats(&self) -> AppResult<StoreStats> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let chats: i64 = conn.query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0))?;
+        let messages: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let contacts: i64 = conn.query_row("SELECT COUNT(*) FROM contacts", [], |r| r.get(0))?;
+        let lid_mappings: i64 =
+            conn.query_row("SELECT COUNT(*) FROM lid_mappings", [], |r| r.get(0))?;
+        let reactions: i64 = conn.query_row("SELECT COUNT(*) FROM reactions", [], |r| r.get(0))?;
+        Ok(StoreStats {
+            chats: chats.max(0) as u64,
+            messages: messages.max(0) as u64,
+            contacts: contacts.max(0) as u64,
+            lid_mappings: lid_mappings.max(0) as u64,
+            reactions: reactions.max(0) as u64,
+        })
+    }
+
+    pub fn upsert_chat(&self, chat: UpsertChat<'_>) -> AppResult<()> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let now = Utc::now().timestamp();
+        let last_ts = chat.last_message_time.map(|dt| dt.timestamp());
+        let is_group = i64::from(is_group_jid(chat.jid));
+
+        conn.execute(
+            r#"
+            INSERT INTO chats (jid, name, is_group, last_message_time, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(jid) DO UPDATE SET
+                name = COALESCE(NULLIF(excluded.name, ''), chats.name),
+                last_message_time = CASE
+                    WHEN excluded.last_message_time IS NULL THEN chats.last_message_time
+                    WHEN chats.last_message_time IS NULL THEN excluded.last_message_time
+                    WHEN excluded.last_message_time > chats.last_message_time THEN excluded.last_message_time
+                    ELSE chats.last_message_time
+                END,
+                updated_at = excluded.updated_at
+            "#,
+            params![chat.jid, chat.name, is_group, last_ts, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_contact(&self, contact: UpsertContact<'_>) -> AppResult<()> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let now = Utc::now().timestamp();
+        conn.execute(
+            r#"
+            INSERT INTO contacts (jid, phone, push_name, full_name, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(jid) DO UPDATE SET
+                phone = COALESCE(NULLIF(excluded.phone, ''), contacts.phone),
+                push_name = COALESCE(NULLIF(excluded.push_name, ''), contacts.push_name),
+                full_name = COALESCE(NULLIF(excluded.full_name, ''), contacts.full_name),
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                contact.jid,
+                contact.phone,
+                contact.push_name,
+                contact.full_name,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_lid_mapping(&self, lid: &str, pn_jid: &str) -> AppResult<()> {
+        self.upsert_lid_mappings_batch(&[(lid.to_string(), pn_jid.to_string())])
+    }
+
+    /// Inserts or updates a batch of `LID <-> phone JID` mappings in a single transaction.
+    pub fn upsert_lid_mappings_batch(&self, pairs: &[(String, String)]) -> AppResult<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now().timestamp();
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO lid_mappings (lid, pn_jid, phone, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(lid) DO UPDATE SET
+                    pn_jid = excluded.pn_jid,
+                    phone = excluded.phone,
+                    updated_at = excluded.updated_at
+                "#,
+            )?;
+            for (lid, pn) in pairs {
+                let lid_trim = lid.trim();
+                let pn_trim = pn.trim();
+                if lid_trim.is_empty() || pn_trim.is_empty() {
+                    continue;
+                }
+                let phone = extract_phone(pn_trim);
+                stmt.execute(params![lid_trim, pn_trim, phone, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Synchronizes LID <-> Phone mappings in bulk from `whatsapp-rust`'s `session.db` (read-only).
+    pub fn sync_lid_mappings_from_session_db(&self, session_db_path: &Path) -> AppResult<usize> {
+        if !session_db_path.exists() {
+            return Ok(0);
+        }
+        let s_conn = Connection::open_with_flags(
+            session_db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = s_conn.busy_timeout(std::time::Duration::from_millis(2000));
+
+        let has_table: i64 = s_conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lid_pn_mapping'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_table == 0 {
+            return Ok(0);
+        }
+
+        let mut stmt = s_conn.prepare(
+            "SELECT lid, phone_number FROM lid_pn_mapping WHERE lid <> '' AND phone_number <> ''",
+        )?;
+        let raw_pairs: Vec<(String, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut normalized = Vec::with_capacity(raw_pairs.len());
+        for (raw_lid, raw_pn) in raw_pairs {
+            let lid_clean = raw_lid.trim();
+            let pn_clean = raw_pn.trim();
+            if lid_clean.is_empty() || pn_clean.is_empty() {
+                continue;
+            }
+            let lid_jid = if lid_clean.contains('@') {
+                lid_clean.to_string()
+            } else {
+                format!("{lid_clean}@lid")
+            };
+            let pn_jid = match normalize_recipient(pn_clean) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if lid_jid.ends_with("@lid") && pn_jid.ends_with("@s.whatsapp.net") {
+                normalized.push((lid_jid, pn_jid));
+            }
+        }
+
+        let count = normalized.len();
+        self.upsert_lid_mappings_batch(&normalized)?;
+        Ok(count)
+    }
+
+    /// Reads our own connected phone JID from `session.db`'s `device` table in read-only mode.
+    pub fn read_own_pn_from_session_db(session_db_path: &Path) -> Option<String> {
+        if !session_db_path.exists() {
+            return None;
+        }
+        let s_conn = Connection::open_with_flags(
+            session_db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = s_conn.busy_timeout(std::time::Duration::from_millis(1000));
+        let pn: Option<String> = s_conn
+            .query_row("SELECT pn FROM device ORDER BY id ASC LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten();
+        pn.and_then(|raw| {
+            let phone = extract_phone(&raw);
+            normalize_recipient(&phone).ok()
+        })
+    }
+
+    /// Records a single tool invocation into `tool_usage` for latency and token observability.
+    pub fn record_tool_usage(
+        &self,
+        source: &str,
+        tool: &str,
+        latency_ms: f64,
+        response_bytes: usize,
+        success: bool,
+    ) -> AppResult<()> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let ts = Utc::now().timestamp();
+        let est_tokens = (response_bytes / 4) as i64;
+        conn.execute(
+            r#"
+            INSERT INTO tool_usage (ts, source, tool, latency_ms, response_bytes, est_tokens, success)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            params![
+                ts,
+                source,
+                tool,
+                latency_ms,
+                response_bytes as i64,
+                est_tokens,
+                i64::from(success)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Aggregates per-tool consumption/latency stats plus live process and store metrics.
+    pub fn usage_stats(&self, window_hours: u64, store_dir: &Path) -> AppResult<UsageSummary> {
+        let hours = window_hours.clamp(1, 24 * 365);
+        let cutoff = (Utc::now() - Duration::hours(hours as i64)).timestamp();
+        let store_stats = self.stats()?;
+        let resources = collect_process_stats(store_dir);
+
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT tool, latency_ms, response_bytes, est_tokens, success
+            FROM tool_usage
+            WHERE ts >= ?1
+            ORDER BY tool ASC, latency_ms ASC
+            "#,
+        )?;
+
+        struct Acc {
+            latencies: Vec<f64>,
+            errors: u64,
+            total_bytes: u64,
+            est_tokens: u64,
+        }
+
+        let mut grouped: HashMap<String, Acc> = HashMap::new();
+        let mut total_calls = 0u64;
+        let mut total_errors = 0u64;
+        let mut total_response_bytes = 0u64;
+        let mut total_est_tokens = 0u64;
+
+        let rows = stmt.query_map([cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (tool, lat, bytes_i, tokens_i, ok_i) = row?;
+            let bytes = bytes_i.max(0) as u64;
+            let tokens = tokens_i.max(0) as u64;
+            let is_err = ok_i == 0;
+
+            total_calls += 1;
+            if is_err {
+                total_errors += 1;
+            }
+            total_response_bytes += bytes;
+            total_est_tokens += tokens;
+
+            let entry = grouped.entry(tool).or_insert_with(|| Acc {
+                latencies: Vec::new(),
+                errors: 0,
+                total_bytes: 0,
+                est_tokens: 0,
+            });
+            entry.latencies.push(lat);
+            if is_err {
+                entry.errors += 1;
+            }
+            entry.total_bytes += bytes;
+            entry.est_tokens += tokens;
+        }
+
+        let mut by_tool: Vec<ToolUsageStat> = grouped
+            .into_iter()
+            .map(|(tool, mut acc)| {
+                acc.latencies
+                    .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let calls = acc.latencies.len() as u64;
+                let sum: f64 = acc.latencies.iter().sum();
+                let avg_ms = if calls > 0 {
+                    ((sum / calls as f64) * 100.0).round() / 100.0
+                } else {
+                    0.0
+                };
+                ToolUsageStat {
+                    tool,
+                    calls,
+                    errors: acc.errors,
+                    avg_ms,
+                    p50_ms: percentile_sorted(&acc.latencies, 0.50),
+                    p95_ms: percentile_sorted(&acc.latencies, 0.95),
+                    total_bytes: acc.total_bytes,
+                    est_tokens: acc.est_tokens,
+                }
+            })
+            .collect();
+
+        by_tool.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.tool.cmp(&b.tool)));
+
+        Ok(UsageSummary {
+            window_hours: hours,
+            total_calls,
+            total_errors,
+            total_response_bytes,
+            total_est_tokens,
+            by_tool,
+            resources,
+            store: store_stats,
+        })
+    }
+
+    /// Resolves a `@lid` to its mapped `@s.whatsapp.net` JID if known, otherwise returns input.
+    pub fn resolve_lid_to_pn(&self, jid: &str) -> AppResult<String> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let resolved: Option<String> = conn
+            .query_row(
+                "SELECT pn_jid FROM lid_mappings WHERE lid = ?1 LIMIT 1",
+                [jid.trim()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(resolved.unwrap_or_else(|| jid.trim().to_string()))
+    }
+
+    pub fn upsert_reaction(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        sender: &str,
+        emoji: &str,
+        timestamp: DateTime<Utc>,
+    ) -> AppResult<()> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let emoji_trim = emoji.trim();
+        if emoji_trim.is_empty() {
+            conn.execute(
+                "DELETE FROM reactions WHERE message_id = ?1 AND chat_jid = ?2 AND sender = ?3",
+                params![message_id.trim(), chat_jid.trim(), sender.trim()],
+            )?;
+        } else {
+            conn.execute(
+                r#"
+                INSERT INTO reactions (message_id, chat_jid, sender, emoji, timestamp)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(message_id, chat_jid, sender) DO UPDATE SET
+                    emoji = excluded.emoji,
+                    timestamp = excluded.timestamp
+                "#,
+                params![
+                    message_id.trim(),
+                    chat_jid.trim(),
+                    sender.trim(),
+                    emoji_trim,
+                    timestamp.timestamp()
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_reactions(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+    ) -> AppResult<Vec<ReactionRecord>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT COALESCE(lm.pn_jid, r.sender), r.emoji, r.timestamp
+            FROM reactions r
+            LEFT JOIN lid_mappings lm ON r.sender = lm.lid
+            WHERE r.chat_jid = ?1 AND r.message_id = ?2
+            ORDER BY r.timestamp ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![chat_jid.trim(), message_id.trim()], |row| {
+            let ts: i64 = row.get(2)?;
+            Ok(ReactionRecord {
+                sender: row.get(0)?,
+                emoji: row.get(1)?,
+                timestamp: ts_to_utc(ts),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    pub fn apply_message_edit(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        new_content: &str,
+    ) -> AppResult<()> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        conn.execute(
+            r#"
+            UPDATE messages
+            SET content = ?1, is_edited = 1
+            WHERE id = ?2 AND chat_jid = ?3
+            "#,
+            params![new_content, message_id.trim(), chat_jid.trim()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_message_deleted(&self, chat_jid: &str, message_id: &str) -> AppResult<()> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        conn.execute(
+            r#"
+            UPDATE messages
+            SET content = '',
+                is_deleted = 1,
+                media_type = NULL,
+                filename = NULL,
+                mime_type = NULL,
+                direct_path = NULL,
+                media_url = NULL,
+                media_key = NULL,
+                file_sha256 = NULL,
+                file_enc_sha256 = NULL,
+                file_length = NULL
+            WHERE id = ?1 AND chat_jid = ?2
+            "#,
+            params![message_id.trim(), chat_jid.trim()],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_message(&self, msg: &UpsertMessage) -> AppResult<()> {
+        self.upsert_messages_batch(std::slice::from_ref(msg))
+    }
+
+    /// Inserts or updates a batch of messages and their chats in a single WAL transaction.
+    pub fn upsert_messages_batch(&self, messages: &[UpsertMessage]) -> AppResult<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+
+        let mut conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now().timestamp();
+
+        {
+            let mut chat_stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO chats (jid, name, is_group, last_message_time, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(jid) DO UPDATE SET
+                    name = COALESCE(NULLIF(excluded.name, ''), chats.name),
+                    last_message_time = CASE
+                        WHEN chats.last_message_time IS NULL THEN excluded.last_message_time
+                        WHEN excluded.last_message_time > chats.last_message_time THEN excluded.last_message_time
+                        ELSE chats.last_message_time
+                    END,
+                    updated_at = excluded.updated_at
+                "#,
+            )?;
+
+            let mut msg_stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO messages (
+                    id, chat_jid, sender, content, timestamp, is_from_me,
+                    media_type, filename, mime_type,
+                    quoted_message_id, is_edited, is_deleted, is_forwarded,
+                    direct_path, media_url, media_key, file_sha256, file_enc_sha256, file_length
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                ON CONFLICT(id, chat_jid) DO UPDATE SET
+                    sender = excluded.sender,
+                    content = CASE
+                        WHEN messages.is_deleted = 1 THEN messages.content
+                        WHEN excluded.content <> '' THEN excluded.content
+                        ELSE messages.content
+                    END,
+                    timestamp = excluded.timestamp,
+                    is_from_me = excluded.is_from_me,
+                    media_type = COALESCE(excluded.media_type, messages.media_type),
+                    filename = COALESCE(excluded.filename, messages.filename),
+                    mime_type = COALESCE(excluded.mime_type, messages.mime_type),
+                    quoted_message_id = COALESCE(excluded.quoted_message_id, messages.quoted_message_id),
+                    is_edited = MAX(messages.is_edited, excluded.is_edited),
+                    is_deleted = MAX(messages.is_deleted, excluded.is_deleted),
+                    is_forwarded = MAX(messages.is_forwarded, excluded.is_forwarded),
+                    direct_path = COALESCE(excluded.direct_path, messages.direct_path),
+                    media_url = COALESCE(excluded.media_url, messages.media_url),
+                    media_key = COALESCE(excluded.media_key, messages.media_key),
+                    file_sha256 = COALESCE(excluded.file_sha256, messages.file_sha256),
+                    file_enc_sha256 = COALESCE(excluded.file_enc_sha256, messages.file_enc_sha256),
+                    file_length = COALESCE(excluded.file_length, messages.file_length)
+                "#,
+            )?;
+
+            for msg in messages {
+                let ts = msg.timestamp.timestamp();
+                let is_group = i64::from(is_group_jid(&msg.chat_jid));
+                chat_stmt.execute(params![msg.chat_jid, msg.chat_name, is_group, ts, now])?;
+
+                let file_len = msg.file_length.map(|v| v as i64);
+                msg_stmt.execute(params![
+                    msg.id,
+                    msg.chat_jid,
+                    msg.sender,
+                    msg.content,
+                    ts,
+                    i64::from(msg.is_from_me),
+                    msg.media_type,
+                    msg.filename,
+                    msg.mime_type,
+                    msg.quoted_message_id,
+                    i64::from(msg.is_edited),
+                    i64::from(msg.is_deleted),
+                    i64::from(msg.is_forwarded),
+                    msg.direct_path,
+                    msg.media_url,
+                    msg.media_key,
+                    msg.file_sha256,
+                    msg.file_enc_sha256,
+                    file_len,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn search_contacts(&self, query: &str) -> AppResult<Vec<ContactRecord>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let q = format!("%{}%", query.trim());
+
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT COALESCE(lm.pn_jid, c.jid) AS resolved_jid,
+                   COALESCE(NULLIF(lm.phone, ''), c.phone) AS resolved_phone,
+                   COALESCE(NULLIF(c.full_name, ''), NULLIF(c.push_name, ''), NULLIF(cpn.full_name, ''), cpn.push_name) AS display_name
+            FROM contacts c
+            LEFT JOIN lid_mappings lm ON c.jid = lm.lid
+            LEFT JOIN contacts cpn ON lm.pn_jid = cpn.jid
+            WHERE LOWER(COALESCE(c.full_name, '')) LIKE LOWER(?1)
+               OR LOWER(COALESCE(c.push_name, '')) LIKE LOWER(?1)
+               OR c.phone LIKE ?1
+               OR c.jid LIKE ?1
+               OR COALESCE(lm.phone, '') LIKE ?1
+            UNION
+            SELECT COALESCE(lm.pn_jid, ch.jid) AS resolved_jid,
+                   COALESCE(NULLIF(lm.phone, ''),
+                       CASE
+                           WHEN instr(ch.jid, '@') > 0 THEN substr(ch.jid, 1, instr(ch.jid, '@') - 1)
+                           ELSE ch.jid
+                       END
+                   ) AS resolved_phone,
+                   ch.name AS display_name
+            FROM chats ch
+            LEFT JOIN lid_mappings lm ON ch.jid = lm.lid
+            WHERE ch.is_group = 0
+              AND ch.jid NOT IN (SELECT jid FROM contacts)
+              AND (LOWER(COALESCE(ch.name, '')) LIKE LOWER(?1) OR ch.jid LIKE ?1 OR COALESCE(lm.phone, '') LIKE ?1)
+            ORDER BY display_name ASC, resolved_jid ASC
+            LIMIT 50
+            "#,
+        )?;
+
+        let rows = stmt.query_map([q], |row| {
+            Ok(ContactRecord {
+                jid: row.get(0)?,
+                phone_number: row.get(1)?,
+                name: row.get(2)?,
+            })
+        })?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    pub fn list_messages(&self, query: &MessageQuery) -> AppResult<Vec<MessageRecord>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let limit = query.limit.clamp(1, 200) as i64;
+        let offset = (query.page.saturating_mul(limit as usize)) as i64;
+
+        let mut sql = String::from(BASE_MESSAGE_SELECT);
+        let mut wheres = Vec::new();
+        let mut params_vec: Vec<Value> = Vec::new();
+
+        if let Some(ref text_query) = query.query {
+            let trimmed = text_query.trim();
+            if !trimmed.is_empty() {
+                if let Some(fts_query) = build_fts_query(trimmed) {
+                    sql.push_str("JOIN messages_fts ON messages_fts.rowid = m.rowid\n");
+                    wheres.push("messages_fts MATCH ?".to_string());
+                    params_vec.push(Value::Text(fts_query));
+                } else {
+                    wheres.push("LOWER(m.content) LIKE LOWER(?)".to_string());
+                    params_vec.push(Value::Text(format!("%{trimmed}%")));
+                }
+            }
+        }
+
+        if let Some(after) = query.after {
+            wheres.push("m.timestamp > ?".to_string());
+            params_vec.push(Value::Integer(after.timestamp()));
+        }
+        if let Some(before) = query.before {
+            wheres.push("m.timestamp < ?".to_string());
+            params_vec.push(Value::Integer(before.timestamp()));
+        }
+        if let Some(ref chat_jid) = query.chat_jid {
+            let trimmed = chat_jid.trim();
+            if !trimmed.is_empty() {
+                wheres.push(
+                    "(m.chat_jid = ? OR lm_chat.pn_jid = ? OR m.chat_jid IN (SELECT lid FROM lid_mappings WHERE pn_jid = ?))"
+                        .to_string(),
+                );
+                params_vec.push(Value::Text(trimmed.to_string()));
+                params_vec.push(Value::Text(trimmed.to_string()));
+                params_vec.push(Value::Text(trimmed.to_string()));
+            }
+        }
+        if let Some(ref phone) = query.sender_phone_number {
+            let trimmed = phone.trim().trim_start_matches('+');
+            if !trimmed.is_empty() {
+                wheres.push(
+                    "(m.sender = ? OR m.sender LIKE ? OR lm_sender.phone = ? OR lm_sender.pn_jid LIKE ?)"
+                        .to_string(),
+                );
+                params_vec.push(Value::Text(trimmed.to_string()));
+                params_vec.push(Value::Text(format!("{trimmed}@%")));
+                params_vec.push(Value::Text(trimmed.to_string()));
+                params_vec.push(Value::Text(format!("{trimmed}@%")));
+            }
+        }
+
+        if !wheres.is_empty() {
+            sql.push_str("WHERE ");
+            sql.push_str(&wheres.join(" AND "));
+            sql.push('\n');
+        }
+
+        sql.push_str("ORDER BY m.timestamp DESC\nLIMIT ? OFFSET ?");
+        params_vec.push(Value::Integer(limit));
+        params_vec.push(Value::Integer(offset));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut records = stmt
+            .query_map(params_from_iter(params_vec), map_message_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        attach_reactions(&conn, &mut records)?;
+        Ok(records)
+    }
+
+    pub fn list_chats(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+        page: usize,
+        include_last_message: bool,
+        sort_by: ChatSortBy,
+        include_broadcasts: bool,
+    ) -> AppResult<Vec<ChatSummary>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let limit = limit.clamp(1, 200) as i64;
+        let offset = (page.saturating_mul(limit as usize)) as i64;
+
+        let order_clause = match sort_by {
+            ChatSortBy::Name => {
+                format!("ORDER BY LOWER(COALESCE({CHAT_DISPLAY_NAME_EXPR}, c.jid)) ASC")
+            }
+            ChatSortBy::LastActive => {
+                "ORDER BY COALESCE(lm.timestamp, c.last_message_time, 0) DESC".to_string()
+            }
+        };
+
+        let select_last = if include_last_message {
+            "lm.content, COALESCE(lm_s.pn_jid, lm.sender), lm.is_from_me, COALESCE(lm.timestamp, c.last_message_time)"
+        } else {
+            "NULL, NULL, NULL, COALESCE(lm.timestamp, c.last_message_time)"
+        };
+
+        let mut sql = format!(
+            r#"
+            SELECT
+                c.jid,
+                {CHAT_DISPLAY_NAME_EXPR} AS display_name,
+                c.is_group,
+                {select_last}
+            FROM chats c
+            LEFT JOIN lid_mappings lidm ON c.jid = lidm.lid
+            LEFT JOIN chats cp ON lidm.pn_jid = cp.jid
+            LEFT JOIN contacts ct_direct ON c.jid = ct_direct.jid
+            LEFT JOIN contacts ct ON lidm.pn_jid = ct.jid
+            LEFT JOIN messages lm ON lm.rowid = (
+                SELECT m2.rowid
+                FROM messages m2
+                WHERE m2.chat_jid = c.jid
+                ORDER BY m2.timestamp DESC
+                LIMIT 1
+            )
+            LEFT JOIN lid_mappings lm_s ON lm.sender = lm_s.lid
+            "#
+        );
+
+        let mut wheres = Vec::new();
+        let mut params_vec: Vec<Value> = Vec::new();
+
+        if !include_broadcasts {
+            wheres.push("c.jid <> 'status@broadcast' AND c.jid NOT LIKE '%@broadcast'".to_string());
+        }
+
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            wheres.push(format!(
+                "(LOWER(COALESCE({CHAT_DISPLAY_NAME_EXPR}, '')) LIKE LOWER(?) OR LOWER(c.jid) LIKE LOWER(?) OR LOWER(COALESCE(lidm.pn_jid, '')) LIKE LOWER(?))"
+            ));
+            let pattern = format!("%{q}%");
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern));
+        }
+
+        if !wheres.is_empty() {
+            sql.push_str("WHERE ");
+            sql.push_str(&wheres.join(" AND "));
+            sql.push('\n');
+        }
+
+        sql.push_str(&order_clause);
+        sql.push_str("\nLIMIT ? OFFSET ?");
+        params_vec.push(Value::Integer(limit));
+        params_vec.push(Value::Integer(offset));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params_vec), map_chat_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    pub fn get_chat(
+        &self,
+        chat_jid: &str,
+        include_last_message: bool,
+    ) -> AppResult<Option<ChatSummary>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let select_last = if include_last_message {
+            "lm.content, COALESCE(lm_s.pn_jid, lm.sender), lm.is_from_me, COALESCE(lm.timestamp, c.last_message_time)"
+        } else {
+            "NULL, NULL, NULL, COALESCE(lm.timestamp, c.last_message_time)"
+        };
+
+        let sql = format!(
+            r#"
+            SELECT
+                c.jid,
+                {CHAT_DISPLAY_NAME_EXPR} AS display_name,
+                c.is_group,
+                {select_last}
+            FROM chats c
+            LEFT JOIN lid_mappings lidm ON c.jid = lidm.lid
+            LEFT JOIN chats cp ON lidm.pn_jid = cp.jid
+            LEFT JOIN contacts ct_direct ON c.jid = ct_direct.jid
+            LEFT JOIN contacts ct ON lidm.pn_jid = ct.jid
+            LEFT JOIN messages lm ON lm.rowid = (
+                SELECT m2.rowid
+                FROM messages m2
+                WHERE m2.chat_jid = c.jid
+                ORDER BY m2.timestamp DESC
+                LIMIT 1
+            )
+            LEFT JOIN lid_mappings lm_s ON lm.sender = lm_s.lid
+            WHERE c.jid = ?1 OR lidm.pn_jid = ?1
+            LIMIT 1
+            "#
+        );
+
+        conn.query_row(&sql, [chat_jid.trim()], map_chat_row)
+            .optional()
+            .map_err(AppError::from)
+    }
+
+    pub fn get_direct_chat_by_contact(&self, phone_number: &str) -> AppResult<Option<ChatSummary>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let digits = phone_number.trim().trim_start_matches('+');
+        if digits.is_empty() {
+            return Err(AppError::Validation(
+                "sender_phone_number must not be empty".to_string(),
+            ));
+        }
+        let like_pattern = format!("%{digits}%");
+
+        let sql = format!(
+            r#"
+            SELECT
+                c.jid,
+                {CHAT_DISPLAY_NAME_EXPR} AS display_name,
+                c.is_group,
+                lm.content,
+                COALESCE(lm_s.pn_jid, lm.sender),
+                lm.is_from_me,
+                COALESCE(lm.timestamp, c.last_message_time)
+            FROM chats c
+            LEFT JOIN lid_mappings lidm ON c.jid = lidm.lid
+            LEFT JOIN chats cp ON lidm.pn_jid = cp.jid
+            LEFT JOIN contacts ct_direct ON c.jid = ct_direct.jid
+            LEFT JOIN contacts ct ON lidm.pn_jid = ct.jid
+            LEFT JOIN messages lm ON lm.rowid = (
+                SELECT m2.rowid
+                FROM messages m2
+                WHERE m2.chat_jid = c.jid
+                ORDER BY m2.timestamp DESC
+                LIMIT 1
+            )
+            LEFT JOIN lid_mappings lm_s ON lm.sender = lm_s.lid
+            WHERE c.is_group = 0 AND (c.jid LIKE ?1 OR COALESCE(lidm.pn_jid, '') LIKE ?1)
+            LIMIT 1
+            "#
+        );
+
+        conn.query_row(&sql, [like_pattern], map_chat_row)
+            .optional()
+            .map_err(AppError::from)
+    }
+
+    pub fn get_contact_chats(
+        &self,
+        jid: &str,
+        limit: usize,
+        page: usize,
+    ) -> AppResult<Vec<ChatSummary>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let limit = limit.clamp(1, 200) as i64;
+        let offset = (page.saturating_mul(limit as usize)) as i64;
+        let target = jid.trim();
+
+        let sql = format!(
+            r#"
+            SELECT DISTINCT
+                c.jid,
+                {CHAT_DISPLAY_NAME_EXPR} AS display_name,
+                c.is_group,
+                lm.content,
+                COALESCE(lm_s.pn_jid, lm.sender),
+                lm.is_from_me,
+                COALESCE(lm.timestamp, c.last_message_time) AS sort_ts
+            FROM chats c
+            LEFT JOIN lid_mappings lidm ON c.jid = lidm.lid
+            LEFT JOIN chats cp ON lidm.pn_jid = cp.jid
+            LEFT JOIN contacts ct_direct ON c.jid = ct_direct.jid
+            LEFT JOIN contacts ct ON lidm.pn_jid = ct.jid
+            LEFT JOIN messages m ON m.chat_jid = c.jid
+            LEFT JOIN lid_mappings ms ON m.sender = ms.lid
+            LEFT JOIN messages lm ON lm.rowid = (
+                SELECT m2.rowid
+                FROM messages m2
+                WHERE m2.chat_jid = c.jid
+                ORDER BY m2.timestamp DESC
+                LIMIT 1
+            )
+            LEFT JOIN lid_mappings lm_s ON lm.sender = lm_s.lid
+            WHERE c.jid = ?1 OR lidm.pn_jid = ?1 OR m.sender = ?1 OR ms.pn_jid = ?1
+            ORDER BY COALESCE(sort_ts, 0) DESC
+            LIMIT ?2 OFFSET ?3
+            "#
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![target, limit, offset], map_chat_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    pub fn get_last_interaction(&self, jid: &str) -> AppResult<Option<MessageRecord>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let target = jid.trim();
+
+        let sql = format!(
+            r#"
+            {BASE_MESSAGE_SELECT}
+            WHERE m.sender = ?1 OR m.chat_jid = ?1 OR lm_sender.pn_jid = ?1 OR lm_chat.pn_jid = ?1
+            ORDER BY m.timestamp DESC
+            LIMIT 1
+            "#
+        );
+
+        let mut msg = conn.query_row(&sql, [target], map_message_row).optional()?;
+        if let Some(ref mut m) = msg {
+            let slice = std::slice::from_mut(m);
+            attach_reactions(&conn, slice)?;
+        }
+        Ok(msg)
+    }
+
+    pub fn get_message_context(
+        &self,
+        message_id: &str,
+        before: usize,
+        after: usize,
+    ) -> AppResult<MessageContext> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let target_sql = format!(
+            r#"
+            {BASE_MESSAGE_SELECT}
+            WHERE m.id = ?1
+            LIMIT 1
+            "#
+        );
+
+        let mut target = conn
+            .query_row(&target_sql, [message_id.trim()], map_message_row)
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("message '{message_id}' not found")))?;
+
+        let target_ts = target.timestamp.timestamp();
+
+        let before_sql = format!(
+            r#"
+            {BASE_MESSAGE_SELECT}
+            WHERE m.chat_jid = ?1 AND (m.timestamp < ?2 OR (m.timestamp = ?2 AND m.id < ?3))
+            ORDER BY m.timestamp DESC, m.id DESC
+            LIMIT ?4
+            "#
+        );
+
+        let mut before_stmt = conn.prepare(&before_sql)?;
+        let mut before_msgs: Vec<MessageRecord> = before_stmt
+            .query_map(
+                params![
+                    target.chat_jid,
+                    target_ts,
+                    target.id,
+                    before.min(100) as i64
+                ],
+                map_message_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        before_msgs.reverse();
+
+        let after_sql = format!(
+            r#"
+            {BASE_MESSAGE_SELECT}
+            WHERE m.chat_jid = ?1 AND (m.timestamp > ?2 OR (m.timestamp = ?2 AND m.id > ?3))
+            ORDER BY m.timestamp ASC, m.id ASC
+            LIMIT ?4
+            "#
+        );
+
+        let mut after_stmt = conn.prepare(&after_sql)?;
+        let mut after_msgs: Vec<MessageRecord> = after_stmt
+            .query_map(
+                params![target.chat_jid, target_ts, target.id, after.min(100) as i64],
+                map_message_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        drop(before_stmt);
+        drop(after_stmt);
+
+        attach_reactions(&conn, std::slice::from_mut(&mut target))?;
+        attach_reactions(&conn, &mut before_msgs)?;
+        attach_reactions(&conn, &mut after_msgs)?;
+
+        Ok(MessageContext {
+            message: target,
+            before: before_msgs,
+            after: after_msgs,
+        })
+    }
+
+    pub fn get_message_by_id_and_chat(
+        &self,
+        message_id: &str,
+        chat_jid: &str,
+    ) -> AppResult<Option<MessageRecord>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let sql = format!(
+            r#"
+            {BASE_MESSAGE_SELECT}
+            WHERE m.id = ?1 AND (m.chat_jid = ?2 OR lm_chat.pn_jid = ?2)
+            LIMIT 1
+            "#
+        );
+
+        let mut msg = conn
+            .query_row(
+                &sql,
+                params![message_id.trim(), chat_jid.trim()],
+                map_message_row,
+            )
+            .optional()?;
+        if let Some(ref mut m) = msg {
+            attach_reactions(&conn, std::slice::from_mut(m))?;
+        }
+        Ok(msg)
+    }
+
+    /// Returns the oldest persisted message in `chat_jid`, used for on-demand history backfill.
+    pub fn get_oldest_message_in_chat(&self, chat_jid: &str) -> AppResult<Option<MessageRecord>> {
+        let conn = self.conn.lock().expect("sqlite store lock poisoned");
+        let sql = format!(
+            r#"
+            {BASE_MESSAGE_SELECT}
+            WHERE m.chat_jid = ?1 OR lm_chat.pn_jid = ?1
+            ORDER BY m.timestamp ASC, m.id ASC
+            LIMIT 1
+            "#
+        );
+        conn.query_row(&sql, [chat_jid.trim()], map_message_row)
+            .optional()
+            .map_err(AppError::from)
+    }
+}
+
+fn attach_reactions(conn: &Connection, records: &mut [MessageRecord]) -> AppResult<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare_cached(
+        r#"
+        SELECT COALESCE(lm.pn_jid, r.sender), r.emoji, r.timestamp
+        FROM reactions r
+        LEFT JOIN lid_mappings lm ON r.sender = lm.lid
+        WHERE r.chat_jid = ?1 AND r.message_id = ?2
+        ORDER BY r.timestamp ASC
+        "#,
+    )?;
+
+    let mut cache: HashMap<(String, String), Vec<ReactionRecord>> = HashMap::new();
+    for rec in records.iter_mut() {
+        let key = (rec.chat_jid.clone(), rec.id.clone());
+        if let Some(existing) = cache.get(&key) {
+            rec.reactions = existing.clone();
+            continue;
+        }
+        let list: Vec<ReactionRecord> = stmt
+            .query_map(params![rec.chat_jid, rec.id], |row| {
+                let ts: i64 = row.get(2)?;
+                Ok(ReactionRecord {
+                    sender: row.get(0)?,
+                    emoji: row.get(1)?,
+                    timestamp: ts_to_utc(ts),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        cache.insert(key, list.clone());
+        rec.reactions = list;
+    }
+    Ok(())
+}
+
+/// Safely quotes search tokens for SQLite FTS5 (`"term1" "term2"`).
+/// Returns `None` if the query has no alphanumeric characters (fallback to `LIKE`).
+fn build_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
+        .map(|t| {
+            let escaped = t.replace('"', "\"\"");
+            format!("\"{escaped}\"")
+        })
+        .collect();
+
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+fn ts_to_utc(secs: i64) -> DateTime<Utc> {
+    Utc.timestamp_opt(secs, 0).single().unwrap_or_else(Utc::now)
+}
+
+fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRecord> {
+    let ts_secs: i64 = row.get(6)?;
+    let is_from_me: i64 = row.get(7)?;
+    let is_edited: i64 = row.get(12)?;
+    let is_deleted: i64 = row.get(13)?;
+    let is_forwarded: i64 = row.get(14)?;
+    let file_length: Option<i64> = row.get(20)?;
+
+    Ok(MessageRecord {
+        id: row.get(0)?,
+        chat_jid: row.get(1)?,
+        sender: row.get(2)?,
+        sender_name: row.get(3)?,
+        chat_name: row.get(4)?,
+        content: row.get(5)?,
+        timestamp: ts_to_utc(ts_secs),
+        is_from_me: is_from_me != 0,
+        media_type: row.get(8)?,
+        filename: row.get(9)?,
+        mime_type: row.get(10)?,
+        quoted_message_id: row.get(11)?,
+        is_edited: is_edited != 0,
+        is_deleted: is_deleted != 0,
+        is_forwarded: is_forwarded != 0,
+        reactions: Vec::new(),
+        direct_path: row.get(15)?,
+        media_url: row.get(16)?,
+        media_key: row.get(17)?,
+        file_sha256: row.get(18)?,
+        file_enc_sha256: row.get(19)?,
+        file_length: file_length.and_then(|v| u64::try_from(v).ok()),
+    })
+}
+
+fn map_chat_row(row: &Row<'_>) -> rusqlite::Result<ChatSummary> {
+    let is_group: i64 = row.get(2)?;
+    let last_is_from_me: Option<i64> = row.get(5)?;
+    let last_ts: Option<i64> = row.get(6)?;
+
+    Ok(ChatSummary {
+        jid: row.get(0)?,
+        name: row.get(1)?,
+        is_group: is_group != 0,
+        last_message: row.get(3)?,
+        last_sender: row.get(4)?,
+        last_is_from_me: last_is_from_me.map(|v| v != 0),
+        last_message_time: last_ts.map(ts_to_utc),
+    })
+}
