@@ -506,13 +506,21 @@ async fn run_mcp(opts: McpOptions) -> anyhow::Result<()> {
     }
 
     let audit = AuditLogger::new(&opts.store_dir).ok().map(Arc::new);
+    let allow_url_reload = opts
+        .api_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    let allow_token_reload = opts
+        .api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
     let gateway: Arc<dyn WhatsAppGateway> = Arc::new(
         HttpWhatsAppGateway::new(resolved_url.clone(), token)
-            .with_store_discovery(
-                opts.store_dir.clone(),
-                opts.api_url.as_deref(),
-                opts.api_token.as_deref(),
-            )
+            .with_store_discovery(opts.store_dir.clone(), allow_url_reload, allow_token_reload)
             .with_caller_audit(audit.is_some()),
     );
     let server = WhatsAppMcpServer::new_with_options(

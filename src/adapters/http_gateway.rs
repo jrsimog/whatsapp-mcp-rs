@@ -140,22 +140,14 @@ impl HttpWhatsAppGateway {
     /// `store_dir/.api_url` for long-lived clients (such as `mcp`) that may start
     /// before the daemon creates its store files or outlive a daemon restart.
     ///
-    /// Explicit CLI/env overrides (`explicit_api_url` / `explicit_api_token`) are
-    /// always preserved and never overwritten from disk.
+    /// Pass `false` for `allow_url_reload` or `allow_token_reload` when the caller
+    /// configured an explicit CLI/env override that must never be overwritten from disk.
     pub fn with_store_discovery(
         mut self,
         store_dir: PathBuf,
-        explicit_api_url: Option<&str>,
-        explicit_api_token: Option<&str>,
+        allow_url_reload: bool,
+        allow_token_reload: bool,
     ) -> Self {
-        let allow_url_reload = explicit_api_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none();
-        let allow_token_reload = explicit_api_token
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none();
         if allow_url_reload || allow_token_reload {
             self.discovery = Some(StoreDiscovery {
                 store_dir,
@@ -260,6 +252,7 @@ impl HttpWhatsAppGateway {
                 Ok(resp) => resp,
                 Err(err) => {
                     if !retried
+                        && err.is_connect()
                         && let Some(fresh_url) = self.refresh_url_after_connect_error(&base_url)
                     {
                         base_url = fresh_url;
@@ -521,5 +514,179 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
 
     async fn list_groups(&self) -> AppResult<Vec<GroupInfo>> {
         self.get_json("/api/groups").await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::domain::security::{api_token_path, write_active_api_url};
+
+    async fn free_closed_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn refresh_url_after_connect_error_updates_cache_and_respects_flag() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        let disabled = HttpWhatsAppGateway::new("http://127.0.0.1:18785", None)
+            .with_store_discovery(tmp.path().to_path_buf(), false, true);
+        write_active_api_url(tmp.path(), "http://127.0.0.1:19999/").expect("write url");
+        assert!(
+            disabled
+                .refresh_url_after_connect_error("http://127.0.0.1:18785")
+                .is_none()
+        );
+
+        let enabled = HttpWhatsAppGateway::new("http://127.0.0.1:18785", None)
+            .with_store_discovery(tmp.path().to_path_buf(), true, true);
+        assert_eq!(
+            enabled
+                .refresh_url_after_connect_error("http://127.0.0.1:18785")
+                .as_deref(),
+            Some("http://127.0.0.1:19999")
+        );
+        // Same URL on disk must return None to prevent retry loops.
+        assert!(
+            enabled
+                .refresh_url_after_connect_error("http://127.0.0.1:19999")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn send_json_retries_once_on_connect_error_and_reloads_token() {
+        let tmp = TempDir::new().expect("tempdir");
+        let closed_url = free_closed_url().await;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = Router::new()
+            .route(
+                "/api/groups",
+                get(
+                    |State(counter): State<Arc<AtomicUsize>>, headers: HeaderMap| async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok());
+                        if auth == Some("Bearer fresh-after-restart") {
+                            (StatusCode::OK, "[]")
+                        } else {
+                            (StatusCode::UNAUTHORIZED, "{\"error\":\"unauthorized\"}")
+                        }
+                    },
+                ),
+            )
+            .with_state(hits_clone);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let live_url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let gateway = HttpWhatsAppGateway::new(closed_url, Some("stale-token".to_string()))
+            .with_store_discovery(tmp.path().to_path_buf(), true, true);
+
+        // Simulate a daemon restart writing new .api_url + .api_token between
+        // resolve_endpoint() and the TCP connect failure.
+        let store_path = tmp.path().to_path_buf();
+        let live_url_for_cb = live_url.clone();
+        let attempts = AtomicUsize::new(0);
+        let groups: Vec<GroupInfo> = gateway
+            .send_json("/api/groups", |client, url| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    write_active_api_url(&store_path, &live_url_for_cb).expect("write .api_url");
+                    std::fs::write(api_token_path(&store_path), "fresh-after-restart")
+                        .expect("write .api_token");
+                }
+                client.get(url)
+            })
+            .await
+            .expect("connect error should trigger one-shot URL + token reload");
+
+        assert!(groups.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn send_json_does_not_retry_on_timeout_even_when_api_url_changes() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // Slow server simulates a POST /api/send accepted by the daemon whose response times out.
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_app = Router::new()
+            .route(
+                "/api/groups",
+                get(|State(counter): State<Arc<AtomicUsize>>| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    (StatusCode::OK, "[]")
+                }),
+            )
+            .with_state(slow_hits.clone());
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let slow_url = format!("http://{}", slow_listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(slow_listener, slow_app).await;
+        });
+
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_app = Router::new()
+            .route(
+                "/api/groups",
+                get(|State(counter): State<Arc<AtomicUsize>>| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "[]")
+                }),
+            )
+            .with_state(fallback_hits.clone());
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let fallback_url = format!("http://{}", fallback_listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(fallback_listener, fallback_app).await;
+        });
+
+        let mut gateway = HttpWhatsAppGateway::new(slow_url, None).with_store_discovery(
+            tmp.path().to_path_buf(),
+            true,
+            true,
+        );
+        gateway.client = Client::builder()
+            .timeout(Duration::from_millis(60))
+            .build()
+            .expect("short-timeout client");
+
+        let store_path = tmp.path().to_path_buf();
+        let fallback_url_cb = fallback_url.clone();
+        let err = gateway
+            .send_json::<_, Vec<GroupInfo>>("/api/groups", |client, url| {
+                write_active_api_url(&store_path, &fallback_url_cb).expect("write .api_url");
+                client.get(url)
+            })
+            .await
+            .expect_err("read timeout must NOT retry against updated .api_url");
+
+        assert!(err.to_string().contains("failed to reach daemon"));
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "timeout after connecting must never trigger a duplicate retry"
+        );
     }
 }
