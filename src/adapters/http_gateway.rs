@@ -1,21 +1,35 @@
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Serialize;
+use tracing::debug;
 
 use crate::domain::models::{ActionResult, DownloadResult, GroupInfo, HealthResponse, SendResult};
-use crate::domain::security::INTERNAL_AUDITED_HEADER;
+use crate::domain::security::{
+    INTERNAL_AUDITED_HEADER, load_existing_api_token, read_active_api_url,
+};
 use crate::domain::telemetry::UsageSummary;
 use crate::error::{AppError, AppResult};
 use crate::ports::gateway::WhatsAppGateway;
 
+#[derive(Clone, Debug)]
+struct StoreDiscovery {
+    store_dir: PathBuf,
+    allow_url_reload: bool,
+    allow_token_reload: bool,
+}
+
 /// HTTP client implementing `WhatsAppGateway`, used by `mcp` and `health` commands
-/// with a strict 30-second timeout and optional Bearer authentication.
+/// with a strict 30-second timeout, optional Bearer authentication, and optional
+/// lazy discovery/reload of daemon `.api_token` and `.api_url` files from `store_dir`.
 #[derive(Clone)]
 pub struct HttpWhatsAppGateway {
-    base_url: String,
-    api_token: Option<String>,
+    base_url: Arc<RwLock<String>>,
+    api_token: Arc<RwLock<Option<String>>>,
+    discovery: Option<StoreDiscovery>,
     audited_by_caller: bool,
     client: Client,
 }
@@ -114,11 +128,34 @@ impl HttpWhatsAppGateway {
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
-            base_url,
-            api_token,
+            base_url: Arc::new(RwLock::new(base_url)),
+            api_token: Arc::new(RwLock::new(api_token)),
+            discovery: None,
             audited_by_caller: false,
             client,
         }
+    }
+
+    /// Enables lazy discovery and one-shot reload of `store_dir/.api_token` and
+    /// `store_dir/.api_url` for long-lived clients (such as `mcp`) that may start
+    /// before the daemon creates its store files or outlive a daemon restart.
+    ///
+    /// Pass `false` for `allow_url_reload` or `allow_token_reload` when the caller
+    /// configured an explicit CLI/env override that must never be overwritten from disk.
+    pub fn with_store_discovery(
+        mut self,
+        store_dir: PathBuf,
+        allow_url_reload: bool,
+        allow_token_reload: bool,
+    ) -> Self {
+        if allow_url_reload || allow_token_reload {
+            self.discovery = Some(StoreDiscovery {
+                store_dir,
+                allow_url_reload,
+                allow_token_reload,
+            });
+        }
+        self
     }
 
     /// Marks mutating HTTP requests with `x-wa-mcp-audited: 1` when the caller (`mcp-stdio`)
@@ -128,32 +165,139 @@ impl HttpWhatsAppGateway {
         self
     }
 
+    fn resolve_endpoint(&self) -> (String, Option<String>) {
+        let mut url = self
+            .base_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut token = self
+            .api_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if let Some(ref disc) = self.discovery {
+            if disc.allow_url_reload
+                && let Some(active) = read_active_api_url(&disc.store_dir)
+            {
+                let trimmed = active.trim_end_matches('/').to_string();
+                if !trimmed.is_empty() && trimmed != url {
+                    debug!(old_url = %url, new_url = %trimmed, "discovered updated daemon .api_url");
+                    *self.base_url.write().unwrap_or_else(|e| e.into_inner()) = trimmed.clone();
+                    url = trimmed;
+                }
+            }
+            if disc.allow_token_reload
+                && token.is_none()
+                && let Ok(Some(fresh)) = load_existing_api_token(&disc.store_dir, None)
+            {
+                debug!("lazily loaded daemon .api_token from store_dir");
+                *self.api_token.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+                token = Some(fresh);
+            }
+        }
+
+        (url, token)
+    }
+
+    fn refresh_token_after_unauthorized(&self, failed_token: Option<&str>) -> Option<String> {
+        let disc = self.discovery.as_ref()?;
+        if !disc.allow_token_reload {
+            return None;
+        }
+        let fresh = load_existing_api_token(&disc.store_dir, None)
+            .ok()
+            .flatten()?;
+        if Some(fresh.as_str()) == failed_token {
+            return None;
+        }
+        debug!("reloaded daemon .api_token after HTTP 401");
+        *self.api_token.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+        Some(fresh)
+    }
+
+    fn refresh_url_after_connect_error(&self, failed_url: &str) -> Option<String> {
+        let disc = self.discovery.as_ref()?;
+        if !disc.allow_url_reload {
+            return None;
+        }
+        let fresh = read_active_api_url(&disc.store_dir)?
+            .trim_end_matches('/')
+            .to_string();
+        if fresh.is_empty() || fresh == failed_url {
+            return None;
+        }
+        debug!(old_url = %failed_url, new_url = %fresh, "reloaded daemon .api_url after connection error");
+        *self.base_url.write().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+        Some(fresh)
+    }
+
+    async fn send_json<F, R>(&self, path: &str, build_req: F) -> AppResult<R>
+    where
+        F: Fn(&Client, &str) -> RequestBuilder,
+        R: serde::de::DeserializeOwned,
+    {
+        let (mut base_url, mut token) = self.resolve_endpoint();
+        let mut retried = false;
+
+        loop {
+            let url = format!("{base_url}{path}");
+            let mut req = build_req(&self.client, &url);
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if !retried
+                        && err.is_connect()
+                        && let Some(fresh_url) = self.refresh_url_after_connect_error(&base_url)
+                    {
+                        base_url = fresh_url;
+                        if let Some(fresh_tok) =
+                            self.refresh_token_after_unauthorized(token.as_deref())
+                        {
+                            token = Some(fresh_tok);
+                        }
+                        retried = true;
+                        continue;
+                    }
+                    return Err(AppError::Gateway(format!(
+                        "failed to reach daemon at {url}: {err}"
+                    )));
+                }
+            };
+
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed reading daemon response: {e}")))?;
+
+            if status == StatusCode::UNAUTHORIZED
+                && !retried
+                && let Some(fresh_tok) = self.refresh_token_after_unauthorized(token.as_deref())
+            {
+                token = Some(fresh_tok);
+                retried = true;
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(AppError::Gateway(format!(
+                    "daemon returned HTTP {status} from {path}: {text}"
+                )));
+            }
+
+            return serde_json::from_str(&text)
+                .map_err(|e| AppError::Gateway(format!("invalid JSON from daemon {path}: {e}")));
+        }
+    }
+
     async fn get_json<R: serde::de::DeserializeOwned>(&self, path: &str) -> AppResult<R> {
-        let url = format!("{}{}", self.base_url, path);
-        let mut req = self.client.get(&url);
-        if let Some(ref tok) = self.api_token {
-            req = req.bearer_auth(tok);
-        }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed to reach daemon at {url}: {e}")))?;
-
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed reading daemon response: {e}")))?;
-
-        if !status.is_success() {
-            return Err(AppError::Gateway(format!(
-                "daemon returned HTTP {status} from {path}: {text}"
-            )));
-        }
-
-        serde_json::from_str(&text)
-            .map_err(|e| AppError::Gateway(format!("invalid JSON from daemon {path}: {e}")))
+        self.send_json(path, |client, url| client.get(url)).await
     }
 
     async fn post_json<B: Serialize, R: serde::de::DeserializeOwned>(
@@ -161,34 +305,15 @@ impl HttpWhatsAppGateway {
         path: &str,
         body: &B,
     ) -> AppResult<R> {
-        let url = format!("{}{}", self.base_url, path);
-        let mut req = self.client.post(&url).json(body);
-        if let Some(ref tok) = self.api_token {
-            req = req.bearer_auth(tok);
-        }
-        if self.audited_by_caller {
-            req = req.header(INTERNAL_AUDITED_HEADER, "1");
-        }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed to reach daemon at {url}: {e}")))?;
-
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed reading daemon response: {e}")))?;
-
-        if !status.is_success() {
-            return Err(AppError::Gateway(format!(
-                "daemon returned HTTP {status} from {path}: {text}"
-            )));
-        }
-
-        serde_json::from_str(&text)
-            .map_err(|e| AppError::Gateway(format!("invalid JSON from daemon {path}: {e}")))
+        let audited = self.audited_by_caller;
+        self.send_json(path, |client, url| {
+            let mut req = client.post(url).json(body);
+            if audited {
+                req = req.header(INTERNAL_AUDITED_HEADER, "1");
+            }
+            req
+        })
+        .await
     }
 }
 
@@ -389,5 +514,179 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
 
     async fn list_groups(&self) -> AppResult<Vec<GroupInfo>> {
         self.get_json("/api/groups").await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::domain::security::{api_token_path, write_active_api_url};
+
+    async fn free_closed_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn refresh_url_after_connect_error_updates_cache_and_respects_flag() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        let disabled = HttpWhatsAppGateway::new("http://127.0.0.1:18785", None)
+            .with_store_discovery(tmp.path().to_path_buf(), false, true);
+        write_active_api_url(tmp.path(), "http://127.0.0.1:19999/").expect("write url");
+        assert!(
+            disabled
+                .refresh_url_after_connect_error("http://127.0.0.1:18785")
+                .is_none()
+        );
+
+        let enabled = HttpWhatsAppGateway::new("http://127.0.0.1:18785", None)
+            .with_store_discovery(tmp.path().to_path_buf(), true, true);
+        assert_eq!(
+            enabled
+                .refresh_url_after_connect_error("http://127.0.0.1:18785")
+                .as_deref(),
+            Some("http://127.0.0.1:19999")
+        );
+        // Same URL on disk must return None to prevent retry loops.
+        assert!(
+            enabled
+                .refresh_url_after_connect_error("http://127.0.0.1:19999")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn send_json_retries_once_on_connect_error_and_reloads_token() {
+        let tmp = TempDir::new().expect("tempdir");
+        let closed_url = free_closed_url().await;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = Router::new()
+            .route(
+                "/api/groups",
+                get(
+                    |State(counter): State<Arc<AtomicUsize>>, headers: HeaderMap| async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok());
+                        if auth == Some("Bearer fresh-after-restart") {
+                            (StatusCode::OK, "[]")
+                        } else {
+                            (StatusCode::UNAUTHORIZED, "{\"error\":\"unauthorized\"}")
+                        }
+                    },
+                ),
+            )
+            .with_state(hits_clone);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let live_url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let gateway = HttpWhatsAppGateway::new(closed_url, Some("stale-token".to_string()))
+            .with_store_discovery(tmp.path().to_path_buf(), true, true);
+
+        // Simulate a daemon restart writing new .api_url + .api_token between
+        // resolve_endpoint() and the TCP connect failure.
+        let store_path = tmp.path().to_path_buf();
+        let live_url_for_cb = live_url.clone();
+        let attempts = AtomicUsize::new(0);
+        let groups: Vec<GroupInfo> = gateway
+            .send_json("/api/groups", |client, url| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    write_active_api_url(&store_path, &live_url_for_cb).expect("write .api_url");
+                    std::fs::write(api_token_path(&store_path), "fresh-after-restart")
+                        .expect("write .api_token");
+                }
+                client.get(url)
+            })
+            .await
+            .expect("connect error should trigger one-shot URL + token reload");
+
+        assert!(groups.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn send_json_does_not_retry_on_timeout_even_when_api_url_changes() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        // Slow server simulates a POST /api/send accepted by the daemon whose response times out.
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_app = Router::new()
+            .route(
+                "/api/groups",
+                get(|State(counter): State<Arc<AtomicUsize>>| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    (StatusCode::OK, "[]")
+                }),
+            )
+            .with_state(slow_hits.clone());
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let slow_url = format!("http://{}", slow_listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(slow_listener, slow_app).await;
+        });
+
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_app = Router::new()
+            .route(
+                "/api/groups",
+                get(|State(counter): State<Arc<AtomicUsize>>| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "[]")
+                }),
+            )
+            .with_state(fallback_hits.clone());
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let fallback_url = format!("http://{}", fallback_listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(fallback_listener, fallback_app).await;
+        });
+
+        let mut gateway = HttpWhatsAppGateway::new(slow_url, None).with_store_discovery(
+            tmp.path().to_path_buf(),
+            true,
+            true,
+        );
+        gateway.client = Client::builder()
+            .timeout(Duration::from_millis(60))
+            .build()
+            .expect("short-timeout client");
+
+        let store_path = tmp.path().to_path_buf();
+        let fallback_url_cb = fallback_url.clone();
+        let err = gateway
+            .send_json::<_, Vec<GroupInfo>>("/api/groups", |client, url| {
+                write_active_api_url(&store_path, &fallback_url_cb).expect("write .api_url");
+                client.get(url)
+            })
+            .await
+            .expect_err("read timeout must NOT retry against updated .api_url");
+
+        assert!(err.to_string().contains("failed to reach daemon"));
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "timeout after connecting must never trigger a duplicate retry"
+        );
     }
 }
