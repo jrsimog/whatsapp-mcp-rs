@@ -1,21 +1,35 @@
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Serialize;
+use tracing::debug;
 
 use crate::domain::models::{ActionResult, DownloadResult, GroupInfo, HealthResponse, SendResult};
-use crate::domain::security::INTERNAL_AUDITED_HEADER;
+use crate::domain::security::{
+    INTERNAL_AUDITED_HEADER, load_existing_api_token, read_active_api_url,
+};
 use crate::domain::telemetry::UsageSummary;
 use crate::error::{AppError, AppResult};
 use crate::ports::gateway::WhatsAppGateway;
 
+#[derive(Clone, Debug)]
+struct StoreDiscovery {
+    store_dir: PathBuf,
+    allow_url_reload: bool,
+    allow_token_reload: bool,
+}
+
 /// HTTP client implementing `WhatsAppGateway`, used by `mcp` and `health` commands
-/// with a strict 30-second timeout and optional Bearer authentication.
+/// with a strict 30-second timeout, optional Bearer authentication, and optional
+/// lazy discovery/reload of daemon `.api_token` and `.api_url` files from `store_dir`.
 #[derive(Clone)]
 pub struct HttpWhatsAppGateway {
-    base_url: String,
-    api_token: Option<String>,
+    base_url: Arc<RwLock<String>>,
+    api_token: Arc<RwLock<Option<String>>>,
+    discovery: Option<StoreDiscovery>,
     audited_by_caller: bool,
     client: Client,
 }
@@ -114,11 +128,42 @@ impl HttpWhatsAppGateway {
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
-            base_url,
-            api_token,
+            base_url: Arc::new(RwLock::new(base_url)),
+            api_token: Arc::new(RwLock::new(api_token)),
+            discovery: None,
             audited_by_caller: false,
             client,
         }
+    }
+
+    /// Enables lazy discovery and one-shot reload of `store_dir/.api_token` and
+    /// `store_dir/.api_url` for long-lived clients (such as `mcp`) that may start
+    /// before the daemon creates its store files or outlive a daemon restart.
+    ///
+    /// Explicit CLI/env overrides (`explicit_api_url` / `explicit_api_token`) are
+    /// always preserved and never overwritten from disk.
+    pub fn with_store_discovery(
+        mut self,
+        store_dir: PathBuf,
+        explicit_api_url: Option<&str>,
+        explicit_api_token: Option<&str>,
+    ) -> Self {
+        let allow_url_reload = explicit_api_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        let allow_token_reload = explicit_api_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        if allow_url_reload || allow_token_reload {
+            self.discovery = Some(StoreDiscovery {
+                store_dir,
+                allow_url_reload,
+                allow_token_reload,
+            });
+        }
+        self
     }
 
     /// Marks mutating HTTP requests with `x-wa-mcp-audited: 1` when the caller (`mcp-stdio`)
@@ -128,32 +173,138 @@ impl HttpWhatsAppGateway {
         self
     }
 
+    fn resolve_endpoint(&self) -> (String, Option<String>) {
+        let mut url = self
+            .base_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut token = self
+            .api_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if let Some(ref disc) = self.discovery {
+            if disc.allow_url_reload
+                && let Some(active) = read_active_api_url(&disc.store_dir)
+            {
+                let trimmed = active.trim_end_matches('/').to_string();
+                if !trimmed.is_empty() && trimmed != url {
+                    debug!(old_url = %url, new_url = %trimmed, "discovered updated daemon .api_url");
+                    *self.base_url.write().unwrap_or_else(|e| e.into_inner()) = trimmed.clone();
+                    url = trimmed;
+                }
+            }
+            if disc.allow_token_reload
+                && token.is_none()
+                && let Ok(Some(fresh)) = load_existing_api_token(&disc.store_dir, None)
+            {
+                debug!("lazily loaded daemon .api_token from store_dir");
+                *self.api_token.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+                token = Some(fresh);
+            }
+        }
+
+        (url, token)
+    }
+
+    fn refresh_token_after_unauthorized(&self, failed_token: Option<&str>) -> Option<String> {
+        let disc = self.discovery.as_ref()?;
+        if !disc.allow_token_reload {
+            return None;
+        }
+        let fresh = load_existing_api_token(&disc.store_dir, None)
+            .ok()
+            .flatten()?;
+        if Some(fresh.as_str()) == failed_token {
+            return None;
+        }
+        debug!("reloaded daemon .api_token after HTTP 401");
+        *self.api_token.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+        Some(fresh)
+    }
+
+    fn refresh_url_after_connect_error(&self, failed_url: &str) -> Option<String> {
+        let disc = self.discovery.as_ref()?;
+        if !disc.allow_url_reload {
+            return None;
+        }
+        let fresh = read_active_api_url(&disc.store_dir)?
+            .trim_end_matches('/')
+            .to_string();
+        if fresh.is_empty() || fresh == failed_url {
+            return None;
+        }
+        debug!(old_url = %failed_url, new_url = %fresh, "reloaded daemon .api_url after connection error");
+        *self.base_url.write().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+        Some(fresh)
+    }
+
+    async fn send_json<F, R>(&self, path: &str, build_req: F) -> AppResult<R>
+    where
+        F: Fn(&Client, &str) -> RequestBuilder,
+        R: serde::de::DeserializeOwned,
+    {
+        let (mut base_url, mut token) = self.resolve_endpoint();
+        let mut retried = false;
+
+        loop {
+            let url = format!("{base_url}{path}");
+            let mut req = build_req(&self.client, &url);
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if !retried
+                        && let Some(fresh_url) = self.refresh_url_after_connect_error(&base_url)
+                    {
+                        base_url = fresh_url;
+                        if let Some(fresh_tok) =
+                            self.refresh_token_after_unauthorized(token.as_deref())
+                        {
+                            token = Some(fresh_tok);
+                        }
+                        retried = true;
+                        continue;
+                    }
+                    return Err(AppError::Gateway(format!(
+                        "failed to reach daemon at {url}: {err}"
+                    )));
+                }
+            };
+
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed reading daemon response: {e}")))?;
+
+            if status == StatusCode::UNAUTHORIZED
+                && !retried
+                && let Some(fresh_tok) = self.refresh_token_after_unauthorized(token.as_deref())
+            {
+                token = Some(fresh_tok);
+                retried = true;
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(AppError::Gateway(format!(
+                    "daemon returned HTTP {status} from {path}: {text}"
+                )));
+            }
+
+            return serde_json::from_str(&text)
+                .map_err(|e| AppError::Gateway(format!("invalid JSON from daemon {path}: {e}")));
+        }
+    }
+
     async fn get_json<R: serde::de::DeserializeOwned>(&self, path: &str) -> AppResult<R> {
-        let url = format!("{}{}", self.base_url, path);
-        let mut req = self.client.get(&url);
-        if let Some(ref tok) = self.api_token {
-            req = req.bearer_auth(tok);
-        }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed to reach daemon at {url}: {e}")))?;
-
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed reading daemon response: {e}")))?;
-
-        if !status.is_success() {
-            return Err(AppError::Gateway(format!(
-                "daemon returned HTTP {status} from {path}: {text}"
-            )));
-        }
-
-        serde_json::from_str(&text)
-            .map_err(|e| AppError::Gateway(format!("invalid JSON from daemon {path}: {e}")))
+        self.send_json(path, |client, url| client.get(url)).await
     }
 
     async fn post_json<B: Serialize, R: serde::de::DeserializeOwned>(
@@ -161,34 +312,15 @@ impl HttpWhatsAppGateway {
         path: &str,
         body: &B,
     ) -> AppResult<R> {
-        let url = format!("{}{}", self.base_url, path);
-        let mut req = self.client.post(&url).json(body);
-        if let Some(ref tok) = self.api_token {
-            req = req.bearer_auth(tok);
-        }
-        if self.audited_by_caller {
-            req = req.header(INTERNAL_AUDITED_HEADER, "1");
-        }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed to reach daemon at {url}: {e}")))?;
-
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed reading daemon response: {e}")))?;
-
-        if !status.is_success() {
-            return Err(AppError::Gateway(format!(
-                "daemon returned HTTP {status} from {path}: {text}"
-            )));
-        }
-
-        serde_json::from_str(&text)
-            .map_err(|e| AppError::Gateway(format!("invalid JSON from daemon {path}: {e}")))
+        let audited = self.audited_by_caller;
+        self.send_json(path, |client, url| {
+            let mut req = client.post(url).json(body);
+            if audited {
+                req = req.header(INTERNAL_AUDITED_HEADER, "1");
+            }
+            req
+        })
+        .await
     }
 }
 
