@@ -11,6 +11,7 @@ Built for low memory overhead, millisecond full-text search, layered security, z
 [![Rust](https://img.shields.io/badge/rust-1.96%2B-orange)](#prerequisites)
 [![Platform](https://img.shields.io/badge/validated%20on-Linux%20x86__64-success)](#platform-and-environment)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![M8ven Score](https://m8ven.ai/badge/mcp/jrsimog-whatsapp-mcp-rs-swmajw?v=d654532b992ea21807db568475e3c25a)](https://m8ven.ai/mcp/jrsimog-whatsapp-mcp-rs-swmajw?s=readme)
 
 [Architecture](docs/ARCHITECTURE.md) | [Security Model](docs/SECURITY.md) | [Technical Reference](docs/REFERENCE.md) | [Benchmark Study](docs/BENCHMARK.md)
 
