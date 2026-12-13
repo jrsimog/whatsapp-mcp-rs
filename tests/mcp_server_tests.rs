@@ -216,10 +216,123 @@ impl WhatsAppGateway for TestGateway {
             participant_count: Some(4),
         }])
     }
+
+    async fn archive_chat(&self, _chat_jid: &str, archived: bool) -> AppResult<ActionResult> {
+        Ok(ActionResult {
+            success: true,
+            message: format!("archived={archived}"),
+            id: None,
+        })
+    }
+
+    async fn lock_chat(&self, _chat_jid: &str, locked: bool) -> AppResult<ActionResult> {
+        Ok(ActionResult {
+            success: true,
+            message: format!("locked={locked}"),
+            id: None,
+        })
+    }
+
+    async fn clear_chat(
+        &self,
+        _chat_jid: &str,
+        _delete_starred: bool,
+        _delete_media: bool,
+    ) -> AppResult<ActionResult> {
+        Ok(ActionResult {
+            success: true,
+            message: "cleared".to_string(),
+            id: None,
+        })
+    }
+
+    async fn delete_chat(&self, _chat_jid: &str, _delete_media: bool) -> AppResult<ActionResult> {
+        Ok(ActionResult {
+            success: true,
+            message: "deleted_chat".to_string(),
+            id: None,
+        })
+    }
+
+    async fn post_status_text(
+        &self,
+        _text: &str,
+        _background_argb: Option<u32>,
+        _recipients: &[String],
+    ) -> AppResult<SendResult> {
+        Ok(SendResult {
+            success: true,
+            message_id: Some("mock-status-1".to_string()),
+            recipient: "status@broadcast".to_string(),
+            message: "status posted".to_string(),
+        })
+    }
+
+    async fn revoke_status(
+        &self,
+        _message_id: &str,
+        _recipients: &[String],
+    ) -> AppResult<ActionResult> {
+        Ok(ActionResult {
+            success: true,
+            message: "status revoked".to_string(),
+            id: None,
+        })
+    }
+
+    async fn get_group_invite_link(
+        &self,
+        _group_jid: &str,
+        _reset: bool,
+    ) -> AppResult<ActionResult> {
+        Ok(ActionResult {
+            success: true,
+            message: "https://chat.whatsapp.com/mock".to_string(),
+            id: None,
+        })
+    }
+
+    async fn get_group_membership_requests(
+        &self,
+        _group_jid: &str,
+    ) -> AppResult<Vec<whatsapp_mcp_rs::domain::models::GroupMembershipRequestInfo>> {
+        Ok(Vec::new())
+    }
+
+    async fn send_location(
+        &self,
+        recipient: &str,
+        latitude: f64,
+        longitude: f64,
+        _name: Option<&str>,
+        _address: Option<&str>,
+    ) -> AppResult<SendResult> {
+        Ok(SendResult {
+            success: true,
+            message_id: Some("mock-loc-1".to_string()),
+            recipient: recipient.to_string(),
+            message: format!("location ({latitude:.4},{longitude:.4})"),
+        })
+    }
+
+    async fn send_contact(
+        &self,
+        recipient: &str,
+        display_name: &str,
+        _phone_number: &str,
+        _organization: Option<&str>,
+    ) -> AppResult<SendResult> {
+        Ok(SendResult {
+            success: true,
+            message_id: Some("mock-contact-1".to_string()),
+            recipient: recipient.to_string(),
+            message: format!("contact {display_name}"),
+        })
+    }
 }
 
 #[test]
-fn exposes_all_23_registered_tools_and_annotations_and_respects_filters() {
+fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
     let tools = WhatsAppMcpServer::list_registered_tools();
     let names: BTreeSet<String> = tools.iter().map(|t| t.name.to_string()).collect();
 
@@ -235,11 +348,23 @@ fn exposes_all_23_registered_tools_and_annotations_and_respects_filters() {
         "get_last_interaction",
         "get_message_context",
         "list_groups",
+        "unlock_locked_chats",
+        "lock_locked_chats",
+        "list_calls",
+        "list_statuses",
+        "get_poll_results",
         "fetch_history",
         "send_message",
+        "send_location",
+        "send_contact",
         "send_file",
         "send_audio_message",
         "send_poll",
+        "vote_poll",
+        "create_event",
+        "respond_event",
+        "post_status",
+        "revoke_status",
         "confirm_send",
         "download_media",
         "react_message",
@@ -247,6 +372,34 @@ fn exposes_all_23_registered_tools_and_annotations_and_respects_filters() {
         "delete_message",
         "forward_message",
         "mark_read",
+        "archive_chat",
+        "pin_chat",
+        "mute_chat",
+        "lock_chat",
+        "star_message",
+        "mark_chat_as_read",
+        "delete_message_for_me",
+        "clear_chat",
+        "delete_chat",
+        "get_group_info",
+        "create_group",
+        "update_group_subject",
+        "update_group_description",
+        "manage_group_participants",
+        "get_group_invite_link",
+        "get_group_membership_requests",
+        "leave_group",
+        "save_contact",
+        "remove_contact",
+        "list_blocked_contacts",
+        "set_contact_blocked",
+        "get_profile_picture",
+        "update_profile",
+        "list_newsletters",
+        "manage_newsletter",
+        "get_business_catalog",
+        "get_business_collections",
+        "get_business_order",
     ];
 
     assert_eq!(names.len(), expected.len());
@@ -274,11 +427,41 @@ fn exposes_all_23_registered_tools_and_annotations_and_respects_filters() {
     let dir = TempDir::new().unwrap();
     let store = SqliteMessageStore::open(&dir.path().join("filter.db")).unwrap();
 
-    // Default confirm_send=false hides confirm_send (22 active tools)
+    // Default confirm_send=false hides confirm_send AND keeps opt-in groups/contacts/business disabled (43 active tools)
     let default_srv = WhatsAppMcpServer::new(store.clone(), Arc::new(TestGateway));
-    assert_eq!(default_srv.active_tools().len(), 22);
+    assert_eq!(default_srv.active_tools().len(), 43);
+    assert!(
+        !default_srv
+            .active_tools()
+            .iter()
+            .any(|t| t.name == "get_group_info" || t.name == "get_business_catalog")
+    );
 
-    // core-only toolset exposes 11 read tools
+    // Opt-in toolsets activate cleanly when explicitly requested
+    let all_srv = WhatsAppMcpServer::new_with_options(
+        store.clone(),
+        Arc::new(TestGateway),
+        SecurityPolicy::default(),
+        ToolsetsFilter::parse("default,groups,contacts,business").unwrap(),
+        None,
+        "mcp-stdio".to_string(),
+        dir.path().to_path_buf(),
+    );
+    assert_eq!(all_srv.active_tools().len(), 62);
+    assert!(
+        all_srv
+            .active_tools()
+            .iter()
+            .any(|t| t.name == "get_group_info")
+    );
+    assert!(
+        all_srv
+            .active_tools()
+            .iter()
+            .any(|t| t.name == "get_business_catalog")
+    );
+
+    // core-only toolset exposes 16 read/lock tools
     let core_srv = WhatsAppMcpServer::new_with_options(
         store.clone(),
         Arc::new(TestGateway),
@@ -288,9 +471,9 @@ fn exposes_all_23_registered_tools_and_annotations_and_respects_filters() {
         "mcp-stdio".to_string(),
         dir.path().to_path_buf(),
     );
-    assert_eq!(core_srv.active_tools().len(), 11);
+    assert_eq!(core_srv.active_tools().len(), 16);
 
-    // read_only=true removes all mutating tools cleanly
+    // read_only=true removes all mutating tools cleanly while keeping read & local lock controls
     let ro_srv = WhatsAppMcpServer::new_with_policy(
         store,
         Arc::new(TestGateway),
@@ -300,13 +483,22 @@ fn exposes_all_23_registered_tools_and_annotations_and_respects_filters() {
         !ro_srv
             .active_tools()
             .iter()
-            .any(|t| t.name == "send_message")
+            .any(|t| t.name == "send_message"
+                || t.name == "archive_chat"
+                || t.name == "post_status")
     );
     assert!(
         ro_srv
             .active_tools()
             .iter()
             .any(|t| t.name == "list_messages")
+    );
+    assert!(ro_srv.active_tools().iter().any(|t| t.name == "list_calls"));
+    assert!(
+        ro_srv
+            .active_tools()
+            .iter()
+            .any(|t| t.name == "unlock_locked_chats")
     );
 }
 
@@ -391,16 +583,10 @@ async fn mcp_tool_invocations_read_sqlite_and_run_all_actions() {
     // Default include_context=false omits before/after keys AND scrubs \u{202E}
     let msgs = server
         .list_messages(Parameters(ListMessagesArgs {
-            after: None,
-            before: None,
-            sender_phone_number: None,
-            chat_jid: None,
             query: Some("documentacion".to_string()),
             limit: Some(10),
             page: Some(0),
-            include_context: None,
-            context_before: None,
-            context_after: None,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -411,12 +597,11 @@ async fn mcp_tool_invocations_read_sqlite_and_run_all_actions() {
 
     let chats = server
         .list_chats(Parameters(ListChatsArgs {
-            query: None,
             limit: Some(10),
             page: Some(0),
             include_last_message: Some(true),
             sort_by: Some("last_active".to_string()),
-            include_broadcasts: None,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -737,12 +922,11 @@ async fn allow_chats_with_lid_mapping_paginates_and_validates_reads_and_writes()
 
     let chats = server
         .list_chats(Parameters(ListChatsArgs {
-            query: None,
             limit: Some(5),
             page: Some(0),
             include_last_message: Some(true),
             sort_by: Some("last_active".to_string()),
-            include_broadcasts: None,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -752,16 +936,9 @@ async fn allow_chats_with_lid_mapping_paginates_and_validates_reads_and_writes()
 
     let msgs = server
         .list_messages(Parameters(ListMessagesArgs {
-            after: None,
-            before: None,
-            sender_phone_number: None,
-            chat_jid: None,
-            query: None,
             limit: Some(5),
             page: Some(0),
-            include_context: None,
-            context_before: None,
-            context_after: None,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -903,4 +1080,520 @@ async fn allow_chats_with_lid_mapping_paginates_and_validates_reads_and_writes()
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn locked_chat_mutations_confirm_send_and_call_status_allowlists_are_enforced() {
+    use whatsapp_mcp_rs::domain::models::CallRecord;
+    use whatsapp_mcp_rs::mcp::server::{
+        ArchiveChatArgs, ClearChatArgs, ConfirmSendArgs, DeleteChatArgs, GroupInviteLinkArgs,
+        GroupJidArgs, ListCallsArgs, ListStatusesArgs, LockChatArgs, PostStatusArgs,
+        RevokeStatusArgs,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("guards.db")).unwrap();
+
+    let allowed_jid = "15557770001@s.whatsapp.net";
+    let blocked_jid = "15557770002@s.whatsapp.net";
+    let locked_jid = "15557770003@s.whatsapp.net";
+    let locked_group = "120363099@g.us";
+
+    store.set_chat_locked(locked_jid, true).unwrap();
+    store.set_chat_locked(locked_group, true).unwrap();
+
+    // Seed calls and statuses for allowed + disallowed senders
+    store
+        .upsert_call(&CallRecord {
+            call_id: "call-allow".to_string(),
+            caller_jid: allowed_jid.to_string(),
+            caller_name: Some("Permitido".to_string()),
+            group_jid: None,
+            is_video: false,
+            is_group: false,
+            status: "missed".to_string(),
+            timestamp: Utc::now(),
+        })
+        .unwrap();
+    store
+        .upsert_call(&CallRecord {
+            call_id: "call-deny".to_string(),
+            caller_jid: blocked_jid.to_string(),
+            caller_name: Some("Bloqueado".to_string()),
+            group_jid: None,
+            is_video: false,
+            is_group: false,
+            status: "missed".to_string(),
+            timestamp: Utc::now(),
+        })
+        .unwrap();
+    for (id, sender, body) in [
+        ("st-allow", allowed_jid, "Estado permitido"),
+        ("st-deny", blocked_jid, "Estado bloqueado"),
+    ] {
+        store
+            .upsert_message(&UpsertMessage {
+                id: id.to_string(),
+                chat_jid: "status@broadcast".to_string(),
+                chat_name: None,
+                sender: sender.to_string(),
+                content: body.to_string(),
+                timestamp: Utc::now(),
+                is_from_me: false,
+                media_type: None,
+                filename: None,
+                mime_type: None,
+                quoted_message_id: None,
+                is_edited: false,
+                is_deleted: false,
+                is_forwarded: false,
+                direct_path: None,
+                media_url: None,
+                media_key: None,
+                file_sha256: None,
+                file_enc_sha256: None,
+                file_length: None,
+            })
+            .unwrap();
+    }
+
+    // 1) Locked-chat bypass & confirm_send checks (permissive allowlist, confirm_send = true)
+    let confirm_policy = SecurityPolicy::default().with_confirm_send(true);
+    let srv_confirm =
+        WhatsAppMcpServer::new_with_policy(store.clone(), Arc::new(TestGateway), confirm_policy);
+
+    // Unlocking a restricted chat via lock_chat(locked: false) MUST fail while hub is locked
+    assert!(
+        srv_confirm
+            .lock_chat(Parameters(LockChatArgs {
+                chat_jid: locked_jid.to_string(),
+                locked: false,
+            }))
+            .await
+            .is_err()
+    );
+    // Sibling chat/group operations targeting locked chats MUST fail while locked
+    assert!(
+        srv_confirm
+            .archive_chat(Parameters(ArchiveChatArgs {
+                chat_jid: locked_jid.to_string(),
+                archived: true,
+            }))
+            .await
+            .is_err()
+    );
+    assert!(
+        srv_confirm
+            .get_group_invite_link(Parameters(GroupInviteLinkArgs {
+                group_jid: locked_group.to_string(),
+                reset: Some(false),
+            }))
+            .await
+            .is_err()
+    );
+    assert!(
+        srv_confirm
+            .get_group_membership_requests(Parameters(GroupJidArgs {
+                group_jid: locked_group.to_string(),
+            }))
+            .await
+            .is_err()
+    );
+
+    // clear_chat and delete_chat stage drafts under --confirm-send and execute via confirm_send
+    let staged_clear = srv_confirm
+        .clear_chat(Parameters(ClearChatArgs {
+            chat_jid: allowed_jid.to_string(),
+            delete_starred: Some(false),
+            delete_media: Some(true),
+        }))
+        .await
+        .unwrap();
+    let clear_val: serde_json::Value =
+        serde_json::from_str(&staged_clear.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(clear_val["status"], "confirmation_required");
+    assert_eq!(clear_val["action"], "clear_chat");
+    let clear_confirmed = srv_confirm
+        .confirm_send(Parameters(ConfirmSendArgs {
+            confirm_token: clear_val["confirm_token"].as_str().unwrap().to_string(),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        clear_confirmed.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("cleared")
+    );
+
+    let staged_del = srv_confirm
+        .delete_chat(Parameters(DeleteChatArgs {
+            chat_jid: allowed_jid.to_string(),
+            delete_media: Some(false),
+        }))
+        .await
+        .unwrap();
+    let del_val: serde_json::Value =
+        serde_json::from_str(&staged_del.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(del_val["status"], "confirmation_required");
+    assert_eq!(del_val["action"], "delete_chat");
+    let del_confirmed = srv_confirm
+        .confirm_send(Parameters(ConfirmSendArgs {
+            confirm_token: del_val["confirm_token"].as_str().unwrap().to_string(),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        del_confirmed.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("deleted_chat")
+    );
+
+    // 2) --allow-chats and --allow-recipients enforced on list_calls, list_statuses, post_status, revoke_status
+    let allow_policy = SecurityPolicy::new(false, Some(allowed_jid))
+        .unwrap()
+        .with_allowed_chats(Some(allowed_jid))
+        .unwrap();
+    let srv_allow = WhatsAppMcpServer::new_with_policy(store, Arc::new(TestGateway), allow_policy);
+
+    let calls_res = srv_allow
+        .list_calls(Parameters(ListCallsArgs {
+            limit: Some(10),
+            page: Some(0),
+            missed_only: Some(false),
+        }))
+        .await
+        .unwrap();
+    let calls_txt = &calls_res.content[0].as_text().unwrap().text;
+    assert!(calls_txt.contains("call-allow"));
+    assert!(!calls_txt.contains("call-deny"));
+
+    let statuses_res = srv_allow
+        .list_statuses(Parameters(ListStatusesArgs {
+            sender: None,
+            after: None,
+            limit: Some(10),
+            page: Some(0),
+        }))
+        .await
+        .unwrap();
+    let statuses_txt = &statuses_res.content[0].as_text().unwrap().text;
+    assert!(statuses_txt.contains("st-allow"));
+    assert!(!statuses_txt.contains("st-deny"));
+
+    // Broadcast status with empty recipients rejected when allowlists are active
+    assert!(
+        srv_allow
+            .post_status(Parameters(PostStatusArgs {
+                text: Some("Hola a todos".to_string()),
+                media_path: None,
+                caption: None,
+                background_argb: None,
+                recipients: None,
+            }))
+            .await
+            .is_err()
+    );
+    // Disallowed recipient rejected
+    assert!(
+        srv_allow
+            .post_status(Parameters(PostStatusArgs {
+                text: Some("Hola".to_string()),
+                media_path: None,
+                caption: None,
+                background_argb: None,
+                recipients: Some(vec![blocked_jid.to_string()]),
+            }))
+            .await
+            .is_err()
+    );
+    // Allowed explicit recipient succeeds
+    assert!(
+        srv_allow
+            .post_status(Parameters(PostStatusArgs {
+                text: Some("Hola permitido".to_string()),
+                media_path: None,
+                caption: None,
+                background_argb: None,
+                recipients: Some(vec![allowed_jid.to_string()]),
+            }))
+            .await
+            .is_ok()
+    );
+    // Revoke status enforces the same recipient allowlist
+    assert!(
+        srv_allow
+            .revoke_status(Parameters(RevokeStatusArgs {
+                message_id: "mock-status-1".to_string(),
+                recipients: None,
+            }))
+            .await
+            .is_err()
+    );
+    assert!(
+        srv_allow
+            .revoke_status(Parameters(RevokeStatusArgs {
+                message_id: "mock-status-1".to_string(),
+                recipients: Some(vec![allowed_jid.to_string()]),
+            }))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn send_location_send_contact_inline_image_rate_limit_and_capabilities_work() {
+    use rmcp::ServerHandler;
+    use whatsapp_mcp_rs::mcp::server::{
+        ConfirmSendArgs, DownloadMediaArgs, SendContactArgs, SendLocationArgs,
+    };
+
+    struct ImageGateway {
+        img_path: String,
+    }
+
+    #[async_trait]
+    impl WhatsAppGateway for ImageGateway {
+        async fn health(&self) -> AppResult<HealthResponse> {
+            TestGateway.health().await
+        }
+        async fn usage_stats(&self, w: u64) -> AppResult<UsageSummary> {
+            TestGateway.usage_stats(w).await
+        }
+        async fn send_text(
+            &self,
+            r: &str,
+            m: &str,
+            q: Option<&str>,
+            mn: &[String],
+            t: u8,
+        ) -> AppResult<SendResult> {
+            TestGateway.send_text(r, m, q, mn, t).await
+        }
+        async fn send_file(&self, r: &str, p: &str, c: Option<&str>) -> AppResult<SendResult> {
+            TestGateway.send_file(r, p, c).await
+        }
+        async fn send_audio(&self, r: &str, p: &str) -> AppResult<SendResult> {
+            TestGateway.send_audio(r, p).await
+        }
+        async fn send_poll(&self, r: &str, q: &str, o: &[String], c: u32) -> AppResult<SendResult> {
+            TestGateway.send_poll(r, q, o, c).await
+        }
+        async fn send_location(
+            &self,
+            r: &str,
+            lat: f64,
+            lon: f64,
+            n: Option<&str>,
+            a: Option<&str>,
+        ) -> AppResult<SendResult> {
+            TestGateway.send_location(r, lat, lon, n, a).await
+        }
+        async fn send_contact(
+            &self,
+            r: &str,
+            n: &str,
+            p: &str,
+            o: Option<&str>,
+        ) -> AppResult<SendResult> {
+            TestGateway.send_contact(r, n, p, o).await
+        }
+        async fn download_media(
+            &self,
+            _message_id: &str,
+            _chat_jid: &str,
+            _transcribe: bool,
+        ) -> AppResult<DownloadResult> {
+            Ok(DownloadResult {
+                success: true,
+                message: "ok".to_string(),
+                file_path: Some(self.img_path.clone()),
+                mime_type: Some("image/png".to_string()),
+                transcript: None,
+            })
+        }
+        async fn react_message(
+            &self,
+            c: &str,
+            m: &str,
+            e: &str,
+            s: Option<&str>,
+            f: bool,
+        ) -> AppResult<ActionResult> {
+            TestGateway.react_message(c, m, e, s, f).await
+        }
+        async fn edit_message(&self, c: &str, m: &str, t: &str) -> AppResult<ActionResult> {
+            TestGateway.edit_message(c, m, t).await
+        }
+        async fn delete_message(
+            &self,
+            c: &str,
+            m: &str,
+            a: Option<&str>,
+        ) -> AppResult<ActionResult> {
+            TestGateway.delete_message(c, m, a).await
+        }
+        async fn forward_message(&self, s: &str, m: &str, t: &str) -> AppResult<SendResult> {
+            TestGateway.forward_message(s, m, t).await
+        }
+        async fn mark_read(
+            &self,
+            c: &str,
+            ids: &[String],
+            s: Option<&str>,
+        ) -> AppResult<ActionResult> {
+            TestGateway.mark_read(c, ids, s).await
+        }
+        async fn fetch_history(&self, c: &str, n: u32) -> AppResult<ActionResult> {
+            TestGateway.fetch_history(c, n).await
+        }
+        async fn list_groups(&self) -> AppResult<Vec<GroupInfo>> {
+            TestGateway.list_groups().await
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let img_file = dir.path().join("sample.png");
+    std::fs::write(&img_file, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("v04.db")).unwrap();
+
+    // 1) Capabilities advertise tools, resources, and prompts
+    let srv_default = WhatsAppMcpServer::new_with_policy(
+        store.clone(),
+        Arc::new(ImageGateway {
+            img_path: img_file.to_string_lossy().to_string(),
+        }),
+        SecurityPolicy::default().with_max_sends_per_minute(Some(2)),
+    );
+    let info = srv_default.get_info();
+    assert!(info.capabilities.tools.is_some());
+    assert!(info.capabilities.resources.is_some());
+    assert!(info.capabilities.prompts.is_some());
+
+    // 2) download_media(inline_image: true) returns both JSON text and ContentBlock::Image
+    let dl = srv_default
+        .download_media(Parameters(DownloadMediaArgs {
+            message_id: "m-img".to_string(),
+            chat_jid: "15550002222@s.whatsapp.net".to_string(),
+            transcribe: Some(false),
+            inline_image: Some(true),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(dl.content.len(), 2);
+    assert!(dl.content[0].as_text().is_some());
+    assert!(dl.content[1].as_image().is_some());
+
+    // 3) Rate limiter allows 2 outbound sends and blocks the 3rd
+    assert!(
+        srv_default
+            .send_location(Parameters(SendLocationArgs {
+                recipient: "15550002222".to_string(),
+                latitude: 40.785091,
+                longitude: -73.968285,
+                name: Some("Central Park".to_string()),
+                address: None,
+            }))
+            .await
+            .is_ok()
+    );
+    assert!(
+        srv_default
+            .send_contact(Parameters(SendContactArgs {
+                recipient: "15550002222".to_string(),
+                display_name: "Alice".to_string(),
+                phone_number: "+15550009999".to_string(),
+                organization: Some("Acme Corp".to_string()),
+            }))
+            .await
+            .is_ok()
+    );
+    let rate_err = srv_default
+        .send_message(Parameters(SendMessageArgs {
+            recipient: "15550002222".to_string(),
+            message: "Third send exceeds 2/min".to_string(),
+            reply_to_message_id: None,
+            mentions: None,
+            typing_seconds: None,
+        }))
+        .await
+        .unwrap_err();
+    assert!(rate_err.message.contains("rate limit"));
+
+    // 4) send_location and send_contact stage under --confirm-send and execute via confirm_send
+    let srv_confirm = WhatsAppMcpServer::new_with_policy(
+        store,
+        Arc::new(TestGateway),
+        SecurityPolicy::default().with_confirm_send(true),
+    );
+    let loc_draft = srv_confirm
+        .send_location(Parameters(SendLocationArgs {
+            recipient: "15550002222".to_string(),
+            latitude: 40.4168,
+            longitude: -3.7038,
+            name: Some("Madrid".to_string()),
+            address: Some("Sol".to_string()),
+        }))
+        .await
+        .unwrap();
+    let loc_val: serde_json::Value =
+        serde_json::from_str(&loc_draft.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(loc_val["action"], "send_location");
+    let loc_ok = srv_confirm
+        .confirm_send(Parameters(ConfirmSendArgs {
+            confirm_token: loc_val["confirm_token"].as_str().unwrap().to_string(),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        loc_ok.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("mock-loc-1")
+    );
+
+    let ct_draft = srv_confirm
+        .send_contact(Parameters(SendContactArgs {
+            recipient: "15550002222".to_string(),
+            display_name: "Carlos".to_string(),
+            phone_number: "+34600111222".to_string(),
+            organization: None,
+        }))
+        .await
+        .unwrap();
+    let ct_val: serde_json::Value =
+        serde_json::from_str(&ct_draft.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(ct_val["action"], "send_contact");
+    let ct_ok = srv_confirm
+        .confirm_send(Parameters(ConfirmSendArgs {
+            confirm_token: ct_val["confirm_token"].as_str().unwrap().to_string(),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        ct_ok.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("mock-contact-1")
+    );
+
+    // 5) unlock_locked_chats is zero-oracle: it delegates neutrally to the gateway without
+    // revealing whether any locked chats exist in SQLite
+    let unlock_res = srv_default
+        .unlock_locked_chats(Parameters(
+            whatsapp_mcp_rs::mcp::server::UnlockLockedChatsArgs {
+                ttl_seconds: Some(360),
+                wait_seconds: Some(0),
+                open_browser: Some(true),
+            },
+        ))
+        .await;
+    let unlock_err = unlock_res.unwrap_err();
+    assert!(!unlock_err.message.contains("No tienes chats ocultos"));
+    assert!(!unlock_err.message.contains("no secret code"));
 }

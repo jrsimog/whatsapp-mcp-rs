@@ -1,3 +1,5 @@
+pub mod browser;
+pub mod chat_lock;
 pub mod jid;
 pub mod media;
 pub mod models;

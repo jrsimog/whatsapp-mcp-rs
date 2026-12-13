@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::domain::browser::BrowserChoice;
 use crate::error::{AppError, AppResult};
 
 /// How QR pairing codes are presented to the user.
@@ -32,6 +33,9 @@ pub enum Toolset {
     Messaging,
     Media,
     Admin,
+    Groups,
+    Contacts,
+    Business,
 }
 
 impl Toolset {
@@ -41,8 +45,11 @@ impl Toolset {
             "messaging" | "send" => Ok(Self::Messaging),
             "media" => Ok(Self::Media),
             "admin" | "message_admin" => Ok(Self::Admin),
+            "groups" | "group" => Ok(Self::Groups),
+            "contacts" | "profile" | "social" => Ok(Self::Contacts),
+            "business" | "catalog" => Ok(Self::Business),
             other => Err(AppError::Validation(format!(
-                "unsupported toolset '{other}': expected all, core, messaging, media, or admin"
+                "unsupported toolset '{other}': expected default, all, core, messaging, media, admin, groups, contacts, or business"
             ))),
         }
     }
@@ -56,12 +63,14 @@ pub struct ToolsetsFilter {
 
 impl Default for ToolsetsFilter {
     fn default() -> Self {
-        Self::all()
+        Self::default_enabled()
     }
 }
 
 impl ToolsetsFilter {
-    pub fn all() -> Self {
+    /// Default lean toolsets enabled out of the box (`core`, `messaging`, `media`, `admin`).
+    /// Extended toolsets (`groups`, `contacts`, `business`) are opt-in via `--toolsets`.
+    pub fn default_enabled() -> Self {
         let mut enabled = HashSet::new();
         enabled.insert(Toolset::Core);
         enabled.insert(Toolset::Messaging);
@@ -70,9 +79,21 @@ impl ToolsetsFilter {
         Self { enabled }
     }
 
+    /// Enables every toolset including opt-in `groups`, `contacts`, and `business`.
+    pub fn all() -> Self {
+        let mut enabled = Self::default_enabled().enabled;
+        enabled.insert(Toolset::Groups);
+        enabled.insert(Toolset::Contacts);
+        enabled.insert(Toolset::Business);
+        Self { enabled }
+    }
+
     pub fn parse(raw: &str) -> AppResult<Self> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            return Ok(Self::default_enabled());
+        }
+        if trimmed.eq_ignore_ascii_case("all") {
             return Ok(Self::all());
         }
         let mut enabled = HashSet::new();
@@ -83,6 +104,10 @@ impl ToolsetsFilter {
             }
             if p.eq_ignore_ascii_case("all") {
                 return Ok(Self::all());
+            }
+            if p.eq_ignore_ascii_case("default") {
+                enabled.extend(Self::default_enabled().enabled);
+                continue;
             }
             enabled.insert(Toolset::parse_one(p)?);
         }
@@ -117,12 +142,15 @@ pub struct AppConfig {
     pub device_name: String,
     pub device_platform: String,
     pub qr_mode: QrMode,
+    pub browser: BrowserChoice,
+    pub browser_bin: Option<PathBuf>,
     pub read_only: bool,
     pub allow_recipients: Option<String>,
     pub allow_chats: Option<String>,
     pub send_dirs: Option<String>,
     pub confirm_send: bool,
     pub scrub_inbound: bool,
+    pub max_sends_per_minute: Option<u32>,
     pub toolsets: String,
     pub enable_http_mcp: bool,
 }
@@ -167,16 +195,23 @@ impl Default for AppConfig {
             api_token: None,
             wa_version: None,
             pair_phone: None,
-            device_name: "whatsapp-mcp-rs".to_string(),
+            device_name: crate::domain::protocol::resolve_device_name(
+                None,
+                None,
+                crate::domain::protocol::detect_system_hostname().as_deref(),
+            ),
             device_platform: "desktop".to_string(),
             qr_mode: QrMode::Web,
+            browser: BrowserChoice::Auto,
+            browser_bin: None,
             read_only: false,
             allow_recipients: None,
             allow_chats: None,
             send_dirs: None,
             confirm_send: false,
             scrub_inbound: true,
-            toolsets: "all".to_string(),
+            max_sends_per_minute: None,
+            toolsets: "default".to_string(),
             enable_http_mcp: true,
         }
     }
