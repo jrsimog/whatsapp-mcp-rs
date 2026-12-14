@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1.96-slim-bookworm AS builder
+
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY docs/assets/logo.png ./docs/assets/logo.png
+
+RUN cargo build --release --locked \
+    && strip /src/target/release/whatsapp-mcp-rs
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 65532 --create-home --shell /usr/sbin/nologin wamcp \
+    && mkdir -p /data \
+    && chown 65532:65532 /data \
+    && chmod 0700 /data
+
+COPY --from=builder /src/target/release/whatsapp-mcp-rs /usr/local/bin/whatsapp-mcp-rs
+
+USER 65532:65532
+WORKDIR /data
+VOLUME ["/data"]
+
+ENV WA_MCP_STORE_DIR=/data
+# Bind all interfaces inside the container namespace; keep host exposure loopback-only
+# via `-p 127.0.0.1:18785:18785`, dynamic host port `-p 127.0.0.1:0:18785`, or `--network host`
+# (which automatically falls back to a free ephemeral port and writes `/data/.api_url`).
+ENV WA_MCP_API_BIND=0.0.0.0:18785
+ENV WA_QR_MODE=terminal
+
+EXPOSE 18785
+
+ENTRYPOINT ["whatsapp-mcp-rs"]
+CMD ["daemon", "--store-dir", "/data", "--qr-mode", "terminal"]

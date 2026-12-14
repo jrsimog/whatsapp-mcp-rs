@@ -9,6 +9,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Stored emoji reaction on a WhatsApp message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactionRecord {
@@ -44,6 +48,8 @@ pub struct MessageRecord {
     pub is_deleted: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_forwarded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_starred: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<ReactionRecord>,
     #[serde(skip_serializing)]
@@ -75,6 +81,18 @@ pub struct ChatSummary {
     pub last_sender: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_is_from_me: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub unread_count: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub marked_as_unread: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_archived: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_locked: bool,
 }
 
 /// Contact entry stored in SQLite (including LID-resolved entries).
@@ -124,8 +142,73 @@ pub struct MessageQuery {
     pub chat_jid: Option<String>,
     pub query: Option<String>,
     pub allowed_chats: Option<HashSet<String>>,
+    pub include_locked: bool,
+    pub starred_only: bool,
     pub limit: usize,
     pub page: usize,
+}
+
+/// Query criteria for `list_chats`.
+#[derive(Debug, Clone)]
+pub struct ChatListQuery {
+    pub query: Option<String>,
+    pub limit: usize,
+    pub page: usize,
+    pub include_last_message: bool,
+    pub sort_by: ChatSortBy,
+    pub include_broadcasts: bool,
+    pub unread_only: bool,
+    pub include_archived: bool,
+    pub archived_only: bool,
+    pub include_locked: bool,
+    pub locked_only: bool,
+    pub allowed_chats: Option<HashSet<String>>,
+}
+
+impl Default for ChatListQuery {
+    fn default() -> Self {
+        Self {
+            query: None,
+            limit: 20,
+            page: 0,
+            include_last_message: true,
+            sort_by: ChatSortBy::LastActive,
+            include_broadcasts: false,
+            unread_only: false,
+            include_archived: true,
+            archived_only: false,
+            include_locked: false,
+            locked_only: false,
+            allowed_chats: None,
+        }
+    }
+}
+
+/// Stored call event record returned by `list_calls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallRecord {
+    pub call_id: String,
+    pub caller_jid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_jid: Option<String>,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub status: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Temporary locked-chat unlock session status (zero-oracle: never leaks whether locked chats or a secret code exist).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedChatsStatus {
+    pub unlocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlock_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// Query sort key for `list_chats`.
@@ -191,4 +274,108 @@ pub struct DownloadResult {
     pub mime_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+}
+
+/// Clean status/story update record filtered from `status@broadcast`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusUpdateRecord {
+    pub id: String,
+    pub sender: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    pub content: String,
+    pub timestamp: DateTime<Utc>,
+    pub is_from_me: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// Single option vote tally inside [`PollResults`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollOptionSummary {
+    pub name: String,
+    pub vote_count: usize,
+    pub voters: Vec<String>,
+}
+
+/// Decrypted poll tally returned by `get_poll_results`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollResults {
+    pub message_id: String,
+    pub chat_jid: String,
+    pub question: String,
+    pub options: Vec<PollOptionSummary>,
+    pub total_votes: usize,
+}
+
+/// Participant entry inside [`GroupDetails`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupParticipantInfo {
+    pub jid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone_number: Option<String>,
+    pub is_admin: bool,
+    pub is_super_admin: bool,
+}
+
+/// Full group metadata returned by `get_group_info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDetails {
+    pub jid: String,
+    pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub participant_count: usize,
+    pub participants: Vec<GroupParticipantInfo>,
+    pub is_locked: bool,
+    pub is_announce: bool,
+    pub ephemeral_expiration: u32,
+}
+
+/// Pending group join request returned by `get_group_membership_requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMembershipRequestInfo {
+    pub jid: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Blocked contact entry from your own blocklist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedContactInfo {
+    pub jid: String,
+}
+
+/// Profile picture lookup outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilePictureInfo {
+    pub jid: String,
+    pub has_picture: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// Subscribed WhatsApp Channel / Newsletter summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsletterSummary {
+    pub jid: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscriber_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite_code: Option<String>,
+    pub muted: bool,
+}
+
+/// WhatsApp Business catalog/collections/order wrapper.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BusinessPayload {
+    pub jid: String,
+    pub kind: String,
+    pub data: serde_json::Value,
 }

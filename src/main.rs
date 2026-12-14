@@ -14,8 +14,13 @@ use whatsapp_mcp_rs::adapters::whatsapp_native::NativeWhatsAppAdapter;
 use whatsapp_mcp_rs::config::{
     AppConfig, DEFAULT_API_BIND, DEFAULT_API_URL, QrMode, ToolsetsFilter,
 };
-use whatsapp_mcp_rs::daemon::http_api::build_router_full;
+use whatsapp_mcp_rs::daemon::http_api::build_router_full_with_chat_lock;
+use whatsapp_mcp_rs::domain::browser::{BrowserChoice, DEFAULT_BROWSER, detect_installed_browsers};
+use whatsapp_mcp_rs::domain::chat_lock::{
+    CHAT_LOCK_META_KEY, DEFAULT_UNLOCK_TTL_SECS, StoredSecretCode,
+};
 use whatsapp_mcp_rs::domain::pairing::PairingHub;
+use whatsapp_mcp_rs::domain::protocol::{detect_system_hostname, resolve_device_name};
 use whatsapp_mcp_rs::domain::security::{
     SecurityPolicy, api_token_path, api_url_path, load_existing_api_token,
     load_or_create_api_token, read_active_api_url, remove_active_api_url_if_matches,
@@ -59,15 +64,24 @@ enum Command {
         /// Optional phone number (digits with country code) to pair via code instead of QR.
         #[arg(long, env = "WA_PAIR_PHONE")]
         pair_phone: Option<String>,
-        /// Device name shown in WhatsApp -> Linked Devices.
-        #[arg(long, env = "WA_DEVICE_NAME", default_value = "whatsapp-mcp-rs")]
-        device_name: String,
+        /// Device name shown in WhatsApp -> Linked Devices (defaults to `whatsapp-mcp-rs (<OS>) [<4-char-host>]`).
+        #[arg(long, env = "WA_DEVICE_NAME")]
+        device_name: Option<String>,
+        /// Optional device tag appended as `[tag]` (defaults to first 4 chars of hostname; set `none` or `""` to omit).
+        #[arg(long, env = "WA_DEVICE_TAG")]
+        device_tag: Option<String>,
         /// Linked Device icon/platform (desktop, chrome, firefox, safari, edge, opera, catalina).
         #[arg(long, env = "WA_DEVICE_PLATFORM", default_value = "desktop")]
         device_platform: String,
         /// How pairing QR codes are displayed (`web`, `terminal`, or `none`).
         #[arg(long, env = "WA_QR_MODE", default_value = "web")]
         qr_mode: String,
+        /// Browser used to open local pairing and secure-unlock windows (`auto`, `chrome`, `chromium`, `brave`, `edge`, `firefox`, `safari`, `system`).
+        #[arg(long, env = "WA_BROWSER", default_value = DEFAULT_BROWSER)]
+        browser: String,
+        /// Optional explicit path to a browser binary (Chrome/Chromium/Brave/Edge/Firefox).
+        #[arg(long, alias = "chrome-bin", env = "WA_BROWSER_BIN")]
+        browser_bin: Option<PathBuf>,
         /// Reject all mutating `/api/*` and `/mcp` write actions cleanly.
         #[arg(long, env = "WA_MCP_READ_ONLY", default_value_t = false)]
         read_only: bool,
@@ -86,8 +100,11 @@ enum Command {
         /// Disable inbound Unicode bidi/control-char scrubbing (enabled by default).
         #[arg(long, env = "WA_NO_SCRUB", default_value_t = false)]
         no_scrub: bool,
-        /// Comma-separated MCP toolsets for `/mcp` (`all` or subset of `core,messaging,media,admin`).
-        #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "all")]
+        /// Anti-ban rate limit for outbound sends per minute (`0` disables limit; default 30).
+        #[arg(long, env = "WA_MAX_SENDS_PER_MINUTE", default_value_t = 30)]
+        max_sends_per_minute: u32,
+        /// Comma-separated MCP toolsets for `/mcp` (`default`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business`).
+        #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "default")]
         toolsets: String,
         /// Expose Streamable HTTP MCP endpoint on `/mcp` protected by Bearer auth.
         #[arg(long, env = "WA_ENABLE_HTTP_MCP", default_value_t = true)]
@@ -122,8 +139,11 @@ enum Command {
         /// Disable inbound Unicode bidi/control-char scrubbing (enabled by default).
         #[arg(long, env = "WA_NO_SCRUB", default_value_t = false)]
         no_scrub: bool,
-        /// Comma-separated MCP toolsets (`all` or subset of `core,messaging,media,admin`).
-        #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "all")]
+        /// Anti-ban rate limit for outbound sends per minute (`0` disables limit; default 30).
+        #[arg(long, env = "WA_MAX_SENDS_PER_MINUTE", default_value_t = 30)]
+        max_sends_per_minute: u32,
+        /// Comma-separated MCP toolsets (`default`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business`).
+        #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "default")]
         toolsets: String,
     },
     /// Query `/api/health` on the running daemon and print JSON diagnostics.
@@ -156,6 +176,41 @@ enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Detect installed desktop browsers (Chrome, Chromium, Brave, Edge, Firefox, Safari) on this machine.
+    Browsers,
+    /// Configure or update a local PBKDF2 secret code for unlocking restricted/locked chats.
+    SetLockCode {
+        /// Directory holding `messages.db`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+    },
+    /// Temporarily unlock restricted/locked chats on the running daemon via hidden terminal input.
+    Unlock {
+        /// Directory holding `.api_token` and `.api_url`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Base URL of the running `whatsapp-mcp-rs daemon` HTTP API (auto-discovers `.api_url` when omitted).
+        #[arg(long, env = "WA_MCP_API_URL")]
+        api_url: Option<String>,
+        /// Optional bearer token (defaults to reading `store/.api_token` if present).
+        #[arg(long, env = "WA_MCP_API_TOKEN")]
+        api_token: Option<String>,
+        /// Unlock duration in seconds (min 180 = 3 min, default 360 = 6 min, max 900 = 15 min).
+        #[arg(long, default_value_t = DEFAULT_UNLOCK_TTL_SECS)]
+        ttl_seconds: u64,
+    },
+    /// Immediately re-lock restricted/locked chats on the running daemon.
+    Lock {
+        /// Directory holding `.api_token` and `.api_url`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Base URL of the running `whatsapp-mcp-rs daemon` HTTP API (auto-discovers `.api_url` when omitted).
+        #[arg(long, env = "WA_MCP_API_URL")]
+        api_url: Option<String>,
+        /// Optional bearer token (defaults to reading `store/.api_token` if present).
+        #[arg(long, env = "WA_MCP_API_TOKEN")]
+        api_token: Option<String>,
+    },
     /// Run a local security, SQLite, LID-mapping, and connectivity self-check.
     Doctor {
         /// Directory holding `session.db`, `messages.db`, `.api_token`, `.api_url`, and media.
@@ -184,14 +239,18 @@ async fn main() -> anyhow::Result<()> {
             wa_version,
             pair_phone,
             device_name,
+            device_tag,
             device_platform,
             qr_mode,
+            browser,
+            browser_bin,
             read_only,
             allow_recipients,
             allow_chats,
             send_dirs,
             confirm_send,
             no_scrub,
+            max_sends_per_minute,
             toolsets,
             enable_http_mcp,
         } => {
@@ -203,14 +262,18 @@ async fn main() -> anyhow::Result<()> {
                 wa_version,
                 pair_phone,
                 device_name,
+                device_tag,
                 device_platform,
                 qr_mode,
+                browser,
+                browser_bin,
                 read_only,
                 allow_recipients,
                 allow_chats,
                 send_dirs,
                 confirm_send,
                 scrub_inbound: !no_scrub,
+                max_sends_per_minute: (max_sends_per_minute > 0).then_some(max_sends_per_minute),
                 toolsets,
                 enable_http_mcp,
             })
@@ -226,6 +289,7 @@ async fn main() -> anyhow::Result<()> {
             send_dirs,
             confirm_send,
             no_scrub,
+            max_sends_per_minute,
             toolsets,
         } => {
             run_mcp(McpOptions {
@@ -238,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
                 send_dirs,
                 confirm_send,
                 scrub_inbound: !no_scrub,
+                max_sends_per_minute: (max_sends_per_minute > 0).then_some(max_sends_per_minute),
                 toolsets,
             })
             .await
@@ -254,6 +319,22 @@ async fn main() -> anyhow::Result<()> {
             window_hours,
             json,
         } => run_stats(store_dir, api_url, api_token, window_hours, json).await,
+        Command::Browsers => {
+            run_browsers();
+            Ok(())
+        }
+        Command::SetLockCode { store_dir } => run_set_lock_code(store_dir),
+        Command::Unlock {
+            store_dir,
+            api_url,
+            api_token,
+            ttl_seconds,
+        } => run_unlock(store_dir, api_url, api_token, ttl_seconds).await,
+        Command::Lock {
+            store_dir,
+            api_url,
+            api_token,
+        } => run_lock(store_dir, api_url, api_token).await,
         Command::Doctor {
             store_dir,
             api_url,
@@ -269,15 +350,19 @@ struct DaemonOptions {
     api_token: Option<String>,
     wa_version: Option<String>,
     pair_phone: Option<String>,
-    device_name: String,
+    device_name: Option<String>,
+    device_tag: Option<String>,
     device_platform: String,
     qr_mode: String,
+    browser: String,
+    browser_bin: Option<PathBuf>,
     read_only: bool,
     allow_recipients: Option<String>,
     allow_chats: Option<String>,
     send_dirs: Option<String>,
     confirm_send: bool,
     scrub_inbound: bool,
+    max_sends_per_minute: Option<u32>,
     toolsets: String,
     enable_http_mcp: bool,
 }
@@ -292,6 +377,7 @@ struct McpOptions {
     send_dirs: Option<String>,
     confirm_send: bool,
     scrub_inbound: bool,
+    max_sends_per_minute: Option<u32>,
     toolsets: String,
 }
 
@@ -305,6 +391,7 @@ fn init_tracing() {
         .init();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_security_policy(
     read_only: bool,
     allow_recipients: Option<&str>,
@@ -313,6 +400,7 @@ fn build_security_policy(
     store_dir: &Path,
     confirm_send: bool,
     scrub_inbound: bool,
+    max_sends_per_minute: Option<u32>,
 ) -> anyhow::Result<SecurityPolicy> {
     let policy = SecurityPolicy::new(read_only, allow_recipients)
         .context("invalid --allow-recipients")?
@@ -322,7 +410,8 @@ fn build_security_policy(
         .with_send_dirs(send_dirs)
         .context("invalid --send-dirs")?
         .with_confirm_send(confirm_send)
-        .with_scrub_inbound(scrub_inbound);
+        .with_scrub_inbound(scrub_inbound)
+        .with_max_sends_per_minute(max_sends_per_minute);
     Ok(policy)
 }
 
@@ -355,6 +444,15 @@ async fn bind_with_fallback(requested: &str, strict_port: bool) -> anyhow::Resul
 
 async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     let qr_mode = QrMode::parse(&opts.qr_mode).context("invalid --qr-mode")?;
+    let browser = BrowserChoice::parse(&opts.browser).context("invalid --browser")?;
+    if let Some(ref bin) = opts.browser_bin
+        && !bin.is_file()
+    {
+        anyhow::bail!(
+            "invalid --browser-bin: binary not found at '{}'",
+            bin.display()
+        );
+    }
     let toolsets = ToolsetsFilter::parse(&opts.toolsets).context("invalid --toolsets")?;
     let token = load_or_create_api_token(&opts.store_dir, opts.api_token.as_deref())
         .context("failed provisioning daemon API token")?;
@@ -366,10 +464,17 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         &opts.store_dir,
         opts.confirm_send,
         opts.scrub_inbound,
+        opts.max_sends_per_minute,
     )?;
 
     let listener = bind_with_fallback(&opts.api_bind, opts.strict_port).await?;
     let bound_addr = listener.local_addr()?.to_string();
+
+    let resolved_device_name = resolve_device_name(
+        opts.device_name.as_deref(),
+        opts.device_tag.as_deref(),
+        detect_system_hostname().as_deref(),
+    );
 
     let mut config = AppConfig {
         store_dir: opts.store_dir.clone(),
@@ -379,15 +484,18 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         api_token: Some(token.clone()),
         wa_version: opts.wa_version,
         pair_phone: opts.pair_phone,
-        device_name: opts.device_name,
+        device_name: resolved_device_name,
         device_platform: opts.device_platform,
         qr_mode,
+        browser,
+        browser_bin: opts.browser_bin,
         read_only: opts.read_only,
         allow_recipients: opts.allow_recipients,
         allow_chats: opts.allow_chats,
         send_dirs: opts.send_dirs,
         confirm_send: opts.confirm_send,
         scrub_inbound: opts.scrub_inbound,
+        max_sends_per_minute: opts.max_sends_per_minute,
         toolsets: opts.toolsets,
         enable_http_mcp: opts.enable_http_mcp,
     };
@@ -420,9 +528,10 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
             .context("failed initializing native WhatsApp adapter")?,
     );
 
-    let router = build_router_full(
+    let router = build_router_full_with_chat_lock(
         adapter.clone(),
         pairing,
+        adapter.chat_lock(),
         Some(token),
         security,
         Some(store),
@@ -434,6 +543,7 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     info!(
         bind = %bound_addr,
         api_url = %actual_url,
+        device_name = %config.device_name,
         read_only = opts.read_only,
         http_mcp = opts.enable_http_mcp,
         "HTTP control API listening (bearer auth enabled)"
@@ -486,6 +596,7 @@ async fn run_mcp(opts: McpOptions) -> anyhow::Result<()> {
         &opts.store_dir,
         opts.confirm_send,
         opts.scrub_inbound,
+        opts.max_sends_per_minute,
     )?;
 
     let config = AppConfig {
@@ -765,6 +876,22 @@ async fn run_doctor(
         }
     }
 
+    let installed_browsers = detect_installed_browsers();
+    if installed_browsers.is_empty() {
+        println!(
+            "[INFO] Ningún navegador de escritorio detectado; se usará el lanzador del sistema"
+        );
+    } else {
+        println!(
+            "[PASS] Navegadores detectados: {}",
+            installed_browsers
+                .iter()
+                .map(|b| format!("{} ({})", b.choice.as_str(), b.binary.display()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
     for tool_bin in ["ffmpeg", "whisper"] {
         let found = which_in_path(tool_bin);
         if found {
@@ -782,6 +909,111 @@ async fn run_doctor(
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn read_hidden_secret(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Write};
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+
+    #[cfg(unix)]
+    let disable_echo = std::io::stdin().is_terminal();
+    #[cfg(unix)]
+    if disable_echo {
+        let _ = std::process::Command::new("stty").arg("-echo").status();
+    }
+
+    let mut line = String::new();
+    let read_res = std::io::stdin().read_line(&mut line);
+
+    #[cfg(unix)]
+    if disable_echo {
+        let _ = std::process::Command::new("stty").arg("echo").status();
+        eprintln!();
+    }
+
+    read_res.context("failed reading secret code from stdin")?;
+    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+fn run_set_lock_code(store_dir: PathBuf) -> anyhow::Result<()> {
+    let code = read_hidden_secret("Ingresa el código secreto para chats restringidos: ")?;
+    if code.is_empty() {
+        anyhow::bail!("el código secreto no puede estar vacío");
+    }
+    let confirm = read_hidden_secret("Confirma el código secreto: ")?;
+    if code != confirm {
+        anyhow::bail!("los códigos no coinciden");
+    }
+    let stored = StoredSecretCode::create_local(&code)?;
+    let serialized = serde_json::to_string(&stored)?;
+    let store = SqliteMessageStore::open(&store_dir.join("messages.db"))
+        .context("failed opening messages.db")?;
+    store.set_metadata(CHAT_LOCK_META_KEY, &serialized)?;
+    println!("Código secreto guardado de forma segura (PBKDF2-HMAC-SHA512) en messages.db.");
+    Ok(())
+}
+
+async fn run_unlock(
+    store_dir: PathBuf,
+    api_url: Option<String>,
+    api_token: Option<String>,
+    ttl_seconds: u64,
+) -> anyhow::Result<()> {
+    let resolved_url = resolve_api_url(&store_dir, api_url.as_deref(), DEFAULT_API_URL);
+    let token = load_existing_api_token(&store_dir, api_token.as_deref())
+        .context("failed reading daemon API token")?;
+    let code = read_hidden_secret("Código secreto para desbloquear chats restringidos: ")?;
+    if code.is_empty() {
+        anyhow::bail!("el código secreto no puede estar vacío");
+    }
+    let gateway = HttpWhatsAppGateway::new(resolved_url, token);
+    let status = gateway
+        .verify_locked_chats_code(&code, Some(ttl_seconds))
+        .await
+        .context("no se pudo desbloquear chats restringidos")?;
+    println!(
+        "Chats restringidos desbloqueados por {} segundos.",
+        status.expires_in_seconds.unwrap_or(ttl_seconds)
+    );
+    Ok(())
+}
+
+async fn run_lock(
+    store_dir: PathBuf,
+    api_url: Option<String>,
+    api_token: Option<String>,
+) -> anyhow::Result<()> {
+    let resolved_url = resolve_api_url(&store_dir, api_url.as_deref(), DEFAULT_API_URL);
+    let token = load_existing_api_token(&store_dir, api_token.as_deref())
+        .context("failed reading daemon API token")?;
+    let gateway = HttpWhatsAppGateway::new(resolved_url, token);
+    let res = gateway
+        .lock_chats_session()
+        .await
+        .context("no se pudo cerrar la sesión de chats restringidos")?;
+    println!("{}", res.message);
+    Ok(())
+}
+
+fn run_browsers() {
+    let installed = detect_installed_browsers();
+    if installed.is_empty() {
+        println!(
+            "No supported desktop browsers (Chrome, Chromium, Brave, Edge, Firefox, Safari) detected."
+        );
+        println!("Fallback: system opener (`--browser system`) or pass `--browser-bin <PATH>`.");
+        return;
+    }
+    println!("Detected browsers:");
+    for b in installed {
+        println!(
+            "  - {:<8} [{}] {}",
+            b.choice.as_str(),
+            b.engine.as_str(),
+            b.binary.display()
+        );
+    }
 }
 
 fn which_in_path(bin: &str) -> bool {

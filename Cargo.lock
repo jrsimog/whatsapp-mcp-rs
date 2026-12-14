@@ -3142,13 +3142,15 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp-rs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "clap",
+ "hmac",
  "qrcode",
  "reqwest",
  "rmcp",
@@ -3156,6 +3158,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",

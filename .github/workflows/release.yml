@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            deb_arch: amd64
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            deb_arch: arm64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            deb_arch: ""
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            deb_arch: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            deb_arch: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.96.0
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package release archive and checksums (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          ASSET="whatsapp-mcp-rs-${TAG}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${ASSET}" whatsapp-mcp-rs
+          (
+            cd dist
+            shasum -a 256 "${ASSET}" > "${ASSET}.sha256"
+            if command -v md5sum >/dev/null 2>&1; then
+              md5sum "${ASSET}" > "${ASSET}.md5"
+            else
+              printf '%s  %s\n' "$(md5 -q "${ASSET}")" "${ASSET}" > "${ASSET}.md5"
+            fi
+          )
+
+      - name: Package Debian/Ubuntu .deb and checksums
+        if: matrix.deb_arch != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_NAME:-}" =~ ^v?[0-9] ]]; then
+            DEB_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            DEB_VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          fi
+          chmod +x packaging/deb/build-deb.sh
+          ./packaging/deb/build-deb.sh "${DEB_VERSION}" "${{ matrix.deb_arch }}" "target/${{ matrix.target }}/release/whatsapp-mcp-rs" dist
+
+      - name: Package release archive and checksums (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $Asset = "whatsapp-mcp-rs-$Tag-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target/${{ matrix.target }}/release/whatsapp-mcp-rs.exe" -DestinationPath "dist/$Asset" -Force
+          $Sha256 = (Get-FileHash -Path "dist/$Asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$Sha256  $Asset" | Set-Content -Path "dist/$Asset.sha256"
+          $Md5 = (Get-FileHash -Path "dist/$Asset" -Algorithm MD5).Hash.ToLowerInvariant()
+          "$Md5  $Asset" | Set-Content -Path "dist/$Asset.md5"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Consolidate SHA256SUMS and MD5SUMS
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          cat *.md5 > MD5SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.deb
+            dist/*.sha256
+            dist/*.md5
+            dist/SHA256SUMS.txt
+            dist/MD5SUMS.txt

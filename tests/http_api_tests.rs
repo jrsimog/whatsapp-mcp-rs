@@ -249,6 +249,44 @@ impl WhatsAppGateway for MockGateway {
         })
     }
 
+    async fn archive_chat(&self, chat_jid: &str, archived: bool) -> AppResult<ActionResult> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("archive:{chat_jid}:{archived}"));
+        Ok(ActionResult {
+            success: true,
+            message: "archived".to_string(),
+            id: None,
+        })
+    }
+
+    async fn lock_chat(&self, chat_jid: &str, locked: bool) -> AppResult<ActionResult> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("lock:{chat_jid}:{locked}"));
+        Ok(ActionResult {
+            success: true,
+            message: "locked".to_string(),
+            id: None,
+        })
+    }
+
+    async fn post_status_text(
+        &self,
+        _text: &str,
+        _background_argb: Option<u32>,
+        _recipients: &[String],
+    ) -> AppResult<SendResult> {
+        Ok(SendResult {
+            success: true,
+            message_id: Some("st1".to_string()),
+            recipient: "status@broadcast".to_string(),
+            message: "status posted".to_string(),
+        })
+    }
+
     async fn fetch_history(&self, chat_jid: &str, count: u32) -> AppResult<ActionResult> {
         self.calls
             .lock()
@@ -1040,4 +1078,611 @@ async fn http_routes_audit_mutations_dedup_internal_header_and_enforce_lid_allow
     assert_eq!(entries[3].tool, "forward_message");
     assert_eq!(entries[3].outcome, "error");
     assert!(!entries.iter().any(|e| e.tool == "send_message"));
+}
+
+#[tokio::test]
+async fn browser_and_cli_locked_chat_unlock_enforces_token_and_pbkdf2_secret() {
+    use whatsapp_mcp_rs::daemon::http_api::build_router_full_with_chat_lock;
+    use whatsapp_mcp_rs::domain::chat_lock::{CHAT_LOCK_META_KEY, ChatLockHub, StoredSecretCode};
+
+    let dir = TempDir::new().unwrap();
+    let store_dir = dir.path().join("store");
+    let store = SqliteMessageStore::open(&store_dir.join("messages.db")).unwrap();
+    let stored = StoredSecretCode::create_local("mi-pin-seguro").unwrap();
+    store
+        .set_metadata(CHAT_LOCK_META_KEY, &serde_json::to_string(&stored).unwrap())
+        .unwrap();
+
+    let mock = Arc::new(MockGateway::default());
+    let pairing = Arc::new(PairingHub::new());
+    let chat_lock = Arc::new(ChatLockHub::new());
+    let app = build_router_full_with_chat_lock(
+        mock,
+        pairing,
+        chat_lock.clone(),
+        Some("secret-tok".to_string()),
+        SecurityPolicy::default(),
+        Some(store),
+        None,
+        ToolsetsFilter::default_enabled(),
+        store_dir,
+        false,
+    );
+
+    // Invalid token on /unlock returns 403
+    let bad_page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/unlock?token=bogus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_page.status(), StatusCode::FORBIDDEN);
+
+    // Valid one-time token renders password form with no-store & DENY headers
+    let tok = chat_lock.begin_browser_unlock(600);
+    let ok_page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/unlock?token={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_page.status(), StatusCode::OK);
+    assert_eq!(ok_page.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(ok_page.headers().get("x-frame-options").unwrap(), "DENY");
+    let page_bytes = to_bytes(ok_page.into_body(), 64 * 1024).await.unwrap();
+    let page_html = String::from_utf8_lossy(&page_bytes);
+    assert!(page_html.contains("data-minutes=\"6\""));
+    assert!(page_html.contains("data-minutes=\"9\""));
+    assert!(page_html.contains("data-custom=\"true\""));
+    assert!(page_html.contains("min=\"3\""));
+    assert!(page_html.contains("max=\"15\""));
+
+    // Out-of-range durations (< 3 min or > 15 min) rejected with 400
+    for invalid_ttl in [120, 960] {
+        let out_of_range = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/unlock?token={tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"code": "mi-pin-seguro", "ttl_seconds": invalid_ttl}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_of_range.status(), StatusCode::BAD_REQUEST);
+        assert!(!chat_lock.is_unlocked());
+    }
+
+    // Wrong code returns 403 and keeps hub locked
+    let wrong = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/unlock?token={tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code": "incorrecto"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    assert!(!chat_lock.is_unlocked());
+
+    // Correct code unlocks for 600s and invalidates the one-time token
+    let ok_submit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/unlock?token={tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code": "mi-pin-seguro"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_submit.status(), StatusCode::OK);
+    assert!(chat_lock.is_unlocked());
+
+    // Token reuse after unlock is rejected (403 on POST)
+    let reuse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/unlock?token={tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code": "mi-pin-seguro"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reuse.status(), StatusCode::FORBIDDEN);
+
+    // CLI bearer endpoint /api/locked/verify also works cleanly after re-lock
+    chat_lock.lock();
+    assert!(!chat_lock.is_unlocked());
+    let cli_ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/locked/verify")
+                .header("authorization", "Bearer secret-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"code": "mi-pin-seguro", "ttl_seconds": 300}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cli_ok.status(), StatusCode::OK);
+    assert!(chat_lock.is_unlocked());
+}
+
+#[tokio::test]
+async fn extended_api_enforces_auth_read_only_locked_chat_and_clean_unlock_error() {
+    use whatsapp_mcp_rs::daemon::http_api::build_router_full_with_chat_lock;
+    use whatsapp_mcp_rs::domain::chat_lock::ChatLockHub;
+
+    let dir = TempDir::new().unwrap();
+    let store_dir = dir.path().join("store");
+    let store = SqliteMessageStore::open(&store_dir.join("messages.db")).unwrap();
+
+    let allowed_jid = "15556660001@s.whatsapp.net";
+    let locked_jid = "15556660002@s.whatsapp.net";
+    store.set_chat_locked(locked_jid, true).unwrap();
+
+    // 1) Router with no secret code configured -> /unlock POST behaves identically (zero-oracle 403 + remaining_attempts)
+    let chat_lock_empty = Arc::new(ChatLockHub::new());
+    let app_empty = build_router_full_with_chat_lock(
+        Arc::new(MockGateway::default()),
+        Arc::new(PairingHub::new()),
+        chat_lock_empty.clone(),
+        Some("tok".to_string()),
+        SecurityPolicy::new(false, Some(&format!("{allowed_jid},{locked_jid}"))).unwrap(),
+        Some(store.clone()),
+        None,
+        ToolsetsFilter::all(),
+        store_dir.clone(),
+        false,
+    );
+
+    let tok_no_secret = chat_lock_empty.begin_browser_unlock(360);
+    let no_secret_resp = app_empty
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/unlock?token={tok_no_secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"code": "1234", "ttl_seconds": 360}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_secret_resp.status(), StatusCode::FORBIDDEN);
+    let err_bytes = to_bytes(no_secret_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let err_json: serde_json::Value = serde_json::from_slice(&err_bytes).unwrap();
+    let err_msg = err_json["error"].as_str().unwrap();
+    assert!(err_msg.contains("invalid secret code"));
+    assert!(!err_msg.contains("no secret code"));
+    assert_eq!(err_json["remaining_attempts"], 4);
+    assert!(!err_msg.contains("App("));
+    assert!(!err_msg.contains("Validation("));
+
+    // 2) Bearer auth required on extended_api routes
+    let unauth_archive = app_empty
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/chat/archive")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"chat_jid": allowed_jid, "archived": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_archive.status(), StatusCode::UNAUTHORIZED);
+
+    // 3) Locked chat cannot be unlocked via /api/chat/lock or mutated via /api/chat/archive while locked
+    let bypass_lock = app_empty
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/chat/lock")
+                .header("authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"chat_jid": locked_jid, "locked": false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bypass_lock.status(), StatusCode::NOT_FOUND);
+
+    let hidden_archive = app_empty
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/chat/archive")
+                .header("authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"chat_jid": locked_jid, "archived": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hidden_archive.status(), StatusCode::NOT_FOUND);
+
+    // 4) Status broadcast without recipients blocked under --allow-recipients; explicit allowed recipient succeeds
+    let status_denied = app_empty
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/status/text")
+                .header("authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"text": "Broadcast"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_denied.status(), StatusCode::BAD_REQUEST);
+
+    let status_ok = app_empty
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/status/text")
+                .header("authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"text": "Scoped", "recipients": [allowed_jid]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_ok.status(), StatusCode::OK);
+
+    // 5) --read-only rejects extended_api mutations with 400
+    let ro_app = build_router_full_with_chat_lock(
+        Arc::new(MockGateway::default()),
+        Arc::new(PairingHub::new()),
+        Arc::new(ChatLockHub::new()),
+        Some("tok".to_string()),
+        SecurityPolicy::new(true, None).unwrap(),
+        Some(store),
+        None,
+        ToolsetsFilter::all(),
+        store_dir,
+        false,
+    );
+    let ro_archive = ro_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/chat/archive")
+                .header("authorization", "Bearer tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"chat_jid": allowed_jid, "archived": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_archive.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mcp_resources_and_prompts_work_over_streamable_http_and_hide_locked_chats() {
+    use chrono::Utc;
+    use whatsapp_mcp_rs::storage::sqlite::UpsertMessage;
+
+    let dir = TempDir::new().unwrap();
+    let store_dir = dir.path().join("store");
+    let store = SqliteMessageStore::open(&store_dir.join("messages.db")).unwrap();
+
+    let visible_jid = "15553330001@s.whatsapp.net";
+    let locked_jid = "15553330002@s.whatsapp.net";
+
+    store
+        .upsert_live_message(&UpsertMessage {
+            id: "vis-1".to_string(),
+            chat_jid: visible_jid.to_string(),
+            chat_name: Some("Visible".to_string()),
+            sender: visible_jid.to_string(),
+            content: "Mensaje visible no leido".to_string(),
+            timestamp: Utc::now(),
+            is_from_me: false,
+            media_type: None,
+            filename: None,
+            mime_type: None,
+            quoted_message_id: None,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: None,
+            media_url: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+        })
+        .unwrap();
+    store
+        .upsert_live_message(&UpsertMessage {
+            id: "lck-1".to_string(),
+            chat_jid: locked_jid.to_string(),
+            chat_name: Some("Oculto".to_string()),
+            sender: locked_jid.to_string(),
+            content: "Secreto oculto".to_string(),
+            timestamp: Utc::now(),
+            is_from_me: false,
+            media_type: None,
+            filename: None,
+            mime_type: None,
+            quoted_message_id: None,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: None,
+            media_url: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+        })
+        .unwrap();
+    store.set_chat_locked(locked_jid, true).unwrap();
+
+    let app = build_router_full(
+        Arc::new(MockGateway::default()),
+        Arc::new(PairingHub::new()),
+        Some("tok".to_string()),
+        SecurityPolicy::default(),
+        Some(store),
+        None,
+        ToolsetsFilter::default_enabled(),
+        store_dir,
+        true,
+    );
+
+    let session_id = mcp_http_open_session(&app, "tok").await;
+
+    let call_mcp = |payload: serde_json::Value| {
+        let app = app.clone();
+        let sid = session_id.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "127.0.0.1:18785")
+                        .header("authorization", "Bearer tok")
+                        .header("mcp-session-id", sid)
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            String::from_utf8_lossy(&bytes).to_string()
+        }
+    };
+
+    // 1) resources/list exposes all 3 WhatsApp resources
+    let res_list = call_mcp(json!({"jsonrpc": "2.0", "id": 10, "method": "resources/list"})).await;
+    assert!(res_list.contains("whatsapp://health"));
+    assert!(res_list.contains("whatsapp://chats/recent"));
+    assert!(res_list.contains("whatsapp://chats/unread"));
+
+    // 2) resources/read whatsapp://chats/unread includes visible unread chat and hides locked chat
+    let unread_read = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "resources/read",
+        "params": { "uri": "whatsapp://chats/unread" }
+    }))
+    .await;
+    assert!(unread_read.contains("15553330001@s.whatsapp.net"));
+    assert!(!unread_read.contains("15553330002@s.whatsapp.net"));
+    assert!(!unread_read.contains("Secreto oculto"));
+
+    // 3) prompts/list exposes unread_digest, chat_summary, draft_reply
+    let prompts_list =
+        call_mcp(json!({"jsonrpc": "2.0", "id": 12, "method": "prompts/list"})).await;
+    assert!(prompts_list.contains("unread_digest"));
+    assert!(prompts_list.contains("chat_summary"));
+    assert!(prompts_list.contains("draft_reply"));
+
+    // 4) prompts/get draft_reply returns safe instructions
+    let prompt_get = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "prompts/get",
+        "params": {
+            "name": "draft_reply",
+            "arguments": { "chat_jid": visible_jid, "tone": "breve" }
+        }
+    }))
+    .await;
+    assert!(prompt_get.contains(visible_jid));
+    assert!(prompt_get.contains("Do NOT call `send_message`"));
+}
+
+#[tokio::test]
+async fn brand_logo_asset_is_served_and_embedded_in_local_ui() {
+    use std::path::PathBuf;
+    use whatsapp_mcp_rs::daemon::http_api::build_router_full_with_chat_lock;
+    use whatsapp_mcp_rs::domain::chat_lock::ChatLockHub;
+
+    let gw: Arc<dyn WhatsAppGateway> = Arc::new(MockGateway::default());
+    let pairing = Arc::new(PairingHub::new());
+    let (qr_token, _) = pairing.publish_qr("2@payload-demo", 60).unwrap();
+    let chat_lock = Arc::new(ChatLockHub::new());
+    let unlock_token = chat_lock.begin_browser_unlock(300);
+    let app = build_router_full_with_chat_lock(
+        gw,
+        pairing,
+        chat_lock,
+        Some("secret-token".to_string()),
+        SecurityPolicy::default(),
+        None,
+        None,
+        ToolsetsFilter::default(),
+        PathBuf::from("./store"),
+        false,
+    );
+
+    let logo_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/assets/logo.png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logo_resp.status(), StatusCode::OK);
+    assert_eq!(
+        logo_resp.headers().get("content-type").unwrap(),
+        "image/png"
+    );
+    let png_bytes = to_bytes(logo_resp.into_body(), 1024 * 1024).await.unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let qr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/qr?token={qr_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qr_resp.status(), StatusCode::OK);
+    let qr_html = String::from_utf8(
+        to_bytes(qr_resp.into_body(), 128 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(qr_html.contains("/assets/logo.png"));
+
+    let unlock_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/unlock?token={unlock_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlock_resp.status(), StatusCode::OK);
+    let unlock_html = String::from_utf8(
+        to_bytes(unlock_resp.into_body(), 128 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(unlock_html.contains("/assets/logo.png"));
+    assert!(unlock_html.contains("type=\"range\""));
+    assert!(unlock_html.contains("ttlBubble"));
+    assert!(unlock_html.contains("toggleVis"));
+    assert!(unlock_html.contains("startLockoutCountdown"));
+    assert!(unlock_html.contains("showExpiredState"));
+    // Strictly prevent browser password-save prompts
+    assert!(!unlock_html.contains("<form"));
+    assert!(!unlock_html.contains("type=\"password\""));
+
+    // Locale auto-detection via Accept-Language (English vs Spanish)
+    let unlock_en = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/unlock?token={unlock_token}"))
+                .header("accept-language", "en-US,en;q=0.9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlock_en.status(), StatusCode::OK);
+    let unlock_en_html = String::from_utf8(
+        to_bytes(unlock_en.into_body(), 128 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(unlock_en_html.contains("<html lang=\"en\">"));
+    assert!(unlock_en_html.contains("Restricted chats"));
+    assert!(unlock_en_html.contains("Opening this window does not imply hidden chats exist."));
+
+    let unlock_es = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/unlock?token={unlock_token}"))
+                .header("accept-language", "es-ES,es;q=0.9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlock_es.status(), StatusCode::OK);
+    let unlock_es_html = String::from_utf8(
+        to_bytes(unlock_es.into_body(), 128 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(unlock_es_html.contains("<html lang=\"es\">"));
+    assert!(unlock_es_html.contains("Chats restringidos"));
+    assert!(unlock_es_html.contains("Abrir esta ventana no implica que existan chats ocultos."));
 }

@@ -1,6 +1,6 @@
 # Architecture and Design Decisions
 
-This document explains the internal structure, concurrency model, storage engine, networking lifecycle, and Architecture Decision Records (ADRs) behind `whatsapp-mcp-rs v0.3.0`.
+This document explains the internal structure, concurrency model, storage engine, networking lifecycle, and Architecture Decision Records (ADRs) behind `whatsapp-mcp-rs v0.4.0`.
 
 ## 1. Hexagonal Architecture and Dependency Direction
 
@@ -123,4 +123,4 @@ Developer machines frequently run APIs on default ports such as `8080` or `8085`
 | **ADR-003** | Synchronize `lid_pn_mapping` via read-only `OpenFlags` from `session.db` | Replicate all internal signal events or open `session.db` read-write from `SqliteMessageStore` | Avoids lock contention with the protocol engine while recovering thousands of existing `@lid` mappings after initial pairing or upgrades. |
 | **ADR-004** | Serve both `stdio` MCP (`mcp` subcommand) and Streamable HTTP `/mcp` inside daemon | Support only per-client `stdio` processes or only HTTP | `stdio` supports isolated per-client policies (`--read-only`, `--toolsets`, `--confirm-send`) with process isolation, while `/mcp` lets multiple clients share a single 6.1 MB daemon process with Bearer and Origin enforcement. |
 | **ADR-005** | Default to port `18785` with `AddrInUse` fallback to port `0` + `.api_url` discovery | Fixed port `8085` failing startup when occupied | Prevents startup failures on developer workstations while preserving strict failure behavior via `--strict-port` when deterministic firewall rules are required. |
-| **ADR-006** | Enforce `--read-only` and `--toolsets` by calling `ToolRouter::remove_route` at startup | Keep all tools listed and reject calls only at runtime | Removes unused schemas from `tools/list`, lowering model context token overhead (`core` drops from 22 tools to 11) and preventing the model from attempting disallowed mutations. |
+| **ADR-006** | Enforce `--read-only` and `--toolsets` by calling `ToolRouter::remove_route` at startup | Keep all tools listed and reject calls only at runtime | Removes unused schemas from `tools/list`, lowering model context token overhead (`core` drops from 43 default tools or 63 full tools to 16) and preventing the model from attempting disallowed mutations. |

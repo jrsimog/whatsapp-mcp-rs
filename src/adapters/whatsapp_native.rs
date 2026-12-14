@@ -12,28 +12,45 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 use whatsapp_rust::bot::{Bot, BotRunOutcome};
 use whatsapp_rust::download::{DownloadLimits, DownloadParams};
-use whatsapp_rust::features::{MediaRetryResult, MediaReuploadRequest};
+use whatsapp_rust::features::{
+    CatalogOptions, ClearChatOptions, CollectionOptions, EventCreationParams, EventRef,
+    EventResponseType, MediaDeletion, MediaRetryResult, MediaReuploadRequest, PollRef,
+    PollVoteCiphertext, PreviousDescription, ProfilePictureRequest, ProfilePictureTarget,
+    StarredMessages, StatusPrivacySetting, StatusSendOptions,
+};
 use whatsapp_rust::http::UreqHttpClient;
 use whatsapp_rust::prelude::{
     Client, EditOptions, Event, EventKind, Jid, MessageBuilderExt, MessageExt, MessageId,
-    MessageRef, RunCompletionReason, SqliteStore, TokioRuntime,
+    MessageRef, MessageSecret, RunCompletionReason, SqliteStore, TokioRuntime,
 };
 use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::send::RevokeType;
 use whatsapp_rust::transport::TokioWebSocketTransportFactory;
 use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::wacore::iq::contacts::{ProfilePictureLookup, ProfilePictureType};
+use whatsapp_rust::wacore::iq::groups::{
+    GroupCreateOptions, GroupDescription, GroupParticipantOptions, GroupSubject, ParticipantType,
+};
 use whatsapp_rust::wacore::pair_code::PairCodeOptions;
 use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::types::call::CallAction;
+use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::config::{AppConfig, QrMode};
+use crate::domain::browser::{BrowserChoice, open_browser_window};
+use crate::domain::chat_lock::{CHAT_LOCK_META_KEY, ChatLockHub, StoredSecretCode};
 use crate::domain::jid::{extract_phone, normalize_recipient};
 use crate::domain::media::{
-    MediaCategory, UploadedMediaMeta, build_media_message, detect_media, sanitize_filename,
+    MediaCategory, UploadedMediaMeta, build_media_message, detect_media, download_filename,
+    sanitize_filename,
 };
 use crate::domain::models::{
-    ActionResult, DownloadResult, GroupInfo, HealthResponse, MessageRecord, SendResult,
+    ActionResult, BlockedContactInfo, BusinessPayload, CallRecord, DownloadResult, GroupDetails,
+    GroupInfo, GroupMembershipRequestInfo, GroupParticipantInfo, HealthResponse, LockedChatsStatus,
+    MessageRecord, NewsletterSummary, PollOptionSummary, PollResults, ProfilePictureInfo,
+    SendResult,
 };
 use crate::domain::pairing::PairingHub;
 use crate::domain::protocol::{
@@ -47,7 +64,10 @@ use crate::domain::security::enforce_private_file;
 use crate::domain::telemetry::UsageSummary;
 use crate::error::{AppError, AppResult};
 use crate::ports::gateway::WhatsAppGateway;
-use crate::storage::sqlite::{SqliteMessageStore, UpsertChat, UpsertContact, UpsertMessage};
+use crate::storage::sqlite::{
+    ChatStatePatch, SqliteMessageStore, StoredEvent, StoredPoll, StoredPollVote, UpsertChat,
+    UpsertContact, UpsertMessage,
+};
 
 /// Outcome of inspecting an inbound or history-synced `wa::Message` protobuf.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +111,7 @@ pub struct NativeWhatsAppAdapter {
     store: SqliteMessageStore,
     health: ProtocolHealth,
     pairing: Arc<PairingHub>,
+    chat_lock: Arc<ChatLockHub>,
     client_slot: Arc<RwLock<Option<Arc<Client>>>>,
 }
 
@@ -113,8 +134,13 @@ impl NativeWhatsAppAdapter {
             store,
             health: ProtocolHealth::new(version_source),
             pairing,
+            chat_lock: Arc::new(ChatLockHub::new()),
             client_slot: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn chat_lock(&self) -> Arc<ChatLockHub> {
+        self.chat_lock.clone()
     }
 
     pub fn health_tracker(&self) -> &ProtocolHealth {
@@ -225,13 +251,17 @@ impl NativeWhatsAppAdapter {
             builder = builder.with_pair_code(opts);
         }
 
-        let health = self.health.clone();
-        let store = self.store.clone();
-        let pairing = self.pairing.clone();
-        let qr_mode = self.config.qr_mode;
-        let browser_base = self.config.local_browser_base_url();
-        let session_db_for_events = self.config.session_db_path();
-        let qr_visible = Arc::new(AtomicBool::new(false));
+        let event_ctx = Arc::new(ProtocolEventContext {
+            health: self.health.clone(),
+            store: self.store.clone(),
+            pairing: self.pairing.clone(),
+            qr_mode: self.config.qr_mode,
+            browser: self.config.browser,
+            browser_bin: self.config.browser_bin.clone(),
+            browser_base_url: self.config.local_browser_base_url(),
+            session_db_path: self.config.session_db_path(),
+            qr_visible: AtomicBool::new(false),
+        });
         let watched_kinds = &[
             EventKind::Connected,
             EventKind::Disconnected,
@@ -246,30 +276,28 @@ impl NativeWhatsAppAdapter {
             EventKind::PairSuccess,
             EventKind::Messages,
             EventKind::HistorySync,
+            EventKind::Receipt,
+            EventKind::MarkChatAsReadUpdate,
+            EventKind::ArchiveUpdate,
+            EventKind::PinUpdate,
+            EventKind::MuteUpdate,
+            EventKind::LockChatUpdate,
+            EventKind::StarUpdate,
+            EventKind::DeleteChatUpdate,
+            EventKind::ClearChatUpdate,
+            EventKind::DeleteMessageForMeUpdate,
+            EventKind::IncomingCall,
+            EventKind::MissedCall,
+            EventKind::CallEndedElsewhere,
             EventKind::ContactUpdated,
             EventKind::ContactUpdate,
             EventKind::GroupUpdate,
         ];
 
         builder = builder.on_event_for(watched_kinds, move |event, _client| {
-            let health = health.clone();
-            let store = store.clone();
-            let pairing = pairing.clone();
-            let browser_base = browser_base.clone();
-            let session_db = session_db_for_events.clone();
-            let qr_visible = qr_visible.clone();
+            let ctx = event_ctx.clone();
             async move {
-                handle_protocol_event(
-                    &event,
-                    &health,
-                    &store,
-                    &pairing,
-                    qr_mode,
-                    &browser_base,
-                    &session_db,
-                    &qr_visible,
-                )
-                .await;
+                handle_protocol_event(&event, &ctx).await;
             }
         });
 
@@ -341,6 +369,40 @@ impl NativeWhatsAppAdapter {
             AppError::Validation(format!("invalid WhatsApp JID '{normalized}': {e}"))
         })?;
         Ok((normalized, jid))
+    }
+
+    fn resolve_status_recipients(&self, recipients: &[String]) -> AppResult<Vec<Jid>> {
+        if !recipients.is_empty() {
+            let mut out = Vec::with_capacity(recipients.len());
+            for raw in recipients {
+                out.push(self.parse_jid(raw)?.1);
+            }
+            return Ok(out);
+        }
+        let chats = self.store.list_chats(
+            None,
+            200,
+            0,
+            false,
+            crate::domain::models::ChatSortBy::LastActive,
+            false,
+        )?;
+        let mut out = Vec::new();
+        for c in chats {
+            if !c.is_group
+                && c.jid.ends_with("@s.whatsapp.net")
+                && let Ok(j) = Jid::from_str(&c.jid)
+            {
+                out.push(j);
+            }
+        }
+        if out.is_empty() {
+            return Err(AppError::Validation(
+                "no status recipients found; pass explicit `recipients` phone numbers or JIDs"
+                    .to_string(),
+            ));
+        }
+        Ok(out)
     }
 
     fn own_sender_label(&self) -> String {
@@ -558,6 +620,7 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             file_enc_sha256: None,
             file_length: None,
         })?;
+        let _ = self.store.clear_chat_unread(&norm_jid);
 
         Ok(SendResult {
             success: true,
@@ -623,6 +686,7 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             file_enc_sha256: Some(meta.file_enc_sha256),
             file_length: Some(meta.file_length),
         })?;
+        let _ = self.store.clear_chat_unread(&norm_jid);
 
         Ok(SendResult {
             success: true,
@@ -709,6 +773,7 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             file_enc_sha256: Some(meta.file_enc_sha256),
             file_length: Some(meta.file_length),
         })?;
+        let _ = self.store.clear_chat_unread(&norm_jid);
 
         Ok(SendResult {
             success: true,
@@ -752,6 +817,16 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             .map_err(|e| AppError::Gateway(format!("failed sending poll: {e}")))?;
 
         let msg_id = created.send_result().message_id.to_string();
+        let _ = self.store.upsert_poll(&StoredPoll {
+            message_id: msg_id.clone(),
+            chat_jid: norm_jid.clone(),
+            creator_jid: created.creator().to_string(),
+            question: q.to_string(),
+            options: clean_options.clone(),
+            message_secret: created.secret().as_bytes().to_vec(),
+            selectable_count: count,
+            timestamp: Utc::now(),
+        });
         let summary = format!("[Encuesta] {q} ({})", clean_options.join(" | "));
         self.store.upsert_message(&UpsertMessage {
             id: msg_id.clone(),
@@ -775,12 +850,176 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             file_enc_sha256: None,
             file_length: None,
         })?;
+        let _ = self.store.clear_chat_unread(&norm_jid);
 
         Ok(SendResult {
             success: true,
             message_id: Some(msg_id),
             recipient: norm_jid,
             message: format!("Poll sent to {recipient}"),
+        })
+    }
+
+    async fn send_location(
+        &self,
+        recipient: &str,
+        latitude: f64,
+        longitude: f64,
+        name: Option<&str>,
+        address: Option<&str>,
+    ) -> AppResult<SendResult> {
+        if !latitude.is_finite() || !(-90.0..=90.0).contains(&latitude) {
+            return Err(AppError::Validation(
+                "latitude must be a finite number between -90 and 90".to_string(),
+            ));
+        }
+        if !longitude.is_finite() || !(-180.0..=180.0).contains(&longitude) {
+            return Err(AppError::Validation(
+                "longitude must be a finite number between -180 and 180".to_string(),
+            ));
+        }
+        let client = self.active_client()?;
+        let (norm_jid, jid) = self.parse_jid(recipient)?;
+
+        let mut loc = wa::message::LocationMessage::default();
+        loc.degrees_latitude = Some(latitude);
+        loc.degrees_longitude = Some(longitude);
+        loc.name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        loc.address = address
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let summary = format_location(&loc);
+        let mut proto_msg = wa::Message::default();
+        proto_msg.location_message = MessageField::some(loc);
+
+        let res = client
+            .send_message(jid, proto_msg)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed sending location: {e}")))?;
+
+        let msg_id = res.message_id.to_string();
+        self.store.upsert_message(&UpsertMessage {
+            id: msg_id.clone(),
+            chat_jid: norm_jid.clone(),
+            chat_name: None,
+            sender: self.own_sender_label(),
+            content: summary,
+            timestamp: Utc::now(),
+            is_from_me: true,
+            media_type: Some("location".to_string()),
+            filename: None,
+            mime_type: None,
+            quoted_message_id: None,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: None,
+            media_url: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+        })?;
+        let _ = self.store.clear_chat_unread(&norm_jid);
+
+        Ok(SendResult {
+            success: true,
+            message_id: Some(msg_id),
+            recipient: norm_jid,
+            message: format!("Location sent to {recipient}"),
+        })
+    }
+
+    async fn send_contact(
+        &self,
+        recipient: &str,
+        display_name: &str,
+        phone_number: &str,
+        organization: Option<&str>,
+    ) -> AppResult<SendResult> {
+        let clean_name = display_name.trim().replace(['\r', '\n'], " ");
+        if clean_name.is_empty() {
+            return Err(AppError::Validation(
+                "contact display_name must not be empty".to_string(),
+            ));
+        }
+        let clean_phone = phone_number.trim().replace(['\r', '\n'], "");
+        let digits: String = clean_phone.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() < 7 {
+            return Err(AppError::Validation(format!(
+                "invalid contact phone_number '{phone_number}'"
+            )));
+        }
+        let formatted_phone = if clean_phone.starts_with('+') {
+            clean_phone.clone()
+        } else {
+            format!("+{digits}")
+        };
+
+        let esc_name = escape_vcard_value(&clean_name);
+        let mut vcard = format!("BEGIN:VCARD\nVERSION:3.0\nN:;{esc_name};;;\nFN:{esc_name}\n");
+        if let Some(org) = organization
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| escape_vcard_value(&s.replace(['\r', '\n'], " ")))
+        {
+            vcard.push_str(&format!("ORG:{org};\n"));
+        }
+        vcard.push_str(&format!(
+            "TEL;type=CELL;type=VOICE;waid={digits}:{formatted_phone}\nEND:VCARD"
+        ));
+
+        let client = self.active_client()?;
+        let (norm_jid, jid) = self.parse_jid(recipient)?;
+
+        let mut contact_msg = wa::message::ContactMessage::default();
+        contact_msg.display_name = Some(clean_name.clone());
+        contact_msg.vcard = Some(vcard);
+
+        let summary = format_contact_card(&contact_msg);
+        let mut proto_msg = wa::Message::default();
+        proto_msg.contact_message = MessageField::some(contact_msg);
+
+        let res = client
+            .send_message(jid, proto_msg)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed sending contact card: {e}")))?;
+
+        let msg_id = res.message_id.to_string();
+        self.store.upsert_message(&UpsertMessage {
+            id: msg_id.clone(),
+            chat_jid: norm_jid.clone(),
+            chat_name: None,
+            sender: self.own_sender_label(),
+            content: summary,
+            timestamp: Utc::now(),
+            is_from_me: true,
+            media_type: Some("contact".to_string()),
+            filename: None,
+            mime_type: None,
+            quoted_message_id: None,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: None,
+            media_url: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+        })?;
+        let _ = self.store.clear_chat_unread(&norm_jid);
+
+        Ok(SendResult {
+            success: true,
+            message_id: Some(msg_id),
+            recipient: norm_jid,
+            message: format!("Contact '{clean_name}' sent to {recipient}"),
         })
     }
 
@@ -842,7 +1081,11 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
 
         let safe_chat = sanitize_filename(&norm_chat.replace('@', "_"));
         let safe_id = sanitize_filename(message_id);
-        let safe_file = sanitize_filename(record.filename.as_deref().unwrap_or("attachment"));
+        let safe_file = download_filename(
+            record.filename.as_deref(),
+            record.mime_type.as_deref(),
+            media_type_str,
+        );
         let target_dir = self.config.media_dir().join(safe_chat);
         crate::domain::security::enforce_private_dir(&target_dir)?;
         let target_path = target_dir.join(format!("{safe_id}_{safe_file}"));
@@ -1060,6 +1303,7 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             file_enc_sha256: record.file_enc_sha256,
             file_length: record.file_length,
         })?;
+        let _ = self.store.clear_chat_unread(&norm_target);
 
         Ok(SendResult {
             success: true,
@@ -1092,6 +1336,8 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             .mark_as_read(&chat, sender.as_ref(), &refs)
             .await
             .map_err(|e| AppError::Gateway(format!("failed marking messages as read: {e}")))?;
+
+        let _ = self.store.clear_chat_unread(chat_jid);
 
         Ok(ActionResult {
             success: true,
@@ -1157,6 +1403,1297 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             });
         }
         Ok(out)
+    }
+
+    async fn locked_chats_status(&self) -> AppResult<LockedChatsStatus> {
+        let expires = self.chat_lock.remaining_seconds();
+        Ok(LockedChatsStatus {
+            unlocked: expires.is_some(),
+            expires_in_seconds: expires,
+            unlock_url: None,
+            message: None,
+        })
+    }
+
+    async fn request_locked_chats_unlock(
+        &self,
+        ttl_secs: u64,
+        wait_seconds: u64,
+        open_browser: bool,
+    ) -> AppResult<LockedChatsStatus> {
+        if let Some(remaining) = self.chat_lock.remaining_seconds() {
+            return Ok(LockedChatsStatus {
+                unlocked: true,
+                expires_in_seconds: Some(remaining),
+                unlock_url: None,
+                message: Some("Locked chats are already unlocked.".to_string()),
+            });
+        }
+
+        let token = self.chat_lock.begin_browser_unlock(ttl_secs);
+        let url = format!(
+            "{}/unlock?token={token}",
+            self.config.local_browser_base_url().trim_end_matches('/')
+        );
+
+        let browser_note = if open_browser {
+            match open_browser_window(
+                &url,
+                420,
+                420,
+                self.config.browser,
+                self.config.browser_bin.as_deref(),
+            ) {
+                Ok(launched) => {
+                    info!(browser = %launched, "opened secure locked-chat unlock window");
+                    format!("Opened unlock window in {launched}.")
+                }
+                Err(err) => {
+                    warn!("failed opening unlock browser window ({err})");
+                    format!("Could not open browser automatically ({err}); open the URL manually.")
+                }
+            }
+        } else {
+            "Open the unlock URL in your browser or run `whatsapp-mcp-rs unlock` in your terminal."
+                .to_string()
+        };
+
+        if wait_seconds > 0 && self.chat_lock.wait_for_unlock(wait_seconds).await {
+            return Ok(LockedChatsStatus {
+                unlocked: true,
+                expires_in_seconds: self.chat_lock.remaining_seconds(),
+                unlock_url: None,
+                message: Some("Locked chats unlocked successfully.".to_string()),
+            });
+        }
+
+        Ok(LockedChatsStatus {
+            unlocked: self.chat_lock.is_unlocked(),
+            expires_in_seconds: self.chat_lock.remaining_seconds(),
+            unlock_url: if self.chat_lock.is_unlocked() {
+                None
+            } else {
+                Some(url)
+            },
+            message: Some(browser_note),
+        })
+    }
+
+    async fn lock_chats_session(&self) -> AppResult<ActionResult> {
+        self.chat_lock.lock();
+        Ok(ActionResult {
+            success: true,
+            message: "Locked chats session closed; hidden chats are invisible again.".to_string(),
+            id: None,
+        })
+    }
+
+    // --- Block 2A: Chat & Message Organization ---
+
+    async fn archive_chat(&self, chat_jid: &str, archived: bool) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(chat_jid)?;
+        if archived {
+            client
+                .chat_actions()
+                .archive_chat(&jid, None)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed archiving chat: {e}")))?;
+        } else {
+            client
+                .chat_actions()
+                .unarchive_chat(&jid, None)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed unarchiving chat: {e}")))?;
+        }
+        let _ = self.store.set_chat_archived(&norm, archived);
+        Ok(ActionResult {
+            success: true,
+            message: if archived {
+                format!("Archived chat {norm}")
+            } else {
+                format!("Unarchived chat {norm}")
+            },
+            id: Some(norm),
+        })
+    }
+
+    async fn pin_chat(&self, chat_jid: &str, pinned: bool) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(chat_jid)?;
+        if pinned {
+            client
+                .chat_actions()
+                .pin_chat(&jid)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed pinning chat: {e}")))?;
+        } else {
+            client
+                .chat_actions()
+                .unpin_chat(&jid)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed unpinning chat: {e}")))?;
+        }
+        let _ = self.store.set_chat_pinned(&norm, pinned);
+        Ok(ActionResult {
+            success: true,
+            message: if pinned {
+                format!("Pinned chat {norm}")
+            } else {
+                format!("Unpinned chat {norm}")
+            },
+            id: Some(norm),
+        })
+    }
+
+    async fn mute_chat(
+        &self,
+        chat_jid: &str,
+        muted: bool,
+        duration_seconds: Option<u64>,
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(chat_jid)?;
+        let stored_until = if muted {
+            if let Some(secs) = duration_seconds.filter(|&s| s > 0) {
+                let until_secs = Utc::now().timestamp().saturating_add(secs as i64);
+                let until_ms = until_secs.saturating_mul(1000);
+                client
+                    .chat_actions()
+                    .mute_chat_until(&jid, until_ms)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed muting chat: {e}")))?;
+                Some(until_secs)
+            } else {
+                client
+                    .chat_actions()
+                    .mute_chat(&jid)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed muting chat: {e}")))?;
+                Some(i64::MAX)
+            }
+        } else {
+            client
+                .chat_actions()
+                .unmute_chat(&jid)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed unmuting chat: {e}")))?;
+            None
+        };
+        let _ = self.store.set_chat_muted(&norm, stored_until);
+        Ok(ActionResult {
+            success: true,
+            message: if muted {
+                format!("Muted chat {norm}")
+            } else {
+                format!("Unmuted chat {norm}")
+            },
+            id: Some(norm),
+        })
+    }
+
+    async fn lock_chat(&self, chat_jid: &str, locked: bool) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(chat_jid)?;
+        if locked {
+            client
+                .chat_actions()
+                .lock_chat(&jid)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed locking chat: {e}")))?;
+        } else {
+            client
+                .chat_actions()
+                .unlock_chat(&jid)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed unlocking chat: {e}")))?;
+        }
+        let _ = self.store.set_chat_locked(&norm, locked);
+        Ok(ActionResult {
+            success: true,
+            message: if locked {
+                format!("Locked chat {norm}")
+            } else {
+                format!("Unlocked chat {norm}")
+            },
+            id: Some(norm),
+        })
+    }
+
+    async fn star_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        from_me: bool,
+        sender_jid: Option<&str>,
+        starred: bool,
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, chat) = self.parse_jid(chat_jid)?;
+        let msg_id = MessageId::new(message_id.trim())
+            .map_err(|e| AppError::Validation(format!("invalid message_id: {e}")))?;
+        let sender_parsed = match sender_jid.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(self.parse_jid(s)?.1),
+            None => None,
+        };
+        let target = MessageRef::new(&chat, msg_id, sender_parsed.as_ref(), from_me)
+            .map_err(|e| AppError::Validation(format!("invalid message reference: {e}")))?;
+        if starred {
+            client
+                .chat_actions()
+                .star_message(&target)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed starring message: {e}")))?;
+        } else {
+            client
+                .chat_actions()
+                .unstar_message(&target)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed unstarring message: {e}")))?;
+        }
+        let _ = self.store.set_message_starred(&norm, message_id, starred);
+        Ok(ActionResult {
+            success: true,
+            message: if starred {
+                format!("Starred message {message_id}")
+            } else {
+                format!("Unstarred message {message_id}")
+            },
+            id: Some(message_id.to_string()),
+        })
+    }
+
+    async fn mark_chat_as_read(&self, chat_jid: &str, read: bool) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(chat_jid)?;
+        client
+            .chat_actions()
+            .mark_chat_as_read(&jid, read, None)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed updating chat read state: {e}")))?;
+        if read {
+            let _ = self.store.clear_chat_unread(&norm);
+        } else {
+            let _ = self.store.set_chat_marked_as_unread(&norm, true);
+        }
+        Ok(ActionResult {
+            success: true,
+            message: if read {
+                format!("Marked chat {norm} as read")
+            } else {
+                format!("Marked chat {norm} as unread")
+            },
+            id: Some(norm),
+        })
+    }
+
+    async fn delete_message_for_me(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        from_me: bool,
+        sender_jid: Option<&str>,
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, chat) = self.parse_jid(chat_jid)?;
+        let msg_id = MessageId::new(message_id.trim())
+            .map_err(|e| AppError::Validation(format!("invalid message_id: {e}")))?;
+        let sender_parsed = match sender_jid.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(self.parse_jid(s)?.1),
+            None => None,
+        };
+        let target = MessageRef::new(&chat, msg_id, sender_parsed.as_ref(), from_me)
+            .map_err(|e| AppError::Validation(format!("invalid message reference: {e}")))?;
+        let ts = self
+            .store
+            .get_message_by_id_and_chat(message_id, &norm)?
+            .map(|m| m.timestamp.timestamp());
+        client
+            .chat_actions()
+            .delete_message_for_me(&target, true, ts)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed deleting message for me: {e}")))?;
+        let _ = self.store.delete_message_local(&norm, message_id);
+        Ok(ActionResult {
+            success: true,
+            message: format!("Deleted message {message_id} for me"),
+            id: Some(message_id.to_string()),
+        })
+    }
+
+    async fn clear_chat(
+        &self,
+        chat_jid: &str,
+        delete_starred: bool,
+        delete_media: bool,
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(chat_jid)?;
+        let opts = ClearChatOptions::default()
+            .with_starred_messages(if delete_starred {
+                StarredMessages::Delete
+            } else {
+                StarredMessages::Keep
+            })
+            .with_media(if delete_media {
+                MediaDeletion::Delete
+            } else {
+                MediaDeletion::Keep
+            });
+        client
+            .chat_actions()
+            .clear_chat_with_options(&jid, opts, None)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed clearing chat: {e}")))?;
+        let _ = self.store.clear_chat_local(&norm, delete_starred);
+        Ok(ActionResult {
+            success: true,
+            message: format!("Cleared messages in chat {norm}"),
+            id: Some(norm),
+        })
+    }
+
+    async fn delete_chat(&self, chat_jid: &str, delete_media: bool) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(chat_jid)?;
+        client
+            .chat_actions()
+            .delete_chat(&jid, delete_media, None)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed deleting chat: {e}")))?;
+        let _ = self.store.delete_chat_local(&norm);
+        Ok(ActionResult {
+            success: true,
+            message: format!("Deleted chat {norm}"),
+            id: Some(norm),
+        })
+    }
+
+    // --- Block 2B: Statuses ---
+
+    async fn post_status_text(
+        &self,
+        text: &str,
+        background_argb: Option<u32>,
+        recipients: &[String],
+    ) -> AppResult<SendResult> {
+        let body = text.trim();
+        if body.is_empty() {
+            return Err(AppError::Validation(
+                "status text must not be empty".to_string(),
+            ));
+        }
+        let client = self.active_client()?;
+        let parsed_recipients = self.resolve_status_recipients(recipients)?;
+        let opts = StatusSendOptions::default().with_privacy(if recipients.is_empty() {
+            StatusPrivacySetting::Contacts
+        } else {
+            StatusPrivacySetting::AllowList
+        });
+        let sent = client
+            .status()
+            .send_text(
+                body,
+                background_argb.unwrap_or(0xFF0B1220),
+                wa::message::extended_text_message::FontType::SYSTEM,
+                &parsed_recipients,
+                opts,
+            )
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed posting text status: {e}")))?;
+        let msg_id = sent.message_id.to_string();
+        Ok(SendResult {
+            success: true,
+            message_id: Some(msg_id),
+            recipient: "status@broadcast".to_string(),
+            message: "Posted text status update".to_string(),
+        })
+    }
+
+    async fn post_status_media(
+        &self,
+        media_path: &str,
+        caption: Option<&str>,
+        recipients: &[String],
+    ) -> AppResult<SendResult> {
+        let client = self.active_client()?;
+        let path = PathBuf::from(media_path);
+        let bytes = tokio::fs::read(&path).await.map_err(|e| {
+            AppError::Validation(format!("failed reading '{}': {e}", path.display()))
+        })?;
+        let info = detect_media(&path, &bytes);
+        let parsed_recipients = self.resolve_status_recipients(recipients)?;
+        let opts = StatusSendOptions::default().with_privacy(if recipients.is_empty() {
+            StatusPrivacySetting::Contacts
+        } else {
+            StatusPrivacySetting::AllowList
+        });
+
+        let sent = match info.category {
+            MediaCategory::Image => {
+                let upload = client
+                    .upload(bytes, MediaType::Image, Default::default())
+                    .await
+                    .map_err(|e| {
+                        AppError::Gateway(format!("failed uploading status image: {e}"))
+                    })?;
+                client
+                    .status()
+                    .send_image(upload, Vec::new(), caption, &parsed_recipients, opts)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed posting image status: {e}")))?
+            }
+            MediaCategory::Video => {
+                let upload = client
+                    .upload(bytes, MediaType::Video, Default::default())
+                    .await
+                    .map_err(|e| {
+                        AppError::Gateway(format!("failed uploading status video: {e}"))
+                    })?;
+                client
+                    .status()
+                    .send_video(upload, Vec::new(), 0, caption, &parsed_recipients, opts)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed posting video status: {e}")))?
+            }
+            other => {
+                return Err(AppError::Validation(format!(
+                    "status media must be image or video (got {:?})",
+                    other
+                )));
+            }
+        };
+
+        Ok(SendResult {
+            success: true,
+            message_id: Some(sent.message_id.to_string()),
+            recipient: "status@broadcast".to_string(),
+            message: "Posted media status update".to_string(),
+        })
+    }
+
+    async fn revoke_status(
+        &self,
+        message_id: &str,
+        recipients: &[String],
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let msg_id = MessageId::new(message_id.trim())
+            .map_err(|e| AppError::Validation(format!("invalid message_id: {e}")))?;
+        let parsed_recipients = self.resolve_status_recipients(recipients)?;
+        let opts = StatusSendOptions::default().with_privacy(if recipients.is_empty() {
+            StatusPrivacySetting::Contacts
+        } else {
+            StatusPrivacySetting::AllowList
+        });
+        client
+            .status()
+            .revoke(msg_id, &parsed_recipients, opts)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed revoking status: {e}")))?;
+        let _ = self
+            .store
+            .mark_message_deleted("status@broadcast", message_id);
+        Ok(ActionResult {
+            success: true,
+            message: format!("Revoked status {message_id}"),
+            id: Some(message_id.to_string()),
+        })
+    }
+
+    // --- Block 2C: Polls & Events ---
+
+    async fn vote_poll(
+        &self,
+        chat_jid: &str,
+        poll_message_id: &str,
+        selected_options: &[String],
+    ) -> AppResult<SendResult> {
+        let client = self.active_client()?;
+        let (norm, chat) = self.parse_jid(chat_jid)?;
+        let stored = self
+            .store
+            .get_poll(&norm, poll_message_id)?
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "poll '{poll_message_id}' not found in local store (message_secret required to vote)"
+                ))
+            })?;
+        let creator = Jid::from_str(&stored.creator_jid)
+            .map_err(|e| AppError::Validation(format!("invalid stored poll creator JID: {e}")))?;
+        let secret = MessageSecret::try_from(stored.message_secret.as_slice())
+            .map_err(|e| AppError::Protocol(format!("invalid stored poll message_secret: {e}")))?;
+        let msg_id = MessageId::new(&stored.message_id)
+            .map_err(|e| AppError::Validation(format!("invalid poll message_id: {e}")))?;
+        let from_me = creator.to_string() == self.own_sender_label();
+        let msg_ref = MessageRef::new(
+            &chat,
+            msg_id,
+            if from_me { None } else { Some(&creator) },
+            from_me,
+        )
+        .map_err(|e| AppError::Protocol(format!("failed constructing poll message ref: {e}")))?;
+        let poll_ref = PollRef::new(msg_ref, &creator, &secret)
+            .map_err(|e| AppError::Protocol(format!("failed constructing poll ref: {e}")))?;
+        let sent = client
+            .polls()
+            .vote(&poll_ref, selected_options)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed voting in poll: {e}")))?;
+        Ok(SendResult {
+            success: true,
+            message_id: Some(sent.message_id.to_string()),
+            recipient: norm,
+            message: format!("Voted in poll {poll_message_id}"),
+        })
+    }
+
+    async fn get_poll_results(
+        &self,
+        chat_jid: &str,
+        poll_message_id: &str,
+    ) -> AppResult<PollResults> {
+        let client = self.active_client()?;
+        let (norm, _) = self.parse_jid(chat_jid)?;
+        let stored = self
+            .store
+            .get_poll(&norm, poll_message_id)?
+            .ok_or_else(|| {
+                AppError::NotFound(format!("poll '{poll_message_id}' not found in local store"))
+            })?;
+        let creator = Jid::from_str(&stored.creator_jid)
+            .map_err(|e| AppError::Validation(format!("invalid stored poll creator JID: {e}")))?;
+        let raw_votes = self.store.list_poll_votes(&norm, poll_message_id)?;
+        let parsed_votes: Vec<(Jid, StoredPollVote)> = raw_votes
+            .into_iter()
+            .filter_map(|v| Jid::from_str(&v.voter_jid).ok().map(|j| (j, v)))
+            .collect();
+        let vote_refs: Vec<(&Jid, PollVoteCiphertext<'_>)> = parsed_votes
+            .iter()
+            .map(|(j, v)| {
+                (
+                    j,
+                    PollVoteCiphertext {
+                        enc_payload: &v.enc_payload,
+                        enc_iv: &v.enc_iv,
+                    },
+                )
+            })
+            .collect();
+
+        let aggregated = client
+            .polls()
+            .aggregate_votes(
+                &stored.options,
+                &vote_refs,
+                &stored.message_secret,
+                &stored.message_id,
+                &creator,
+            )
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed aggregating poll votes: {e}")))?;
+
+        let total_votes = parsed_votes.len();
+        let options = aggregated
+            .into_iter()
+            .map(|o| PollOptionSummary {
+                vote_count: o.voters.len(),
+                name: o.name,
+                voters: o.voters,
+            })
+            .collect();
+
+        Ok(PollResults {
+            message_id: stored.message_id,
+            chat_jid: norm,
+            question: stored.question,
+            options,
+            total_votes,
+        })
+    }
+
+    async fn create_event(
+        &self,
+        chat_jid: &str,
+        name: &str,
+        description: Option<&str>,
+        start_time: Option<i64>,
+        end_time: Option<i64>,
+        join_link: Option<&str>,
+        extra_guests_allowed: Option<bool>,
+    ) -> AppResult<SendResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(chat_jid)?;
+        let params = EventCreationParams::builder()
+            .name(name.trim().to_string())
+            .maybe_description(description.map(str::to_string))
+            .maybe_start_time(start_time)
+            .maybe_end_time(end_time)
+            .maybe_join_link(join_link.map(str::to_string))
+            .maybe_extra_guests_allowed(extra_guests_allowed)
+            .build();
+        let created = client
+            .events()
+            .create(jid, params)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed creating event: {e}")))?;
+        let msg_id = created.send_result().message_id.to_string();
+        let _ = self.store.upsert_event(&StoredEvent {
+            message_id: msg_id.clone(),
+            chat_jid: norm.clone(),
+            creator_jid: created.creator().to_string(),
+            name: name.trim().to_string(),
+            message_secret: created.secret().as_bytes().to_vec(),
+            timestamp: Utc::now(),
+        });
+        Ok(SendResult {
+            success: true,
+            message_id: Some(msg_id),
+            recipient: norm,
+            message: format!("Created event '{}'", name.trim()),
+        })
+    }
+
+    async fn respond_event(
+        &self,
+        chat_jid: &str,
+        event_message_id: &str,
+        response: &str,
+        extra_guest_count: Option<i32>,
+    ) -> AppResult<SendResult> {
+        let client = self.active_client()?;
+        let (norm, chat) = self.parse_jid(chat_jid)?;
+        let rsvp = match response.trim().to_ascii_lowercase().as_str() {
+            "going" | "yes" | "asistire" => EventResponseType::GOING,
+            "not_going" | "no" | "decline" => EventResponseType::NOT_GOING,
+            "maybe" | "tal_vez" => EventResponseType::MAYBE,
+            other => {
+                return Err(AppError::Validation(format!(
+                    "unsupported event response '{other}': expected going, not_going, or maybe"
+                )));
+            }
+        };
+        let stored = self
+            .store
+            .get_event(&norm, event_message_id)?
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "event '{event_message_id}' not found in local store (message_secret required)"
+                ))
+            })?;
+        let creator = Jid::from_str(&stored.creator_jid)
+            .map_err(|e| AppError::Validation(format!("invalid event creator JID: {e}")))?;
+        let secret = MessageSecret::try_from(stored.message_secret.as_slice())
+            .map_err(|e| AppError::Protocol(format!("invalid event message_secret: {e}")))?;
+        let msg_id = MessageId::new(&stored.message_id)
+            .map_err(|e| AppError::Validation(format!("invalid event message_id: {e}")))?;
+        let from_me = creator.to_string() == self.own_sender_label();
+        let msg_ref = MessageRef::new(
+            &chat,
+            msg_id,
+            if from_me { None } else { Some(&creator) },
+            from_me,
+        )
+        .map_err(|e| AppError::Protocol(format!("failed constructing event message ref: {e}")))?;
+        let ev_ref = EventRef::new(msg_ref, &creator, &secret)
+            .map_err(|e| AppError::Protocol(format!("failed constructing event ref: {e}")))?;
+        let sent = client
+            .events()
+            .respond(&ev_ref, rsvp, extra_guest_count)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed responding to event: {e}")))?;
+        Ok(SendResult {
+            success: true,
+            message_id: Some(sent.message_id.to_string()),
+            recipient: norm,
+            message: format!("Responded '{response}' to event {event_message_id}"),
+        })
+    }
+
+    // --- Block 3: Groups ---
+
+    async fn get_group_info(&self, group_jid: &str) -> AppResult<GroupDetails> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(group_jid)?;
+        let meta = client
+            .groups()
+            .fetch_metadata(&jid)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed fetching group metadata: {e}")))?;
+        let participants: Vec<GroupParticipantInfo> = meta
+            .participants
+            .into_iter()
+            .map(|p| GroupParticipantInfo {
+                jid: p.jid.to_string(),
+                phone_number: p.phone_number.map(|n| n.to_string()),
+                is_admin: matches!(
+                    p.participant_type,
+                    ParticipantType::Admin | ParticipantType::SuperAdmin
+                ),
+                is_super_admin: matches!(p.participant_type, ParticipantType::SuperAdmin),
+            })
+            .collect();
+        Ok(GroupDetails {
+            jid: norm,
+            subject: meta.subject.unwrap_or_default(),
+            description: meta.description,
+            participant_count: participants.len(),
+            participants,
+            is_locked: meta.is_locked,
+            is_announce: meta.is_announcement,
+            ephemeral_expiration: meta.ephemeral.and_then(|e| e.expiration).unwrap_or(0),
+        })
+    }
+
+    async fn create_group(
+        &self,
+        subject: &str,
+        participants: &[String],
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let mut opts_parts = Vec::with_capacity(participants.len());
+        for raw in participants {
+            let (_, jid) = self.parse_jid(raw)?;
+            opts_parts.push(GroupParticipantOptions::new(jid));
+        }
+        let options = GroupCreateOptions::builder()
+            .subject(subject.trim())
+            .participants(opts_parts)
+            .build();
+        let created = client
+            .groups()
+            .create_group(options)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed creating group: {e}")))?;
+        let gid = created.metadata.id.to_string();
+        let _ = self.store.upsert_chat(UpsertChat {
+            jid: &gid,
+            name: Some(subject.trim()),
+            last_message_time: Some(Utc::now()),
+        });
+        Ok(ActionResult {
+            success: true,
+            message: format!("Created group '{}' ({gid})", subject.trim()),
+            id: Some(gid),
+        })
+    }
+
+    async fn update_group_subject(
+        &self,
+        group_jid: &str,
+        subject: &str,
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(group_jid)?;
+        let subj = GroupSubject::new(subject.trim())
+            .map_err(|e| AppError::Validation(format!("invalid group subject: {e}")))?;
+        client
+            .groups()
+            .set_subject(jid, subj)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed updating group subject: {e}")))?;
+        let _ = self.store.upsert_chat(UpsertChat {
+            jid: &norm,
+            name: Some(subject.trim()),
+            last_message_time: None,
+        });
+        Ok(ActionResult {
+            success: true,
+            message: format!("Updated subject for group {norm}"),
+            id: Some(norm),
+        })
+    }
+
+    async fn update_group_description(
+        &self,
+        group_jid: &str,
+        description: Option<&str>,
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(group_jid)?;
+        let desc = match description.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => Some(
+                GroupDescription::new(d)
+                    .map_err(|e| AppError::Validation(format!("invalid group description: {e}")))?,
+            ),
+            None => None,
+        };
+        client
+            .groups()
+            .set_description(jid, desc, PreviousDescription::Resolve)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed updating group description: {e}")))?;
+        Ok(ActionResult {
+            success: true,
+            message: format!("Updated description for group {norm}"),
+            id: Some(norm),
+        })
+    }
+
+    async fn manage_group_participants(
+        &self,
+        group_jid: &str,
+        action: &str,
+        participants: &[String],
+    ) -> AppResult<ActionResult> {
+        if participants.is_empty() {
+            return Err(AppError::Validation(
+                "participants must not be empty".to_string(),
+            ));
+        }
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(group_jid)?;
+        let mut parsed = Vec::with_capacity(participants.len());
+        for raw in participants {
+            parsed.push(self.parse_jid(raw)?.1);
+        }
+        match action.trim().to_ascii_lowercase().as_str() {
+            "add" => {
+                client
+                    .groups()
+                    .add_participants(jid, &parsed)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed adding participants: {e}")))?;
+            }
+            "remove" => {
+                client
+                    .groups()
+                    .remove_participants(jid, &parsed)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed removing participants: {e}")))?;
+            }
+            "promote" => {
+                client
+                    .groups()
+                    .promote_participants(jid, &parsed)
+                    .await
+                    .map_err(|e| {
+                        AppError::Gateway(format!("failed promoting participants: {e}"))
+                    })?;
+            }
+            "demote" => {
+                client
+                    .groups()
+                    .demote_participants(jid, &parsed)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed demoting participants: {e}")))?;
+            }
+            other => {
+                return Err(AppError::Validation(format!(
+                    "unsupported group participant action '{other}': expected add, remove, promote, or demote"
+                )));
+            }
+        }
+        Ok(ActionResult {
+            success: true,
+            message: format!(
+                "Executed '{action}' for {} participant(s) in {norm}",
+                parsed.len()
+            ),
+            id: Some(norm),
+        })
+    }
+
+    async fn get_group_invite_link(&self, group_jid: &str, reset: bool) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (_, jid) = self.parse_jid(group_jid)?;
+        let link = client
+            .groups()
+            .get_invite_link(jid, reset)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed getting invite link: {e}")))?;
+        Ok(ActionResult {
+            success: true,
+            message: link.clone(),
+            id: Some(link),
+        })
+    }
+
+    async fn get_group_membership_requests(
+        &self,
+        group_jid: &str,
+    ) -> AppResult<Vec<GroupMembershipRequestInfo>> {
+        let client = self.active_client()?;
+        let (_, jid) = self.parse_jid(group_jid)?;
+        let reqs = client
+            .groups()
+            .get_membership_requests(jid)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed fetching membership requests: {e}")))?;
+        Ok(reqs
+            .into_iter()
+            .map(|r| GroupMembershipRequestInfo {
+                jid: r.jid.to_string(),
+                timestamp: r
+                    .request_time
+                    .and_then(|s| ts_to_opt(s as i64))
+                    .unwrap_or_else(Utc::now),
+            })
+            .collect())
+    }
+
+    async fn leave_group(&self, group_jid: &str) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, jid) = self.parse_jid(group_jid)?;
+        client
+            .groups()
+            .leave(jid)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed leaving group: {e}")))?;
+        Ok(ActionResult {
+            success: true,
+            message: format!("Left group {norm}"),
+            id: Some(norm),
+        })
+    }
+
+    // --- Block 3: Contacts, Blocking, Profile, Newsletters ---
+
+    async fn save_contact(
+        &self,
+        jid: &str,
+        full_name: Option<&str>,
+        first_name: Option<&str>,
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, parsed) = self.parse_jid(jid)?;
+        client
+            .chat_actions()
+            .save_contact(
+                &parsed,
+                full_name.map(str::to_string),
+                first_name.map(str::to_string),
+                true,
+            )
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed saving contact: {e}")))?;
+        let _ = self.store.upsert_contact(UpsertContact {
+            jid: &norm,
+            phone: &extract_phone(&norm),
+            push_name: first_name,
+            full_name,
+        });
+        Ok(ActionResult {
+            success: true,
+            message: format!("Saved contact {norm}"),
+            id: Some(norm),
+        })
+    }
+
+    async fn remove_contact(&self, jid: &str) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, parsed) = self.parse_jid(jid)?;
+        client
+            .chat_actions()
+            .remove_contact(&parsed)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed removing contact: {e}")))?;
+        Ok(ActionResult {
+            success: true,
+            message: format!("Removed contact {norm}"),
+            id: Some(norm),
+        })
+    }
+
+    async fn list_blocked_contacts(&self) -> AppResult<Vec<BlockedContactInfo>> {
+        let client = self.active_client()?;
+        let entries = client
+            .blocking()
+            .get_blocklist()
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed getting blocklist: {e}")))?;
+        Ok(entries
+            .into_iter()
+            .map(|e| BlockedContactInfo {
+                jid: e.jid.to_string(),
+            })
+            .collect())
+    }
+
+    async fn set_contact_blocked(&self, jid: &str, blocked: bool) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, parsed) = self.parse_jid(jid)?;
+        if blocked {
+            client
+                .blocking()
+                .block(&parsed)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed blocking contact: {e}")))?;
+        } else {
+            client
+                .blocking()
+                .unblock(&parsed)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed unblocking contact: {e}")))?;
+        }
+        Ok(ActionResult {
+            success: true,
+            message: if blocked {
+                format!("Blocked contact {norm}")
+            } else {
+                format!("Unblocked contact {norm}")
+            },
+            id: Some(norm),
+        })
+    }
+
+    async fn get_profile_picture(
+        &self,
+        jid: &str,
+        full_resolution: bool,
+    ) -> AppResult<ProfilePictureInfo> {
+        let client = self.active_client()?;
+        let (norm, parsed) = self.parse_jid(jid)?;
+        let target = if norm.ends_with("@g.us") {
+            ProfilePictureTarget::Group(&parsed)
+        } else {
+            ProfilePictureTarget::Contact(&parsed)
+        };
+        let pic_type = if full_resolution {
+            ProfilePictureType::Full
+        } else {
+            ProfilePictureType::Preview
+        };
+        let req = ProfilePictureRequest::new(target, pic_type);
+        match client
+            .pictures()
+            .lookup(req)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed looking up profile picture: {e}")))?
+        {
+            ProfilePictureLookup::Found(pic) => Ok(ProfilePictureInfo {
+                jid: norm,
+                has_picture: true,
+                url: Some(pic.url),
+                id: Some(pic.id),
+            }),
+            _ => Ok(ProfilePictureInfo {
+                jid: norm,
+                has_picture: false,
+                url: None,
+                id: None,
+            }),
+        }
+    }
+
+    async fn update_profile(
+        &self,
+        push_name: Option<&str>,
+        status_text: Option<&str>,
+    ) -> AppResult<ActionResult> {
+        if push_name.is_none() && status_text.is_none() {
+            return Err(AppError::Validation(
+                "provide at least push_name or status_text".to_string(),
+            ));
+        }
+        let client = self.active_client()?;
+        if let Some(name) = push_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = client
+                .profile()
+                .set_push_name(name)
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed updating push name: {e}")))?;
+        }
+        if let Some(status) = status_text {
+            client
+                .profile()
+                .set_status_text(status.trim())
+                .await
+                .map_err(|e| AppError::Gateway(format!("failed updating profile status: {e}")))?;
+        }
+        Ok(ActionResult {
+            success: true,
+            message: "Updated WhatsApp profile".to_string(),
+            id: None,
+        })
+    }
+
+    async fn list_newsletters(&self) -> AppResult<Vec<NewsletterSummary>> {
+        let client = self.active_client()?;
+        let list = client
+            .newsletter()
+            .list_subscribed()
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed listing newsletters: {e}")))?;
+        Ok(list
+            .into_iter()
+            .map(|n| NewsletterSummary {
+                jid: n.jid.to_string(),
+                name: n.name,
+                description: n.description,
+                subscriber_count: Some(n.subscriber_count),
+                invite_code: n.invite_code,
+                muted: n.muted.unwrap_or(false),
+            })
+            .collect())
+    }
+
+    async fn manage_newsletter(
+        &self,
+        newsletter_jid: &str,
+        action: &str,
+    ) -> AppResult<ActionResult> {
+        let client = self.active_client()?;
+        let (norm, parsed) = self.parse_jid(newsletter_jid)?;
+        match action.trim().to_ascii_lowercase().as_str() {
+            "join" | "follow" => {
+                client
+                    .newsletter()
+                    .join(&parsed)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed joining newsletter: {e}")))?;
+            }
+            "leave" | "unfollow" => {
+                client
+                    .newsletter()
+                    .leave(&parsed)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed leaving newsletter: {e}")))?;
+            }
+            "mute" => {
+                client
+                    .newsletter()
+                    .set_follower_mute(&parsed, true)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed muting newsletter: {e}")))?;
+            }
+            "unmute" => {
+                client
+                    .newsletter()
+                    .set_follower_mute(&parsed, false)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed unmuting newsletter: {e}")))?;
+            }
+            other => {
+                return Err(AppError::Validation(format!(
+                    "unsupported newsletter action '{other}': expected join, leave, mute, or unmute"
+                )));
+            }
+        }
+        Ok(ActionResult {
+            success: true,
+            message: format!("Executed '{action}' on newsletter {norm}"),
+            id: Some(norm),
+        })
+    }
+
+    // --- Block 3: Business ---
+
+    async fn get_business_catalog(
+        &self,
+        jid: &str,
+        limit: u32,
+        after: Option<&str>,
+    ) -> AppResult<BusinessPayload> {
+        let client = self.active_client()?;
+        let (norm, parsed) = self.parse_jid(jid)?;
+        let mut opts = CatalogOptions::default();
+        opts.limit = limit.clamp(1, 50);
+        opts.after = after.map(str::to_string);
+        opts.image_width = 300;
+        opts.image_height = 300;
+        opts.allow_shop_source = true;
+        let cat = client
+            .business()
+            .get_catalog(&parsed, &opts)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed fetching business catalog: {e}")))?;
+        let products: Vec<serde_json::Value> = cat
+            .products
+            .into_iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "retailer_id": p.retailer_id,
+                    "name": p.name,
+                    "description": p.description,
+                    "url": p.url,
+                })
+            })
+            .collect();
+        Ok(BusinessPayload {
+            jid: norm,
+            kind: "catalog".to_string(),
+            data: serde_json::json!({
+                "products": products,
+                "after_cursor": cat.after_cursor,
+            }),
+        })
+    }
+
+    async fn get_business_collections(
+        &self,
+        jid: &str,
+        limit: u32,
+        after: Option<&str>,
+    ) -> AppResult<BusinessPayload> {
+        let client = self.active_client()?;
+        let (norm, parsed) = self.parse_jid(jid)?;
+        let mut opts = CollectionOptions::default();
+        opts.collection_limit = limit.clamp(1, 25);
+        opts.item_limit = 10;
+        opts.after = after.map(str::to_string);
+        opts.image_width = 300;
+        opts.image_height = 300;
+        let cols = client
+            .business()
+            .get_collections(&parsed, &opts)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed fetching business collections: {e}")))?;
+        let items: Vec<serde_json::Value> = cols
+            .collections
+            .into_iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.id,
+                    "name": c.name,
+                    "product_count": c.products.len(),
+                })
+            })
+            .collect();
+        Ok(BusinessPayload {
+            jid: norm,
+            kind: "collections".to_string(),
+            data: serde_json::json!({
+                "collections": items,
+                "after_cursor": cols.after_cursor,
+            }),
+        })
+    }
+
+    async fn get_business_order(
+        &self,
+        jid: &str,
+        order_id: &str,
+        token: &str,
+    ) -> AppResult<BusinessPayload> {
+        let client = self.active_client()?;
+        let (norm, parsed) = self.parse_jid(jid)?;
+        let order = client
+            .business()
+            .get_order(&parsed, order_id.trim(), token.trim())
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed fetching business order: {e}")))?;
+        let products: Vec<serde_json::Value> = order
+            .products
+            .into_iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "quantity": p.quantity,
+                })
+            })
+            .collect();
+        Ok(BusinessPayload {
+            jid: norm,
+            kind: "order".to_string(),
+            data: serde_json::json!({
+                "order_id": order_id,
+                "creation_timestamp": order.creation_timestamp,
+                "products": products,
+            }),
+        })
     }
 }
 
@@ -1295,17 +2832,26 @@ async fn transcribe_audio_local(store_dir: &Path, audio_path: &Path) -> Option<S
     text
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_protocol_event(
-    event: &Event,
-    health: &ProtocolHealth,
-    store: &SqliteMessageStore,
-    pairing: &PairingHub,
+struct ProtocolEventContext {
+    health: ProtocolHealth,
+    store: SqliteMessageStore,
+    pairing: Arc<PairingHub>,
     qr_mode: QrMode,
-    browser_base_url: &str,
-    session_db_path: &Path,
-    qr_visible: &AtomicBool,
-) {
+    browser: BrowserChoice,
+    browser_bin: Option<PathBuf>,
+    browser_base_url: String,
+    session_db_path: PathBuf,
+    qr_visible: AtomicBool,
+}
+
+async fn handle_protocol_event(event: &Event, ctx: &ProtocolEventContext) {
+    let health = &ctx.health;
+    let store = &ctx.store;
+    let pairing = &ctx.pairing;
+    let qr_mode = ctx.qr_mode;
+    let browser_base_url = ctx.browser_base_url.as_str();
+    let session_db_path = ctx.session_db_path.as_path();
+    let qr_visible = &ctx.qr_visible;
     match event {
         Event::Connected(conn) => {
             let fallback = conn.app_version_fallback.is_some();
@@ -1354,10 +2900,21 @@ async fn handle_protocol_event(
                             eprintln!(
                                 "Abre esta ventana de vinculación (enlace de un solo uso y socket exclusivo):\n  {url}"
                             );
-                            if let Err(err) = open_pairing_window(&url) {
-                                warn!(
-                                    "no se pudo abrir navegador automáticamente ({err}); abre la URL manualmente"
-                                );
+                            match open_browser_window(
+                                &url,
+                                380,
+                                520,
+                                ctx.browser,
+                                ctx.browser_bin.as_deref(),
+                            ) {
+                                Ok(launched) => {
+                                    info!(browser = %launched, "opened pairing QR window");
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "no se pudo abrir navegador automáticamente ({err}); abre la URL manualmente"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1469,6 +3026,14 @@ async fn handle_protocol_event(
                     });
                 }
 
+                persist_interactive_metadata(
+                    store,
+                    &chat_jid,
+                    &item.info.id,
+                    &sender_str,
+                    ts,
+                    &item.message,
+                );
                 match extract_message_payload(&item.message) {
                     ExtractedEvent::Message(fields) => {
                         records.push(upsert_from_fields(
@@ -1520,7 +3085,7 @@ async fn handle_protocol_event(
             if !lid_pairs.is_empty() {
                 let _ = store.upsert_lid_mappings_batch(&lid_pairs);
             }
-            if let Err(err) = store.upsert_messages_batch(&records) {
+            if let Err(err) = store.upsert_messages_batch_with_unread(&records, true) {
                 error!("failed persisting inbound message batch: {err}");
             }
         }
@@ -1533,6 +3098,16 @@ async fn handle_protocol_event(
                 let Some(hs) = lazy_cloned.get() else {
                     return;
                 };
+
+                if let Some(cls) = hs
+                    .global_settings
+                    .as_option()
+                    .and_then(|g| g.chat_lock_settings.as_option())
+                    && let Some(verifier) = StoredSecretCode::from_wa_settings(cls)
+                    && let Ok(serialized) = serde_json::to_string(&verifier)
+                {
+                    let _ = store_cloned.set_metadata(CHAT_LOCK_META_KEY, &serialized);
+                }
 
                 let lid_pairs: Vec<(String, String)> = hs
                     .phone_number_to_lid_mappings
@@ -1570,6 +3145,19 @@ async fn handle_protocol_event(
                         name: chat_name,
                         last_message_time: last_time,
                     });
+                    let _ = store_cloned.upsert_chat_state(
+                        &conv.id,
+                        &ChatStatePatch {
+                            unread_count: conv.unread_count,
+                            marked_as_unread: conv.marked_as_unread,
+                            is_archived: conv.archived,
+                            is_pinned: conv.pinned.map(|p| p > 0),
+                            mute_until: conv
+                                .mute_end_time
+                                .map(|m| if m > 0 { Some(m as i64) } else { None }),
+                            is_locked: conv.locked,
+                        },
+                    );
 
                     let mut batch = Vec::with_capacity(conv.messages.len());
                     for hs_msg in &conv.messages {
@@ -1601,6 +3189,14 @@ async fn handle_protocol_event(
                             .map(|s| ts_to_datetime(s as i64))
                             .unwrap_or_else(Utc::now);
 
+                        persist_interactive_metadata(
+                            &store_cloned,
+                            &chat_jid,
+                            id,
+                            &sender,
+                            ts,
+                            msg,
+                        );
                         match extract_message_payload(msg) {
                             ExtractedEvent::Message(fields) => {
                                 batch.push(upsert_from_fields(
@@ -1679,10 +3275,239 @@ async fn handle_protocol_event(
                 });
             }
         }
+        Event::Receipt(receipt) => {
+            health.record_event("receipt");
+            let is_own_read =
+                matches!(
+                    receipt.r#type,
+                    ReceiptType::ReadSelf | ReceiptType::PlayedSelf
+                ) || (matches!(receipt.r#type, ReceiptType::Read | ReceiptType::Played)
+                    && receipt.source.is_from_me);
+            if is_own_read {
+                let chat_jid = receipt.source.chat.to_string();
+                let _ = store.clear_chat_unread(&chat_jid);
+            }
+        }
+        Event::MarkChatAsReadUpdate(u) => {
+            health.record_event("mark_chat_as_read");
+            let jid = u.jid.to_string();
+            if u.action.read.unwrap_or(true) {
+                let _ = store.clear_chat_unread(&jid);
+            } else {
+                let _ = store.set_chat_marked_as_unread(&jid, true);
+            }
+        }
+        Event::ArchiveUpdate(u) => {
+            health.record_event("archive_update");
+            let _ = store.set_chat_archived(&u.jid.to_string(), u.action.archived.unwrap_or(false));
+        }
+        Event::PinUpdate(u) => {
+            health.record_event("pin_update");
+            let _ = store.set_chat_pinned(&u.jid.to_string(), u.action.pinned.unwrap_or(false));
+        }
+        Event::MuteUpdate(u) => {
+            health.record_event("mute_update");
+            let jid = u.jid.to_string();
+            let mute_until = if u.action.muted.unwrap_or(false) {
+                Some(u.action.mute_end_timestamp.unwrap_or(i64::MAX))
+            } else {
+                None
+            };
+            let _ = store.set_chat_muted(&jid, mute_until);
+        }
+        Event::LockChatUpdate(u) => {
+            health.record_event("lock_chat_update");
+            let _ = store.set_chat_locked(&u.jid.to_string(), u.action.locked.unwrap_or(false));
+        }
+        Event::StarUpdate(u) => {
+            health.record_event("star_update");
+            let _ = store.set_message_starred(
+                &u.chat_jid.to_string(),
+                &u.message_id,
+                u.action.starred.unwrap_or(false),
+            );
+        }
+        Event::DeleteMessageForMeUpdate(u) => {
+            health.record_event("delete_message_for_me");
+            let _ = store.delete_message_local(&u.chat_jid.to_string(), &u.message_id);
+        }
+        Event::ClearChatUpdate(u) => {
+            health.record_event("clear_chat_update");
+            let _ = store.clear_chat_local(&u.jid.to_string(), u.delete_starred);
+        }
+        Event::DeleteChatUpdate(u) => {
+            health.record_event("delete_chat_update");
+            let _ = store.delete_chat_local(&u.jid.to_string());
+        }
+        Event::IncomingCall(call) => {
+            health.record_event("incoming_call");
+            let ts = call
+                .timestamp
+                .map(|t| ts_to_datetime(t.as_secs()))
+                .unwrap_or_else(Utc::now);
+            match &call.action {
+                CallAction::Offer {
+                    call_id,
+                    call_creator,
+                    is_video,
+                    group_jid,
+                    ..
+                } => {
+                    let _ = store.upsert_call(&CallRecord {
+                        call_id: call_id.clone(),
+                        caller_jid: call_creator.to_string(),
+                        caller_name: call.notify.clone(),
+                        group_jid: group_jid.as_ref().map(ToString::to_string),
+                        is_video: *is_video,
+                        is_group: group_jid.is_some(),
+                        status: "incoming".to_string(),
+                        timestamp: ts,
+                    });
+                }
+                CallAction::OfferNotice {
+                    call_id,
+                    call_creator,
+                    is_video,
+                    is_group,
+                } => {
+                    let _ = store.upsert_call(&CallRecord {
+                        call_id: call_id.clone(),
+                        caller_jid: call_creator.to_string(),
+                        caller_name: call.notify.clone(),
+                        group_jid: None,
+                        is_video: *is_video,
+                        is_group: *is_group,
+                        status: "incoming".to_string(),
+                        timestamp: ts,
+                    });
+                }
+                CallAction::Terminate {
+                    call_id,
+                    call_creator,
+                    reason,
+                    ..
+                } => {
+                    let status = match reason.as_deref() {
+                        Some("accepted_elsewhere") => "accepted_elsewhere",
+                        Some("rejected_elsewhere") => "rejected_elsewhere",
+                        Some("timeout") | Some("group_call_ended") | None => "missed",
+                        Some(_) => "ended",
+                    };
+                    let _ = store.upsert_call(&CallRecord {
+                        call_id: call_id.clone(),
+                        caller_jid: call_creator.to_string(),
+                        caller_name: call.notify.clone(),
+                        group_jid: None,
+                        is_video: false,
+                        is_group: false,
+                        status: status.to_string(),
+                        timestamp: ts,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Event::MissedCall(missed) => {
+            health.record_event("missed_call");
+            let _ = store.upsert_call(&CallRecord {
+                call_id: missed.call_id.clone(),
+                caller_jid: missed.from.to_string(),
+                caller_name: None,
+                group_jid: None,
+                is_video: false,
+                is_group: false,
+                status: "missed".to_string(),
+                timestamp: ts_to_datetime(missed.timestamp.as_secs()),
+            });
+        }
+        Event::CallEndedElsewhere(ended) => {
+            health.record_event("call_ended_elsewhere");
+            let _ = store.upsert_call(&CallRecord {
+                call_id: ended.call_id.clone(),
+                caller_jid: ended.from.to_string(),
+                caller_name: None,
+                group_jid: None,
+                is_video: false,
+                is_group: false,
+                status: format!("{:?}", ended.outcome).to_ascii_lowercase(),
+                timestamp: ts_to_datetime(ended.timestamp.as_secs()),
+            });
+        }
         Event::ContactUpdated(_) => {
             health.record_event("contact_updated");
         }
         _ => {}
+    }
+}
+
+fn persist_interactive_metadata(
+    store: &SqliteMessageStore,
+    chat_jid: &str,
+    message_id: &str,
+    sender_jid: &str,
+    timestamp: DateTime<Utc>,
+    msg: &wa::Message,
+) {
+    let secret = msg
+        .message_context_info
+        .as_option()
+        .and_then(|c| c.message_secret.as_deref());
+
+    let poll_creation = msg
+        .poll_creation_message
+        .as_option()
+        .or_else(|| msg.poll_creation_message_v2.as_option())
+        .or_else(|| msg.poll_creation_message_v3.as_option());
+    if let (Some(poll), Some(sec)) = (poll_creation, secret)
+        && sec.len() == 32
+    {
+        let question = poll.name.as_deref().unwrap_or("").to_string();
+        let options: Vec<String> = poll
+            .options
+            .iter()
+            .filter_map(|o| o.option_name.clone())
+            .collect();
+        let selectable = poll.selectable_options_count.unwrap_or(1);
+        let _ = store.upsert_poll(&StoredPoll {
+            message_id: message_id.to_string(),
+            chat_jid: chat_jid.to_string(),
+            creator_jid: sender_jid.to_string(),
+            question,
+            options,
+            message_secret: sec.to_vec(),
+            selectable_count: selectable,
+            timestamp,
+        });
+    }
+
+    if let Some(update) = msg.poll_update_message.as_option()
+        && let Some(key) = update.poll_creation_message_key.as_option()
+        && let Some(poll_id) = key.id.as_deref()
+        && let Some(vote) = update.vote.as_option()
+        && let (Some(payload), Some(iv)) = (vote.enc_payload.as_deref(), vote.enc_iv.as_deref())
+    {
+        let target_chat = key.remote_jid.as_deref().unwrap_or(chat_jid);
+        let _ = store.upsert_poll_vote(&StoredPollVote {
+            poll_message_id: poll_id.to_string(),
+            chat_jid: target_chat.to_string(),
+            voter_jid: sender_jid.to_string(),
+            enc_payload: payload.to_vec(),
+            enc_iv: iv.to_vec(),
+            timestamp,
+        });
+    }
+
+    if let (Some(ev), Some(sec)) = (msg.event_message.as_option(), secret)
+        && sec.len() == 32
+    {
+        let _ = store.upsert_event(&StoredEvent {
+            message_id: message_id.to_string(),
+            chat_jid: chat_jid.to_string(),
+            creator_jid: sender_jid.to_string(),
+            name: ev.name.as_deref().unwrap_or("").to_string(),
+            message_secret: sec.to_vec(),
+            timestamp,
+        });
     }
 }
 
@@ -1739,37 +3564,6 @@ fn clear_qr_and_print_banner(jid: Option<&str>) {
     } else {
         eprintln!("{banner}");
     }
-}
-
-fn open_pairing_window(url: &str) -> Result<(), String> {
-    use std::process::Stdio;
-    let app_arg = format!("--app={url}");
-
-    for bin in [
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-    ] {
-        if let Ok(_child) = std::process::Command::new(bin)
-            .args([app_arg.as_str(), "--window-size=380,520", "--no-first-run"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            return Ok(());
-        }
-    }
-
-    std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 fn meta_from_upload(upload: &whatsapp_rust::upload::UploadResponse) -> UploadedMediaMeta {
@@ -1942,9 +3736,136 @@ pub fn extract_message_payload(raw_msg: &wa::Message) -> ExtractedEvent {
         out.media_type = Some("poll".to_string());
         out.content = format_poll(poll);
         apply_context_info(poll.context_info.as_option(), &mut out);
+    } else if let Some(contact) = base.contact_message.as_option() {
+        out.media_type = Some("contact".to_string());
+        out.content = format_contact_card(contact);
+        apply_context_info(contact.context_info.as_option(), &mut out);
+    } else if let Some(arr) = base.contacts_array_message.as_option() {
+        out.media_type = Some("contact".to_string());
+        let names: Vec<String> = arr
+            .contacts
+            .iter()
+            .filter_map(|c| c.display_name.as_deref().map(str::trim))
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .collect();
+        let label = if !names.is_empty() {
+            names.join(", ")
+        } else {
+            arr.display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Contactos")
+                .to_string()
+        };
+        out.content = format!("[Contactos] {label}");
+        apply_context_info(arr.context_info.as_option(), &mut out);
+    } else if let Some(loc) = base.location_message.as_option() {
+        out.media_type = Some("location".to_string());
+        out.content = format_location(loc);
+        apply_context_info(loc.context_info.as_option(), &mut out);
+    } else if let Some(live) = base.live_location_message.as_option() {
+        out.media_type = Some("location".to_string());
+        let lat = live.degrees_latitude.unwrap_or(0.0);
+        let lon = live.degrees_longitude.unwrap_or(0.0);
+        let caption = live
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        out.content = match caption {
+            Some(c) => format!("[Ubicación en vivo] {c} ({lat:.6}, {lon:.6})"),
+            None => format!("[Ubicación en vivo] ({lat:.6}, {lon:.6})"),
+        };
+        apply_context_info(live.context_info.as_option(), &mut out);
+    } else if let Some(ev) = base.event_message.as_option() {
+        out.media_type = Some("event".to_string());
+        let name = ev
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Evento");
+        let desc = ev
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        out.content = match desc {
+            Some(d) => format!("[Evento] {name}: {d}"),
+            None => format!("[Evento] {name}"),
+        };
+        apply_context_info(ev.context_info.as_option(), &mut out);
     }
 
     ExtractedEvent::Message(out)
+}
+
+fn escape_vcard_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | ';' | ',' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn extract_vcard_phone(vcard: &str) -> Option<String> {
+    for line in vcard.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("TEL")
+            && let Some((_, val)) = trimmed.split_once(':')
+        {
+            let phone = val.trim();
+            if !phone.is_empty() {
+                return Some(phone.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn format_contact_card(contact: &wa::message::ContactMessage) -> String {
+    let name = contact
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Contacto");
+    let phone = contact.vcard.as_deref().and_then(extract_vcard_phone);
+    match phone {
+        Some(p) => format!("[Contacto] {name} ({p})"),
+        None => format!("[Contacto] {name}"),
+    }
+}
+
+fn format_location(loc: &wa::message::LocationMessage) -> String {
+    let lat = loc.degrees_latitude.unwrap_or(0.0);
+    let lon = loc.degrees_longitude.unwrap_or(0.0);
+    let mut parts = Vec::new();
+    if let Some(name) = loc.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(name);
+    }
+    if let Some(addr) = loc
+        .address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(addr);
+    }
+    if parts.is_empty() {
+        format!("[Ubicación] ({lat:.6}, {lon:.6})")
+    } else {
+        format!("[Ubicación] {} ({lat:.6}, {lon:.6})", parts.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -2041,5 +3962,56 @@ mod tests {
                 target_chat_jid: Some("15550002222@s.whatsapp.net".to_string()),
             }
         );
+
+        // Contact card extraction (vCard phone parsed)
+        let mut contact = wa::message::ContactMessage::default();
+        contact.display_name = Some("Jane Doe".to_string());
+        contact.vcard = Some(
+            "BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nTEL;type=CELL:+15550001234\nEND:VCARD"
+                .to_string(),
+        );
+        let mut contact_msg = wa::Message::default();
+        contact_msg.contact_message = MessageField::some(contact);
+        match extract_message_payload(&contact_msg) {
+            ExtractedEvent::Message(f) => {
+                assert_eq!(f.media_type.as_deref(), Some("contact"));
+                assert_eq!(f.content, "[Contacto] Jane Doe (+15550001234)");
+            }
+            other => panic!("expected contact message, got {other:?}"),
+        }
+
+        // Location extraction
+        let mut loc = wa::message::LocationMessage::default();
+        loc.degrees_latitude = Some(37.7749);
+        loc.degrees_longitude = Some(-122.4194);
+        loc.name = Some("Central Station".to_string());
+        loc.address = Some("123 Main St, Metropolis".to_string());
+        let mut loc_msg = wa::Message::default();
+        loc_msg.location_message = MessageField::some(loc);
+        match extract_message_payload(&loc_msg) {
+            ExtractedEvent::Message(f) => {
+                assert_eq!(f.media_type.as_deref(), Some("location"));
+                assert!(f.content.contains("Central Station"));
+                assert!(f.content.contains("37.774900"));
+            }
+            other => panic!("expected location message, got {other:?}"),
+        }
+
+        // Event extraction
+        let mut ev = wa::message::EventMessage::default();
+        ev.name = Some("Reunión semanal".to_string());
+        ev.description = Some("Revisar release v0.4.0".to_string());
+        let mut ev_msg = wa::Message::default();
+        ev_msg.event_message = MessageField::some(ev);
+        match extract_message_payload(&ev_msg) {
+            ExtractedEvent::Message(f) => {
+                assert_eq!(f.media_type.as_deref(), Some("event"));
+                assert_eq!(
+                    f.content,
+                    "[Evento] Reunión semanal: Revisar release v0.4.0"
+                );
+            }
+            other => panic!("expected event message, got {other:?}"),
+        }
     }
 }

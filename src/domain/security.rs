@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
@@ -192,7 +193,47 @@ pub fn scrub_untrusted_text(input: &str) -> String {
         .collect()
 }
 
-/// Policy enforcing read-only mode, allowlists, file-send sandboxing, scrubbing, and 2-step confirmation.
+/// Thread-safe sliding-window rate limiter protecting outbound WhatsApp writes from runaway loops.
+#[derive(Debug)]
+struct OutboundRateLimiter {
+    max_per_minute: u32,
+    timestamps: Mutex<VecDeque<Instant>>,
+}
+
+impl OutboundRateLimiter {
+    fn new(max_per_minute: u32) -> Self {
+        Self {
+            max_per_minute,
+            timestamps: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn check_and_record(&self) -> AppResult<()> {
+        let now = Instant::now();
+        let window = StdDuration::from_secs(60);
+        let mut q = self
+            .timestamps
+            .lock()
+            .expect("outbound rate limiter lock poisoned");
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= self.max_per_minute as usize {
+            return Err(AppError::Validation(format!(
+                "outbound rate limit exceeded: max {} sends per minute (anti-ban protection)",
+                self.max_per_minute
+            )));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+}
+
+/// Policy enforcing read-only mode, allowlists, file-send sandboxing, rate limiting, scrubbing, and 2-step confirmation.
 #[derive(Debug, Clone)]
 pub struct SecurityPolicy {
     pub read_only: bool,
@@ -202,6 +243,8 @@ pub struct SecurityPolicy {
     pub store_dir: Option<PathBuf>,
     pub confirm_send: bool,
     pub scrub_inbound: bool,
+    pub max_sends_per_minute: Option<u32>,
+    rate_limiter: Option<Arc<OutboundRateLimiter>>,
 }
 
 impl Default for SecurityPolicy {
@@ -214,6 +257,8 @@ impl Default for SecurityPolicy {
             store_dir: None,
             confirm_send: false,
             scrub_inbound: true,
+            max_sends_per_minute: None,
+            rate_limiter: None,
         }
     }
 }
@@ -279,6 +324,29 @@ impl SecurityPolicy {
     pub fn with_scrub_inbound(mut self, scrub_inbound: bool) -> Self {
         self.scrub_inbound = scrub_inbound;
         self
+    }
+
+    /// Configures a sliding-window per-minute outbound send cap (`Some(0)` or `None` disables it).
+    pub fn with_max_sends_per_minute(mut self, max_per_minute: Option<u32>) -> Self {
+        match max_per_minute.filter(|&n| n > 0) {
+            Some(limit) => {
+                self.max_sends_per_minute = Some(limit);
+                self.rate_limiter = Some(Arc::new(OutboundRateLimiter::new(limit)));
+            }
+            None => {
+                self.max_sends_per_minute = None;
+                self.rate_limiter = None;
+            }
+        }
+        self
+    }
+
+    /// Enforces the configured anti-ban outbound send rate limit when enabled.
+    pub fn check_outbound_rate_limit(&self) -> AppResult<()> {
+        if let Some(ref limiter) = self.rate_limiter {
+            limiter.check_and_record()?;
+        }
+        Ok(())
     }
 
     /// Checks whether reading a chat JID is permitted when `allowed_chats` is set.
@@ -510,6 +578,28 @@ pub enum PendingSendAction {
         chat_jid: String,
         message_id: String,
         admin_sender_jid: Option<String>,
+    },
+    ClearChat {
+        chat_jid: String,
+        delete_starred: bool,
+        delete_media: bool,
+    },
+    DeleteChat {
+        chat_jid: String,
+        delete_media: bool,
+    },
+    SendLocation {
+        recipient: String,
+        latitude: f64,
+        longitude: f64,
+        name: Option<String>,
+        address: Option<String>,
+    },
+    SendContact {
+        recipient: String,
+        display_name: String,
+        phone_number: String,
+        organization: Option<String>,
     },
 }
 

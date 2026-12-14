@@ -540,3 +540,305 @@ fn bidirectional_lid_equivalence_purges_deleted_fts_and_resolves_edits_and_looku
         "m-pn-2"
     );
 }
+
+#[test]
+fn chat_state_unread_archived_pinned_starred_and_locked_invisibility() {
+    use whatsapp_mcp_rs::domain::models::ChatListQuery;
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("state.db")).unwrap();
+
+    let alice_pn = "15551110001@s.whatsapp.net";
+    let bob_pn = "15551110002@s.whatsapp.net";
+    let secret_pn = "15551110003@s.whatsapp.net";
+    let secret_lid = "9990000000001@lid";
+    store.upsert_lid_mapping(secret_lid, secret_pn).unwrap();
+
+    // Live inbound messages increment unread_count once per unique message ID
+    let m1 = sample_msg("a1", alice_pn, alice_pn, "Hola Alice 1", 10, false);
+    let m2 = sample_msg("a2", alice_pn, alice_pn, "Hola Alice 2", 20, false);
+    store.upsert_live_message(&m1).unwrap();
+    store.upsert_live_message(&m1).unwrap(); // duplicate must not double-count
+    store.upsert_live_message(&m2).unwrap();
+
+    let alice = store.get_chat(alice_pn, true).unwrap().unwrap();
+    assert_eq!(alice.unread_count, 2);
+    assert!(!alice.marked_as_unread);
+
+    // Self reply clears unread_count
+    let m3 = sample_msg("a3", alice_pn, alice_pn, "Respuesta mía", 30, true);
+    store.upsert_live_message(&m3).unwrap();
+    let alice_after = store.get_chat(alice_pn, true).unwrap().unwrap();
+    assert_eq!(alice_after.unread_count, 0);
+
+    // Bob has unread + archived + pinned + starred message
+    let b1 = sample_msg("b1", bob_pn, bob_pn, "Mensaje importante Bob", 15, false);
+    store.upsert_live_message(&b1).unwrap();
+    store.set_chat_archived(bob_pn, true).unwrap();
+    store.set_chat_pinned(bob_pn, true).unwrap();
+    store.set_message_starred(bob_pn, "b1", true).unwrap();
+
+    let unread_chats = store
+        .list_chats_query(&ChatListQuery {
+            unread_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unread_chats.len(), 1);
+    assert_eq!(unread_chats[0].jid, bob_pn);
+    assert!(unread_chats[0].is_archived);
+    assert!(unread_chats[0].is_pinned);
+
+    let non_archived = store
+        .list_chats_query(&ChatListQuery {
+            include_archived: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(non_archived.len(), 1);
+    assert_eq!(non_archived[0].jid, alice_pn);
+
+    let starred = store
+        .list_messages(&MessageQuery {
+            starred_only: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(starred.len(), 1);
+    assert_eq!(starred[0].id, "b1");
+    assert!(starred[0].is_starred);
+
+    // Locked chat stored under @lid must be 100% invisible across ALL sibling read paths
+    let s1 = sample_msg(
+        "s1",
+        secret_lid,
+        secret_lid,
+        "Secreto ultraconfidencial",
+        50,
+        false,
+    );
+    store.upsert_live_message(&s1).unwrap();
+    store
+        .upsert_contact(whatsapp_mcp_rs::storage::sqlite::UpsertContact {
+            jid: secret_pn,
+            phone: "15551110003",
+            push_name: Some("Contacto Oculto"),
+            full_name: Some("Contacto Oculto"),
+        })
+        .unwrap();
+    store.set_chat_locked(secret_pn, true).unwrap();
+    assert!(store.is_chat_locked(secret_lid).unwrap());
+    assert!(store.is_chat_locked(secret_pn).unwrap());
+
+    // 1) list_chats excludes locked chat
+    let visible_chats = store.list_chats_query(&ChatListQuery::default()).unwrap();
+    assert!(
+        visible_chats
+            .iter()
+            .all(|c| c.jid != secret_lid && c.jid != secret_pn)
+    );
+    // 2) get_chat returns None for both LID and PN
+    assert!(store.get_chat(secret_lid, true).unwrap().is_none());
+    assert!(store.get_chat(secret_pn, true).unwrap().is_none());
+    // 3) get_direct_chat_by_contact returns None
+    assert!(
+        store
+            .get_direct_chat_by_contact("15551110003")
+            .unwrap()
+            .is_none()
+    );
+    // 4) get_contact_chats returns empty
+    assert!(
+        store
+            .get_contact_chats(secret_pn, 20, 0)
+            .unwrap()
+            .is_empty()
+    );
+    // 5) list_messages & FTS5 search return empty
+    let leaked_msgs = store
+        .list_messages(&MessageQuery {
+            query: Some("ultraconfidencial".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(leaked_msgs.is_empty());
+    // 6) get_last_interaction returns None
+    assert!(store.get_last_interaction(secret_pn).unwrap().is_none());
+    // 7) get_message_context returns NotFound
+    assert!(store.get_message_context("s1", 2, 2).is_err());
+    // 8) search_contacts hides locked contact
+    assert!(store.search_contacts("Oculto").unwrap().is_empty());
+
+    // When unlocked (include_locked / locked_only), locked chat and message are visible
+    let locked_chats = store
+        .list_chats_query(&ChatListQuery {
+            include_locked: true,
+            locked_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(locked_chats.len(), 1);
+    assert!(locked_chats[0].is_locked);
+    assert_eq!(locked_chats[0].unread_count, 1);
+
+    let unlocked_msgs = store
+        .list_messages(&MessageQuery {
+            query: Some("ultraconfidencial".to_string()),
+            include_locked: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unlocked_msgs.len(), 1);
+    assert_eq!(unlocked_msgs[0].id, "s1");
+}
+
+#[test]
+fn persists_calls_statuses_polls_and_events_with_lock_filtering() {
+    use whatsapp_mcp_rs::domain::models::CallRecord;
+    use whatsapp_mcp_rs::storage::sqlite::{StoredEvent, StoredPoll, StoredPollVote};
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("extended.db")).unwrap();
+
+    let visible_jid = "15552220001@s.whatsapp.net";
+    let locked_jid = "15552220002@s.whatsapp.net";
+    store.set_chat_locked(locked_jid, true).unwrap();
+
+    // Calls: missed + incoming, locked caller hidden unless unlocked
+    store
+        .upsert_call(&CallRecord {
+            call_id: "c1".to_string(),
+            caller_jid: visible_jid.to_string(),
+            caller_name: Some("Ana".to_string()),
+            group_jid: None,
+            is_video: false,
+            is_group: false,
+            status: "missed".to_string(),
+            timestamp: Utc::now(),
+        })
+        .unwrap();
+    store
+        .upsert_call(&CallRecord {
+            call_id: "c2".to_string(),
+            caller_jid: locked_jid.to_string(),
+            caller_name: Some("Secreto".to_string()),
+            group_jid: None,
+            is_video: true,
+            is_group: false,
+            status: "missed".to_string(),
+            timestamp: Utc::now(),
+        })
+        .unwrap();
+
+    let calls_locked = store.list_calls(10, 0, true, false).unwrap();
+    assert_eq!(calls_locked.len(), 1);
+    assert_eq!(calls_locked[0].call_id, "c1");
+    let calls_unlocked = store.list_calls(10, 0, true, true).unwrap();
+    assert_eq!(calls_unlocked.len(), 2);
+
+    // Statuses filtered from status@broadcast with locked-sender invisibility
+    store
+        .upsert_message(&sample_msg(
+            "st1",
+            "status@broadcast",
+            visible_jid,
+            "Buen domingo!",
+            100,
+            false,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg(
+            "st2",
+            "status@broadcast",
+            locked_jid,
+            "Estado oculto",
+            101,
+            false,
+        ))
+        .unwrap();
+    let statuses_locked = store.list_statuses(None, None, 10, 0, false).unwrap();
+    assert_eq!(statuses_locked.len(), 1);
+    assert_eq!(statuses_locked[0].id, "st1");
+    let statuses_unlocked = store.list_statuses(None, None, 10, 0, true).unwrap();
+    assert_eq!(statuses_unlocked.len(), 2);
+
+    // Polls, poll votes, and events round-trip
+    store
+        .upsert_poll(&StoredPoll {
+            message_id: "poll-1".to_string(),
+            chat_jid: visible_jid.to_string(),
+            creator_jid: visible_jid.to_string(),
+            question: "Pizza o sushi?".to_string(),
+            options: vec!["Pizza".to_string(), "Sushi".to_string()],
+            message_secret: vec![7u8; 32],
+            selectable_count: 1,
+            timestamp: Utc::now(),
+        })
+        .unwrap();
+    store
+        .upsert_poll_vote(&StoredPollVote {
+            poll_message_id: "poll-1".to_string(),
+            chat_jid: visible_jid.to_string(),
+            voter_jid: visible_jid.to_string(),
+            enc_payload: vec![1, 2, 3],
+            enc_iv: vec![4, 5, 6],
+            timestamp: Utc::now(),
+        })
+        .unwrap();
+    let poll = store.get_poll(visible_jid, "poll-1").unwrap().unwrap();
+    assert_eq!(poll.options.len(), 2);
+    assert_eq!(
+        store.list_poll_votes(visible_jid, "poll-1").unwrap().len(),
+        1
+    );
+
+    store
+        .upsert_event(&StoredEvent {
+            message_id: "ev-1".to_string(),
+            chat_jid: visible_jid.to_string(),
+            creator_jid: visible_jid.to_string(),
+            name: "Asado".to_string(),
+            message_secret: vec![9u8; 32],
+            timestamp: Utc::now(),
+        })
+        .unwrap();
+    let ev = store.get_event(visible_jid, "ev-1").unwrap().unwrap();
+    assert_eq!(ev.name, "Asado");
+}
+
+#[test]
+fn live_outbound_message_clears_unread_across_lid_and_pn_aliases() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("alias_unread.db")).unwrap();
+
+    let lid = "10000000000999@lid";
+    let pn = "15559990001@s.whatsapp.net";
+    store.upsert_lid_mapping(lid, pn).unwrap();
+
+    // Seed both chat rows so alias sync is exercised across LID and PN rows
+    store
+        .upsert_live_message(&sample_msg("in-1", lid, lid, "Hola desde LID", 10, false))
+        .unwrap();
+    store
+        .upsert_live_message(&sample_msg("in-2", pn, pn, "Segundo mensaje", 11, false))
+        .unwrap();
+
+    let before_lid = store.get_chat(lid, false).unwrap().unwrap();
+    assert_eq!(before_lid.unread_count, 2);
+
+    // Outbound self message on PN clears unread across BOTH PN and LID rows
+    store
+        .upsert_live_message(&sample_msg("out-1", pn, "me", "Respondido", 12, true))
+        .unwrap();
+
+    let after_lid = store.get_chat(lid, false).unwrap().unwrap();
+    let after_pn = store.get_chat(pn, false).unwrap().unwrap();
+    assert_eq!(after_lid.unread_count, 0);
+    assert!(!after_lid.marked_as_unread);
+    assert_eq!(after_pn.unread_count, 0);
+    assert!(!after_pn.marked_as_unread);
+}

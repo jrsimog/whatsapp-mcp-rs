@@ -78,6 +78,73 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+/// Maps a MIME type (with media-type fallback) to a standard file extension without leading dot.
+pub fn extension_for_mime(mime: Option<&str>, media_type: &str) -> &'static str {
+    let normalized = mime
+        .map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match normalized.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/heic" => "heic",
+        "image/avif" => "avif",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/aac" | "audio/x-m4a" => "m4a",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/3gpp" => "3gp",
+        "application/pdf" => "pdf",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        "application/zip" => "zip",
+        _ => match media_type {
+            "image" => "jpg",
+            "audio" => "ogg",
+            "video" => "mp4",
+            "sticker" => "webp",
+            _ => "bin",
+        },
+    }
+}
+
+/// Resolves a safe download filename guaranteed to carry an appropriate extension.
+pub fn download_filename(
+    stored_filename: Option<&str>,
+    mime: Option<&str>,
+    media_type: &str,
+) -> String {
+    let ext = extension_for_mime(mime, media_type);
+    match stored_filename.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let safe = sanitize_filename(raw);
+            if Path::new(&safe).extension().is_some() {
+                safe
+            } else {
+                format!("{safe}.{ext}")
+            }
+        }
+        None => {
+            let base = match media_type {
+                "image" | "audio" | "video" | "sticker" | "document" => media_type,
+                _ => "attachment",
+            };
+            format!("{base}.{ext}")
+        }
+    }
+}
+
 /// Detects media category and canonical MIME type from extension with magic-byte fallback.
 pub fn detect_media(path: &Path, header_bytes: &[u8]) -> MediaInfo {
     let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -253,6 +320,30 @@ mod tests {
             media_key_timestamp: 1_700_000_000,
             streaming_sidecar: Some(vec![9; 16]),
         }
+    }
+
+    #[test]
+    fn download_filename_preserves_or_derives_mime_extensions() {
+        assert_eq!(
+            download_filename(None, Some("image/jpeg"), "image"),
+            "image.jpg"
+        );
+        assert_eq!(
+            download_filename(None, Some("audio/ogg; codecs=opus"), "audio"),
+            "audio.ogg"
+        );
+        assert_eq!(
+            download_filename(None, Some("image/webp"), "sticker"),
+            "sticker.webp"
+        );
+        assert_eq!(
+            download_filename(Some("informe"), Some("application/pdf"), "document"),
+            "informe.pdf"
+        );
+        assert_eq!(
+            download_filename(Some("../../secret/report.xlsx"), None, "document"),
+            "report.xlsx"
+        );
     }
 
     #[test]

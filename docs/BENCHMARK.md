@@ -6,11 +6,11 @@ Reproducible engineering benchmark of `whatsapp-mcp-rs v0.3.0` measured against 
 
 | Component | Specification |
 | :--- | :--- |
-| Operating System | Linux `7.0.0-44-generic x86_64` |
-| Processor | Intel Core Ultra 7 255U (14 logical CPUs) |
-| Toolchain | `rustc 1.96.0 (ac68faa20 2026-05-25)` |
+| Operating System | Linux `x86_64` |
+| Processor | 14-thread `x86_64` laptop CPU |
+| Toolchain | `rustc 1.96.0` |
 | Cargo Release Profile | `opt-level = 3` (default), `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"` |
-| Service Supervision | `systemd --user` (`whatsapp-bridge.service`) |
+| Service Supervision | `systemd --user` (`whatsapp-mcp-rs.service`) |
 
 ## 2. Corpus Profile
 
@@ -35,7 +35,7 @@ All read benchmarks ran against an active encrypted/synced local SQLite store (`
    - **`Private_Dirty`:** Unshared anonymous heap and stack memory owned exclusively by the process. This represents the true incremental RAM cost per running process.
    - **`PSS` (Proportional Set Size):** Private memory plus a proportional share of shared clean file pages (binary text and SQLite mmap pages).
    - **`RSS` (Resident Set Size):** Total resident pages mapped into the process, including read-only executable and SQLite file caches shared with the OS page cache.
-   - **`systemd MemoryCurrent` / `MemoryPeak`:** Kernel cgroup memory accounting for `whatsapp-bridge.service`.
+   - **`systemd MemoryCurrent` / `MemoryPeak`:** Kernel cgroup memory accounting for `whatsapp-mcp-rs.service`.
 2. **End-to-End JSON-RPC Wall-Clock Latency:** Measured from stdin JSON-RPC request write to complete stdout line read on `whatsapp-mcp-rs mcp --store-dir ...` (auto-discovering `store/.api_url` with zero explicit URL argument).
 3. **Internal Telemetry (`tool_usage`):** Simultaneously recorded in SQLite by `WhatsAppMcpServer` (`latency_ms`, `response_bytes`, `est_tokens = bytes / 4`, `success`) and surfaced via `whatsapp-mcp-rs stats`.
 
@@ -77,10 +77,10 @@ Measured live over 55,789 messages (`stdio` client round-trip, `include_context=
 | `list_chats` (`limit=50, sort_by=last_active`) | 3.09 ms / 13.2 KB | **4.29 ms** | **10,828 B** | ~2,707 |
 | `list_messages` (global recent 20) | 20.56 ms / 26.7 KB | **4.55 ms** | **5,329 B** | ~1,332 |
 | `get_usage_stats` (`window_hours=24`) | N/A | **4.75 ms** | **958 B** | ~239 |
-| `search_contacts` (`query="Nat"`) | 3.58 ms / 2.2 KB | **8.88 ms** | **1,762 B** | ~440 |
-| `list_messages` FTS5 (`query="receta", limit=20`) | 16.87 ms / 40.9 KB | **15.39 ms** | **7,168 B** | ~1,792 |
-| `list_messages` FTS5 (`query="tramite", limit=20`) | 17.64 ms / 42.1 KB | **25.49 ms** | **10,860 B** | ~2,715 |
-| `list_messages` FTS5 (`query="consulado", limit=20`) | 31.59 ms / 41.6 KB | **38.34 ms** | **11,168 B** | ~2,792 |
+| `search_contacts` (`query="Alex"`) | 3.58 ms / 2.2 KB | **8.88 ms** | **1,762 B** | ~440 |
+| `list_messages` FTS5 (`query="invoice", limit=20`) | 16.87 ms / 40.9 KB | **15.39 ms** | **7,168 B** | ~1,792 |
+| `list_messages` FTS5 (`query="meeting", limit=20`) | 17.64 ms / 42.1 KB | **25.49 ms** | **10,860 B** | ~2,715 |
+| `list_messages` FTS5 (`query="project", limit=20`) | 31.59 ms / 41.6 KB | **38.34 ms** | **11,168 B** | ~2,792 |
 
 ### Key Optimization Outcomes
 
@@ -106,7 +106,7 @@ Sample JSON summary and Linux `/proc/<pid>/smaps_rollup` inspection:
 
 ```bash
 whatsapp-mcp-rs stats --store-dir ~/.config/whatsapp-mcp-rs/store --json
-cat /proc/$(systemctl --user show whatsapp-bridge.service -p MainPID --value)/smaps_rollup
+cat /proc/$(systemctl --user show whatsapp-mcp-rs.service -p MainPID --value)/smaps_rollup
 ```
 
 ## 8. Known Engineering Trade-Offs and Limits

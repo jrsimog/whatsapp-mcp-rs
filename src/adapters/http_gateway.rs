@@ -7,7 +7,11 @@ use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Serialize;
 use tracing::debug;
 
-use crate::domain::models::{ActionResult, DownloadResult, GroupInfo, HealthResponse, SendResult};
+use crate::domain::models::{
+    ActionResult, BlockedContactInfo, BusinessPayload, DownloadResult, GroupDetails, GroupInfo,
+    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary, PollResults,
+    ProfilePictureInfo, SendResult,
+};
 use crate::domain::security::{
     INTERNAL_AUDITED_HEADER, load_existing_api_token, read_active_api_url,
 };
@@ -317,6 +321,22 @@ impl HttpWhatsAppGateway {
     }
 }
 
+#[derive(Serialize)]
+struct RequestUnlockBody {
+    ttl_seconds: u64,
+    wait_seconds: u64,
+    open_browser: bool,
+}
+
+#[derive(Serialize)]
+struct VerifyUnlockBody<'a> {
+    code: &'a str,
+    ttl_seconds: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct EmptyBody {}
+
 #[async_trait]
 impl WhatsAppGateway for HttpWhatsAppGateway {
     async fn health(&self) -> AppResult<HealthResponse> {
@@ -514,6 +534,512 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
 
     async fn list_groups(&self) -> AppResult<Vec<GroupInfo>> {
         self.get_json("/api/groups").await
+    }
+
+    async fn locked_chats_status(&self) -> AppResult<LockedChatsStatus> {
+        self.get_json("/api/locked/status").await
+    }
+
+    async fn request_locked_chats_unlock(
+        &self,
+        ttl_secs: u64,
+        wait_seconds: u64,
+        open_browser: bool,
+    ) -> AppResult<LockedChatsStatus> {
+        self.post_json(
+            "/api/locked/request-unlock",
+            &RequestUnlockBody {
+                ttl_seconds: ttl_secs,
+                wait_seconds,
+                open_browser,
+            },
+        )
+        .await
+    }
+
+    async fn lock_chats_session(&self) -> AppResult<ActionResult> {
+        self.post_json("/api/locked/lock", &EmptyBody {}).await
+    }
+
+    async fn archive_chat(&self, chat_jid: &str, archived: bool) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/chat/archive",
+            &serde_json::json!({ "chat_jid": chat_jid, "archived": archived }),
+        )
+        .await
+    }
+
+    async fn pin_chat(&self, chat_jid: &str, pinned: bool) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/chat/pin",
+            &serde_json::json!({ "chat_jid": chat_jid, "pinned": pinned }),
+        )
+        .await
+    }
+
+    async fn mute_chat(
+        &self,
+        chat_jid: &str,
+        muted: bool,
+        duration_seconds: Option<u64>,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/chat/mute",
+            &serde_json::json!({ "chat_jid": chat_jid, "muted": muted, "duration_seconds": duration_seconds }),
+        )
+        .await
+    }
+
+    async fn lock_chat(&self, chat_jid: &str, locked: bool) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/chat/lock",
+            &serde_json::json!({ "chat_jid": chat_jid, "locked": locked }),
+        )
+        .await
+    }
+
+    async fn star_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        from_me: bool,
+        sender_jid: Option<&str>,
+        starred: bool,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/message/star",
+            &serde_json::json!({
+                "chat_jid": chat_jid,
+                "message_id": message_id,
+                "from_me": from_me,
+                "sender_jid": sender_jid,
+                "starred": starred
+            }),
+        )
+        .await
+    }
+
+    async fn mark_chat_as_read(&self, chat_jid: &str, read: bool) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/chat/mark-read",
+            &serde_json::json!({ "chat_jid": chat_jid, "read": read }),
+        )
+        .await
+    }
+
+    async fn delete_message_for_me(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        from_me: bool,
+        sender_jid: Option<&str>,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/message/delete-for-me",
+            &serde_json::json!({
+                "chat_jid": chat_jid,
+                "message_id": message_id,
+                "from_me": from_me,
+                "sender_jid": sender_jid
+            }),
+        )
+        .await
+    }
+
+    async fn clear_chat(
+        &self,
+        chat_jid: &str,
+        delete_starred: bool,
+        delete_media: bool,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/chat/clear",
+            &serde_json::json!({
+                "chat_jid": chat_jid,
+                "delete_starred": delete_starred,
+                "delete_media": delete_media
+            }),
+        )
+        .await
+    }
+
+    async fn delete_chat(&self, chat_jid: &str, delete_media: bool) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/chat/delete",
+            &serde_json::json!({ "chat_jid": chat_jid, "delete_media": delete_media }),
+        )
+        .await
+    }
+
+    async fn post_status_text(
+        &self,
+        text: &str,
+        background_argb: Option<u32>,
+        recipients: &[String],
+    ) -> AppResult<SendResult> {
+        self.post_json(
+            "/api/status/text",
+            &serde_json::json!({
+                "text": text,
+                "background_argb": background_argb,
+                "recipients": recipients
+            }),
+        )
+        .await
+    }
+
+    async fn post_status_media(
+        &self,
+        media_path: &str,
+        caption: Option<&str>,
+        recipients: &[String],
+    ) -> AppResult<SendResult> {
+        self.post_json(
+            "/api/status/media",
+            &serde_json::json!({
+                "media_path": media_path,
+                "caption": caption,
+                "recipients": recipients
+            }),
+        )
+        .await
+    }
+
+    async fn revoke_status(
+        &self,
+        message_id: &str,
+        recipients: &[String],
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/status/revoke",
+            &serde_json::json!({ "message_id": message_id, "recipients": recipients }),
+        )
+        .await
+    }
+
+    async fn vote_poll(
+        &self,
+        chat_jid: &str,
+        poll_message_id: &str,
+        selected_options: &[String],
+    ) -> AppResult<SendResult> {
+        self.post_json(
+            "/api/poll/vote",
+            &serde_json::json!({
+                "chat_jid": chat_jid,
+                "poll_message_id": poll_message_id,
+                "selected_options": selected_options
+            }),
+        )
+        .await
+    }
+
+    async fn get_poll_results(
+        &self,
+        chat_jid: &str,
+        poll_message_id: &str,
+    ) -> AppResult<PollResults> {
+        self.post_json(
+            "/api/poll/results",
+            &serde_json::json!({ "chat_jid": chat_jid, "poll_message_id": poll_message_id }),
+        )
+        .await
+    }
+
+    async fn create_event(
+        &self,
+        chat_jid: &str,
+        name: &str,
+        description: Option<&str>,
+        start_time: Option<i64>,
+        end_time: Option<i64>,
+        join_link: Option<&str>,
+        extra_guests_allowed: Option<bool>,
+    ) -> AppResult<SendResult> {
+        self.post_json(
+            "/api/event/create",
+            &serde_json::json!({
+                "chat_jid": chat_jid,
+                "name": name,
+                "description": description,
+                "start_time": start_time,
+                "end_time": end_time,
+                "join_link": join_link,
+                "extra_guests_allowed": extra_guests_allowed
+            }),
+        )
+        .await
+    }
+
+    async fn respond_event(
+        &self,
+        chat_jid: &str,
+        event_message_id: &str,
+        response: &str,
+        extra_guest_count: Option<i32>,
+    ) -> AppResult<SendResult> {
+        self.post_json(
+            "/api/event/respond",
+            &serde_json::json!({
+                "chat_jid": chat_jid,
+                "event_message_id": event_message_id,
+                "response": response,
+                "extra_guest_count": extra_guest_count
+            }),
+        )
+        .await
+    }
+
+    async fn get_group_info(&self, group_jid: &str) -> AppResult<GroupDetails> {
+        self.post_json(
+            "/api/group/info",
+            &serde_json::json!({ "group_jid": group_jid }),
+        )
+        .await
+    }
+
+    async fn create_group(
+        &self,
+        subject: &str,
+        participants: &[String],
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/group/create",
+            &serde_json::json!({ "subject": subject, "participants": participants }),
+        )
+        .await
+    }
+
+    async fn update_group_subject(
+        &self,
+        group_jid: &str,
+        subject: &str,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/group/subject",
+            &serde_json::json!({ "group_jid": group_jid, "subject": subject }),
+        )
+        .await
+    }
+
+    async fn update_group_description(
+        &self,
+        group_jid: &str,
+        description: Option<&str>,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/group/description",
+            &serde_json::json!({ "group_jid": group_jid, "description": description }),
+        )
+        .await
+    }
+
+    async fn manage_group_participants(
+        &self,
+        group_jid: &str,
+        action: &str,
+        participants: &[String],
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/group/participants",
+            &serde_json::json!({
+                "group_jid": group_jid,
+                "action": action,
+                "participants": participants
+            }),
+        )
+        .await
+    }
+
+    async fn get_group_invite_link(&self, group_jid: &str, reset: bool) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/group/invite-link",
+            &serde_json::json!({ "group_jid": group_jid, "reset": reset }),
+        )
+        .await
+    }
+
+    async fn get_group_membership_requests(
+        &self,
+        group_jid: &str,
+    ) -> AppResult<Vec<GroupMembershipRequestInfo>> {
+        self.post_json(
+            "/api/group/requests",
+            &serde_json::json!({ "group_jid": group_jid }),
+        )
+        .await
+    }
+
+    async fn leave_group(&self, group_jid: &str) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/group/leave",
+            &serde_json::json!({ "group_jid": group_jid }),
+        )
+        .await
+    }
+
+    async fn save_contact(
+        &self,
+        jid: &str,
+        full_name: Option<&str>,
+        first_name: Option<&str>,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/contact/save",
+            &serde_json::json!({ "jid": jid, "full_name": full_name, "first_name": first_name }),
+        )
+        .await
+    }
+
+    async fn remove_contact(&self, jid: &str) -> AppResult<ActionResult> {
+        self.post_json("/api/contact/remove", &serde_json::json!({ "jid": jid }))
+            .await
+    }
+
+    async fn list_blocked_contacts(&self) -> AppResult<Vec<BlockedContactInfo>> {
+        self.get_json("/api/contacts/blocked").await
+    }
+
+    async fn set_contact_blocked(&self, jid: &str, blocked: bool) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/contact/block",
+            &serde_json::json!({ "jid": jid, "blocked": blocked }),
+        )
+        .await
+    }
+
+    async fn get_profile_picture(
+        &self,
+        jid: &str,
+        full_resolution: bool,
+    ) -> AppResult<ProfilePictureInfo> {
+        self.post_json(
+            "/api/profile/picture",
+            &serde_json::json!({ "jid": jid, "full_resolution": full_resolution }),
+        )
+        .await
+    }
+
+    async fn update_profile(
+        &self,
+        push_name: Option<&str>,
+        status_text: Option<&str>,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/profile/update",
+            &serde_json::json!({ "push_name": push_name, "status_text": status_text }),
+        )
+        .await
+    }
+
+    async fn list_newsletters(&self) -> AppResult<Vec<NewsletterSummary>> {
+        self.get_json("/api/newsletters").await
+    }
+
+    async fn manage_newsletter(
+        &self,
+        newsletter_jid: &str,
+        action: &str,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/newsletter/manage",
+            &serde_json::json!({ "newsletter_jid": newsletter_jid, "action": action }),
+        )
+        .await
+    }
+
+    async fn get_business_catalog(
+        &self,
+        jid: &str,
+        limit: u32,
+        after: Option<&str>,
+    ) -> AppResult<BusinessPayload> {
+        self.post_json(
+            "/api/business/catalog",
+            &serde_json::json!({ "jid": jid, "limit": limit, "after": after }),
+        )
+        .await
+    }
+
+    async fn get_business_collections(
+        &self,
+        jid: &str,
+        limit: u32,
+        after: Option<&str>,
+    ) -> AppResult<BusinessPayload> {
+        self.post_json(
+            "/api/business/collections",
+            &serde_json::json!({ "jid": jid, "limit": limit, "after": after }),
+        )
+        .await
+    }
+
+    async fn get_business_order(
+        &self,
+        jid: &str,
+        order_id: &str,
+        token: &str,
+    ) -> AppResult<BusinessPayload> {
+        self.post_json(
+            "/api/business/order",
+            &serde_json::json!({ "jid": jid, "order_id": order_id, "token": token }),
+        )
+        .await
+    }
+
+    async fn send_location(
+        &self,
+        recipient: &str,
+        latitude: f64,
+        longitude: f64,
+        name: Option<&str>,
+        address: Option<&str>,
+    ) -> AppResult<SendResult> {
+        self.post_json(
+            "/api/send-location",
+            &serde_json::json!({
+                "recipient": recipient,
+                "latitude": latitude,
+                "longitude": longitude,
+                "name": name,
+                "address": address,
+            }),
+        )
+        .await
+    }
+
+    async fn send_contact(
+        &self,
+        recipient: &str,
+        display_name: &str,
+        phone_number: &str,
+        organization: Option<&str>,
+    ) -> AppResult<SendResult> {
+        self.post_json(
+            "/api/send-contact",
+            &serde_json::json!({
+                "recipient": recipient,
+                "display_name": display_name,
+                "phone_number": phone_number,
+                "organization": organization,
+            }),
+        )
+        .await
+    }
+}
+
+impl HttpWhatsAppGateway {
+    /// Verifies a secret code directly against the running daemon (used by CLI `unlock`).
+    pub async fn verify_locked_chats_code(
+        &self,
+        code: &str,
+        ttl_seconds: Option<u64>,
+    ) -> AppResult<LockedChatsStatus> {
+        self.post_json(
+            "/api/locked/verify",
+            &VerifyUnlockBody { code, ttl_seconds },
+        )
+        .await
     }
 }
 
