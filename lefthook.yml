@@ -1,0 +1,9 @@
+pre-commit:
+  parallel: true
+  commands:
+    kingfisher-staged:
+      run: kingfisher scan . --staged --no-validate --no-update-check
+
+    ast-grep-staged:
+      glob: "*.rs"
+      run: ast-grep scan --config sgconfig.yml --error {staged_files}

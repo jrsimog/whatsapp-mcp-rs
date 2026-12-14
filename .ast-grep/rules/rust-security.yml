@@ -1,0 +1,33 @@
+id: rust-tls-invalid-certs
+language: rust
+severity: error
+message: "Prohibido desactivar validación de certificados TLS (danger_accept_invalid_certs(true))."
+rule:
+  pattern: $CLIENT.danger_accept_invalid_certs(true)
+---
+id: rust-tls-invalid-hostnames
+language: rust
+severity: error
+message: "Prohibido desactivar validación de hostnames TLS (danger_accept_invalid_hostnames(true))."
+rule:
+  pattern: $CLIENT.danger_accept_invalid_hostnames(true)
+---
+id: rust-shell-exec-sh
+language: rust
+severity: warning
+message: "Revisa posible inyección de comandos al invocar shell interactivo (sh/bash)."
+rule:
+  any:
+    - pattern: Command::new("sh")
+    - pattern: Command::new("bash")
+    - pattern: std::process::Command::new("sh")
+    - pattern: std::process::Command::new("bash")
+---
+id: rust-weak-hash-md5
+language: rust
+severity: warning
+message: "Evita MD5 para usos criptográficos o de integridad de seguridad."
+rule:
+  any:
+    - pattern: md5::compute($ARG)
+    - pattern: Md5::new()
