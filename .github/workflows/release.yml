@@ -28,7 +28,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             deb_arch: arm64
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
             deb_arch: ""
