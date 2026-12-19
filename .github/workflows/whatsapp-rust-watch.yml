@@ -1,0 +1,51 @@
+name: Upstream whatsapp-rust Watch
+
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    name: Check oxidezap/whatsapp-rust Releases
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Compare pinned whatsapp-rust with crates.io latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PINNED=$(awk '/name = "whatsapp-rust"/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          LATEST=$(curl -fsSL -H "User-Agent: whatsapp-mcp-rs-upstream-watch" \
+            "https://crates.io/api/v1/crates/whatsapp-rust" | jq -r '.crate.max_stable_version')
+          echo "Pinned whatsapp-rust: ${PINNED}"
+          echo "Latest crates.io whatsapp-rust: ${LATEST}"
+
+          if [ -z "${LATEST}" ] || [ "${LATEST}" = "null" ] || [ "${PINNED}" = "${LATEST}" ]; then
+            echo "Already up to date."
+            exit 0
+          fi
+
+          TITLE="Upstream update: whatsapp-rust ${PINNED} -> ${LATEST}"
+          EXISTING=$(gh issue list --state open --search "${TITLE}" --json number --jq 'length')
+          if [ "${EXISTING}" -gt 0 ]; then
+            echo "Tracking issue already open."
+            exit 0
+          fi
+
+          gh issue create \
+            --title "${TITLE}" \
+            --label "dependencies" \
+            --body "Automated weekly protocol drift check detected a newer \`whatsapp-rust\` release on crates.io:
+
+- Pinned in \`Cargo.lock\`: \`${PINNED}\`
+- Latest stable on crates.io: \`${LATEST}\`
+- Upstream releases: https://github.com/oxidezap/whatsapp-rust/releases
+
+Run \`cargo update -p whatsapp-rust && cargo test\` to validate compatibility and protocol security fixes."

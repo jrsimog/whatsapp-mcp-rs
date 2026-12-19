@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -36,7 +38,11 @@ impl WhatsAppGateway for MockGateway {
             protocol: HealthSnapshot {
                 status: ConnectionStatus::Connected,
                 connected_jid: Some("15550001111@s.whatsapp.net".to_string()),
+                connected_lid: None,
                 version_source: VersionSource::AutoSwJs,
+                wa_app_version: None,
+                wa_version_fetched_at: None,
+                pending_e2ee_retries: 0,
                 app_version_fallback: false,
                 reconnect_attempts: 0,
                 started_at: Utc::now(),
@@ -53,6 +59,7 @@ impl WhatsAppGateway for MockGateway {
                 lid_mappings: 2,
                 reactions: 1,
             },
+            update_status: None,
         })
     }
 
@@ -66,6 +73,19 @@ impl WhatsAppGateway for MockGateway {
             by_tool: vec![],
             resources: SystemResourceSnapshot::default(),
             store: StoreStats::default(),
+        })
+    }
+
+    async fn trigger_relink(
+        &self,
+        _wait_seconds: u64,
+        _open_browser: bool,
+    ) -> AppResult<whatsapp_mcp_rs::domain::models::RelinkStatus> {
+        Ok(whatsapp_mcp_rs::domain::models::RelinkStatus {
+            status: "relinking".to_string(),
+            qr_url: Some("http://127.0.0.1:18785/qr?token=fresh".to_string()),
+            connected_jid: None,
+            message: "relink started".to_string(),
         })
     }
 
@@ -1685,4 +1705,185 @@ async fn brand_logo_asset_is_served_and_embedded_in_local_ui() {
     assert!(unlock_es_html.contains("<html lang=\"es\">"));
     assert!(unlock_es_html.contains("Chats restringidos"));
     assert!(unlock_es_html.contains("Abrir esta ventana no implica que existan chats ocultos."));
+}
+
+#[tokio::test]
+async fn host_origin_middleware_blocks_dns_rebinding_and_allows_whitelisted_hosts() {
+    let pairing = Arc::new(PairingHub::new());
+    let policy = SecurityPolicy::default().with_allowed_hosts(
+        whatsapp_mcp_rs::domain::security::AllowedHostsPolicy::from_csv_and_bind(
+            Some("wa.internal.local"),
+            Some("127.0.0.1:18785"),
+        ),
+    );
+    let app = build_router_with_options(
+        Arc::new(MockGateway::default()),
+        pairing,
+        Some("secret-tok".to_string()),
+        policy,
+    );
+
+    // Untrusted Host header rejected with 403 Forbidden before reaching handler
+    let bad_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .header("host", "evil.attacker.com:18785")
+                .header("authorization", "Bearer secret-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+    // Untrusted Origin header rejected with 403 Forbidden
+    let bad_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .header("host", "127.0.0.1:18785")
+                .header("origin", "https://evil.attacker.com")
+                .header("authorization", "Bearer secret-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    // Whitelisted host + matching origin succeeds
+    let ok_req = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .header("host", "wa.internal.local:18785")
+                .header("origin", "https://wa.internal.local")
+                .header("authorization", "Bearer secret-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_req.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn qr_relink_requires_valid_pairing_token_and_respects_read_only() {
+    let pairing = Arc::new(PairingHub::new());
+    let (token, _) = pairing.publish_qr("test-qr-data", 60).unwrap();
+
+    // Valid token triggers relink
+    let app = build_router_with_pairing(Arc::new(MockGateway::default()), pairing.clone());
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/qr/relink?token={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    // Invalid token rejected with 403
+    let bad_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/qr/relink?token=invalid-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+    // Read-only daemon blocks /qr/relink with 403
+    let ro_app = build_router_with_options(
+        Arc::new(MockGateway::default()),
+        pairing,
+        None,
+        SecurityPolicy::new(true, None).unwrap(),
+    );
+    let ro_resp = ro_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/qr/relink?token={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_resp.status(), StatusCode::FORBIDDEN);
+
+    // /api/auth/relink also enforces --read-only consistently (Error 4 regression)
+    let ro_api_relink = ro_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/relink")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_api_relink.status(), StatusCode::BAD_REQUEST);
+
+    // Real-world expired QR flow: mark_expired() invalidates /qr while permitting single-use /qr/relink
+    let exp_pairing = Arc::new(PairingHub::new());
+    let (exp_tok, _) = exp_pairing.publish_qr("expired-qr", 60).unwrap();
+    exp_pairing.mark_expired();
+    let exp_app = build_router_with_pairing(Arc::new(MockGateway::default()), exp_pairing);
+
+    let qr_page_after_exp = exp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/qr?token={exp_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qr_page_after_exp.status(), StatusCode::FORBIDDEN);
+
+    let first_relink = exp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/qr/relink?token={exp_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_relink.status(), StatusCode::OK);
+    let body_bytes = to_bytes(first_relink.into_body(), 16 * 1024).await.unwrap();
+    let body_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(
+        body_json["qr_url"].as_str(),
+        Some("http://127.0.0.1:18785/qr?token=fresh")
+    );
+
+    // Replay of consumed expired relink token is rejected with 403
+    let replay_relink = exp_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/qr/relink?token={exp_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_relink.status(), StatusCode::FORBIDDEN);
 }

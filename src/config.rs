@@ -59,6 +59,7 @@ impl Toolset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolsetsFilter {
     enabled: HashSet<Toolset>,
+    lean_preset: bool,
 }
 
 impl Default for ToolsetsFilter {
@@ -68,7 +69,7 @@ impl Default for ToolsetsFilter {
 }
 
 impl ToolsetsFilter {
-    /// Default lean toolsets enabled out of the box (`core`, `messaging`, `media`, `admin`).
+    /// Default balanced toolsets enabled out of the box (`core`, `messaging`, `media`, `admin`).
     /// Extended toolsets (`groups`, `contacts`, `business`) are opt-in via `--toolsets`.
     pub fn default_enabled() -> Self {
         let mut enabled = HashSet::new();
@@ -76,7 +77,23 @@ impl ToolsetsFilter {
         enabled.insert(Toolset::Messaging);
         enabled.insert(Toolset::Media);
         enabled.insert(Toolset::Admin);
-        Self { enabled }
+        Self {
+            enabled,
+            lean_preset: false,
+        }
+    }
+
+    /// Ultra-compact 14-tool daily profile minimizing LLM context token overhead
+    /// (use `discover_tools` to inspect any disabled toolset on demand).
+    pub fn lean() -> Self {
+        let mut enabled = HashSet::new();
+        enabled.insert(Toolset::Core);
+        enabled.insert(Toolset::Messaging);
+        enabled.insert(Toolset::Media);
+        Self {
+            enabled,
+            lean_preset: true,
+        }
     }
 
     /// Enables every toolset including opt-in `groups`, `contacts`, and `business`.
@@ -85,13 +102,23 @@ impl ToolsetsFilter {
         enabled.insert(Toolset::Groups);
         enabled.insert(Toolset::Contacts);
         enabled.insert(Toolset::Business);
-        Self { enabled }
+        Self {
+            enabled,
+            lean_preset: false,
+        }
+    }
+
+    pub fn is_lean(&self) -> bool {
+        self.lean_preset
     }
 
     pub fn parse(raw: &str) -> AppResult<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
             return Ok(Self::default_enabled());
+        }
+        if trimmed.eq_ignore_ascii_case("lean") || trimmed.eq_ignore_ascii_case("compact") {
+            return Ok(Self::lean());
         }
         if trimmed.eq_ignore_ascii_case("all") {
             return Ok(Self::all());
@@ -105,6 +132,9 @@ impl ToolsetsFilter {
             if p.eq_ignore_ascii_case("all") {
                 return Ok(Self::all());
             }
+            if p.eq_ignore_ascii_case("lean") || p.eq_ignore_ascii_case("compact") {
+                return Ok(Self::lean());
+            }
             if p.eq_ignore_ascii_case("default") {
                 enabled.extend(Self::default_enabled().enabled);
                 continue;
@@ -116,7 +146,10 @@ impl ToolsetsFilter {
                 "at least one toolset must be specified".to_string(),
             ));
         }
-        Ok(Self { enabled })
+        Ok(Self {
+            enabled,
+            lean_preset: false,
+        })
     }
 
     pub fn includes(&self, toolset: Toolset) -> bool {
@@ -151,6 +184,8 @@ pub struct AppConfig {
     pub confirm_send: bool,
     pub scrub_inbound: bool,
     pub max_sends_per_minute: Option<u32>,
+    pub dedup_window_secs: Option<u64>,
+    pub stealth_presence: bool,
     pub toolsets: String,
     pub enable_http_mcp: bool,
 }
@@ -211,6 +246,8 @@ impl Default for AppConfig {
             confirm_send: false,
             scrub_inbound: true,
             max_sends_per_minute: None,
+            dedup_window_secs: None,
+            stealth_presence: true,
             toolsets: "default".to_string(),
             enable_http_mcp: true,
         }

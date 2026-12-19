@@ -230,12 +230,28 @@ pub enum VersionSource {
     EnvOverride(String),
 }
 
+/// Read-only protocol version & E2EE retry diagnostics extracted from `session.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHealthInfo {
+    pub wa_app_version: Option<String>,
+    pub wa_version_fetched_at: Option<DateTime<Utc>>,
+    pub pending_e2ee_retries: u64,
+}
+
 /// Serializable point-in-time snapshot of protocol connectivity and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthSnapshot {
     pub status: ConnectionStatus,
     pub connected_jid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_lid: Option<String>,
     pub version_source: VersionSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wa_app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wa_version_fetched_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub pending_e2ee_retries: u64,
     pub app_version_fallback: bool,
     pub reconnect_attempts: u32,
     pub started_at: DateTime<Utc>,
@@ -256,7 +272,11 @@ pub struct ProtocolHealth {
 struct HealthState {
     status: ConnectionStatus,
     connected_jid: Option<String>,
+    connected_lid: Option<String>,
     version_source: VersionSource,
+    wa_app_version: Option<String>,
+    wa_version_fetched_at: Option<DateTime<Utc>>,
+    pending_e2ee_retries: u64,
     app_version_fallback: bool,
     reconnect_attempts: u32,
     started_at: DateTime<Utc>,
@@ -272,7 +292,11 @@ impl ProtocolHealth {
             inner: Arc::new(RwLock::new(HealthState {
                 status: ConnectionStatus::Starting,
                 connected_jid: None,
+                connected_lid: None,
                 version_source,
+                wa_app_version: None,
+                wa_version_fetched_at: None,
+                pending_e2ee_retries: 0,
                 app_version_fallback: false,
                 reconnect_attempts: 0,
                 started_at: Utc::now(),
@@ -303,6 +327,30 @@ impl ProtocolHealth {
         } else {
             None
         };
+    }
+
+    pub fn set_connected_lid(&self, lid: Option<String>) {
+        if lid.is_some() {
+            let mut g = self.inner.write().expect("health lock poisoned");
+            g.connected_lid = lid;
+        }
+    }
+
+    pub fn update_session_health(&self, info: SessionHealthInfo) {
+        let mut g = self.inner.write().expect("health lock poisoned");
+        if info.wa_app_version.is_some() {
+            g.wa_app_version = info.wa_app_version;
+        }
+        if info.wa_version_fetched_at.is_some() {
+            g.wa_version_fetched_at = info.wa_version_fetched_at;
+        }
+        g.pending_e2ee_retries = info.pending_e2ee_retries;
+        if info.pending_e2ee_retries > 0 && g.remediation_hint.is_none() {
+            g.remediation_hint = Some(format!(
+                "{} E2EE retry base key(s) pending in session.db; if recipients see 'Waiting for this message', restart or re-link the device.",
+                info.pending_e2ee_retries
+            ));
+        }
     }
 
     pub fn mark_awaiting_qr(&self) {
@@ -392,7 +440,11 @@ impl ProtocolHealth {
         HealthSnapshot {
             status: g.status,
             connected_jid: g.connected_jid.clone(),
+            connected_lid: g.connected_lid.clone(),
             version_source: g.version_source.clone(),
+            wa_app_version: g.wa_app_version.clone(),
+            wa_version_fetched_at: g.wa_version_fetched_at,
+            pending_e2ee_retries: g.pending_e2ee_retries,
             app_version_fallback: g.app_version_fallback,
             reconnect_attempts: g.reconnect_attempts,
             started_at: g.started_at,

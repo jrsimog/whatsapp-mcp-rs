@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -841,4 +843,69 @@ fn live_outbound_message_clears_unread_across_lid_and_pn_aliases() {
     assert!(!after_lid.marked_as_unread);
     assert_eq!(after_pn.unread_count, 0);
     assert!(!after_pn.marked_as_unread);
+}
+
+#[test]
+fn resolve_canonical_chat_jid_prefers_mapped_lid_and_avoids_duplicate_chats() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("canonical_jid.db")).unwrap();
+
+    let lid = "132199647035457@lid";
+    let pn = "56944423580@s.whatsapp.net";
+    store.upsert_lid_mapping(lid, pn).unwrap();
+
+    // Even before any chat row exists, mapped PN resolves to its LID
+    assert_eq!(
+        store.resolve_canonical_chat_jid("56944423580").unwrap(),
+        lid
+    );
+    assert_eq!(store.resolve_canonical_chat_jid(pn).unwrap(), lid);
+    assert_eq!(store.resolve_canonical_chat_jid(lid).unwrap(), lid);
+
+    // When both PN and LID chat rows exist, LID is still preferred
+    store
+        .upsert_message(&sample_msg("m1", lid, lid, "Desde LID", 10, true))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg("m2", pn, pn, "Desde PN", 20, true))
+        .unwrap();
+    assert_eq!(store.resolve_canonical_chat_jid(pn).unwrap(), lid);
+
+    // Unmapped phone numbers keep @s.whatsapp.net and groups stay unchanged
+    assert_eq!(
+        store.resolve_canonical_chat_jid("56911112222").unwrap(),
+        "56911112222@s.whatsapp.net"
+    );
+    assert_eq!(
+        store
+            .resolve_canonical_chat_jid("120363000000000@g.us")
+            .unwrap(),
+        "120363000000000@g.us"
+    );
+}
+
+#[test]
+fn read_own_lid_from_session_db_strips_device_suffix() {
+    let dir = TempDir::new().unwrap();
+    let sess_path = dir.path().join("session.db");
+    let conn = rusqlite::Connection::open(&sess_path).unwrap();
+    conn.execute(
+        "CREATE TABLE device (id INTEGER PRIMARY KEY, lid TEXT, pn TEXT)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO device (id, lid, pn) VALUES (1, '132199647035457:30@lid', '56944423580:30@s.whatsapp.net')",
+        [],
+    )
+    .unwrap();
+
+    assert_eq!(
+        SqliteMessageStore::read_own_lid_from_session_db(&sess_path).as_deref(),
+        Some("132199647035457@lid")
+    );
+    assert_eq!(
+        SqliteMessageStore::read_own_pn_from_session_db(&sess_path).as_deref(),
+        Some("56944423580@s.whatsapp.net")
+    );
 }

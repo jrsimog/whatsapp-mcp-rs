@@ -2,6 +2,30 @@
 
 All notable changes to `whatsapp-mcp-rs` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Modular vertical-slice architecture**: decomposed all four legacy monoliths into cohesive submodules (`src/storage/sqlite/`, `src/adapters/whatsapp_native/`, `src/mcp/server/`, `src/daemon/http_api/`, `src/daemon/extended_api/`, and external HTML templates under `src/daemon/web/` loaded via `include_str!`), composed via `ToolRouter::merge` and poison-safe locks.
+- **Background staged auto-updater (`src/domain/updater.rs`)**: checks GitHub Releases asynchronously every 6 hours (opt-out via `WA_NO_UPDATE_CHECK=1`), caps downloads at 128 MiB, verifies SHA-256 digests in constant time before archive extraction, guards filenames/versions against traversal (`sanitize_asset_filename`, `sanitize_version_segment`), surfaces `restart_pending: true` in `get_health` and `doctor`, and triggers an atomic swap + graceful shutdown only upon explicit user confirmation via `apply_update(confirm_restart: true)` (`check_update`, `apply_update`, `POST /api/update/check`, `POST /api/update/apply`).
+- **Next-gen MCP discovery, `--toolsets lean`, and live subscriptions**: added the bilingual (EN/ES) `discover_tools` meta-tool, the ultra-compact 14-tool `--toolsets lean` (`compact`) profile, the 56-case evaluation suite (`evals/tool_selection_eval.json`, `tests/tool_selection_eval_tests.rs` enforcing 1:1 catalog parity plus >= 85% Top-1 and >= 96% Top-3 precision), and MCP `2026-07-28` live `resources/subscribe` (`accepted_subscription_filter` + `listen` pushing `notifications/resources/updated` for `whatsapp://health`, `whatsapp://chats/recent`, and `whatsapp://chats/unread`).
+- **Edge security and prompt-injection defense (`T8`-`T11`)**: added two-layer random-nonce fencing (`--untrusted-fence compat|strict|off`), Unicode tag-block (`U+E0000..=U+E007F`) stripping, fail-closed non-loopback binds (`--allow-remote` / `WA_ALLOW_REMOTE` requiring Bearer token `>= 16` chars), global `enforce_host_origin_mw` (`--allowed-hosts` / `MCP_ALLOWED_HOSTS` returning `403` on untrusted `Host`/`Origin`), `SessionFileLock` (`store/.session.lock`, `0600`), and `OutboundMutationGuard` (`--dedup-window-secs` / `WA_DEDUP_WINDOW_SECS`, default `30` s).
+- **Multimodal media inspection (`src/domain/media_inspector.rs`)**: expanded `download_media` with `extract_text`, `inline_audio`, `max_pages`, and `max_frames` for local PDF text extraction (`pdftotext`), PDF page PNG rendering (`pdftoppm`), video keyframes and metadata (`ffmpeg` / `ffprobe`), and inline audio (`<= 5 MB`), all protected by sandboxed `store/media/` checks and two-layer nonce isolation.
+- **Signed SSRF-guarded outbound webhooks (`src/domain/webhooks.rs`)**: added `WebhookDispatcher` (`--webhook-url`, `--webhook-secret`, `--webhook-events`, `--webhook-include-content`) with a 256-slot bounded async queue, 3 exponential retries, `X-WA-Signature-256` HMAC-SHA256 signing, zero redirects, SSRF host/IP blocking, and runtime DNS-pinned socket delivery (`reqwest::ClientBuilder::resolve`).
+- **Portable integrity-verified vault CLI (`src/domain/vault.rs`)**: added `whatsapp-mcp-rs vault export` and `vault merge` (`--passphrase` / `WA_VAULT_PASSPHRASE`) producing atomic `0600` `.wmv` bundles with mandatory SHA-256 verification and optional HMAC-SHA256 authentication.
+- **Operational and protocol tools**: added `relink_session` (`POST /api/auth/relink`), expired `/qr` **Relink Session** button (`POST /qr/relink` with single-use `expired_relink_token`), `check_numbers` (`POST /api/contacts/check-numbers`), `send_file(reply_to_message_id)`, stealth `unavailable` presence (`--online-presence` opt-in), `PqSignalPolicy::FollowServer`, atomic auto-unarchive on live inbound messages, and [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+- **Elite CI, benchmarks, stress suite, and supply chain**: added cross-platform CI (`ubuntu-latest`, `macos-15`, `windows-latest`), Criterion benchmarks (`benches/core_benchmarks.rs`, `.github/workflows/bench.yml`), CodeQL `security-extended` (`codeql.yml`), multi-arch GHCR Docker with `ffmpeg` and `poppler-utils` (`docker.yml`), SLSA build provenance (`actions/attest-build-provenance`), Dependabot, `whatsapp-rust-watch.yml`, `tests/stress_tests.rs` (10 stress tests), and compile-time `unsafe_code = "forbid"`, `unwrap_used = "deny"`, and `dbg_macro = "deny"` lints.
+
+### Changed
+- Upgraded `whatsapp-rust` from `0.8` to `0.9` (`rust-version = "1.95"`).
+- Split SQLite WAL storage into a dedicated writer plus a concurrent 2-6 `SQLITE_OPEN_READ_ONLY` WAL reader pool (`PRAGMA query_only = ON`, `PRAGMA temp_store = MEMORY`) with `read_async`/`write_async` Tokio blocking offload.
+- Expanded registered MCP tools from 63 to **68** (`47` `default`, `17` `core`, `14` `lean`, `67` `all` without `--confirm-send` / `68` with `--confirm-send`).
+
+### Fixed
+- `forward_message` now preserves and forwards `"sticker"` media as `StickerMessage` instead of falling back to `DocumentMessage`.
+- `download_media` no longer double-wraps benign voice-note transcripts inside nonce isolation tags (eliminating false-positive `delimiter_spoofing` warnings).
+- `vault merge` populates `NOT NULL` column `lid_mappings.phone` from `pn_jid` and preserves non-null `chats.last_message_time` using a `CASE` guard.
+- Expired `/qr` browser windows preserve a single-use `expired_relink_token` so clicking **Relink Session** (`POST /qr/relink`) triggers a fresh pairing session without returning `403`.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

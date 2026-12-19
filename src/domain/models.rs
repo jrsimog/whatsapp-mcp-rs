@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::protocol::HealthSnapshot;
+use crate::domain::updater::UpdateStatus;
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -245,6 +246,8 @@ pub struct StoreStats {
 pub struct HealthResponse {
     pub protocol: HealthSnapshot,
     pub store: StoreStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_status: Option<UpdateStatus>,
 }
 
 /// Outcome of sending a message, file, voice note, or forward.
@@ -378,4 +381,38 @@ pub struct BusinessPayload {
     pub jid: String,
     pub kind: String,
     pub data: serde_json::Value,
+}
+
+/// Registration status for a single phone/JID returned by `check_numbers` (`IsOnWhatsApp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NumberCheckResult {
+    pub input: String,
+    pub jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lid: Option<String>,
+    pub is_registered: bool,
+    pub is_business: bool,
+}
+
+/// Outcome of triggering an in-process session relink (`POST /api/auth/relink` / `relink_session`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelinkStatus {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_jid: Option<String>,
+    pub message: String,
+}
+
+/// Structured two-layer prompt-injection security report attached to untrusted media/text extractions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UntrustedContentReport {
+    pub source_kind: String,
+    pub risk_level: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injection_signals: Vec<String>,
+    pub nonce: String,
+    pub verification_required: bool,
+    pub warning: String,
 }

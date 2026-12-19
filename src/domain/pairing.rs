@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::Serialize;
 use tokio::sync::watch;
@@ -42,6 +42,7 @@ impl Drop for SocketLease {
 #[derive(Debug, Default)]
 struct TokenState {
     token: Option<String>,
+    expired_relink_token: Option<String>,
     completed: bool,
 }
 
@@ -68,13 +69,22 @@ impl PairingHub {
         }
     }
 
+    fn read_state(&self) -> RwLockReadGuard<'_, TokenState> {
+        self.state.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, TokenState> {
+        self.state.write().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Encodes a compact SVG QR, provisions (or reuses) a one-time pairing token,
     /// and notifies any connected socket. Returns `(token, is_first_for_session)`.
     pub fn publish_qr(&self, raw_payload: &str, timeout_secs: u64) -> AppResult<(String, bool)> {
         let svg = render_svg_qr(raw_payload, 180)?;
         let (token, is_first) = {
-            let mut guard = self.state.write().expect("pairing state lock poisoned");
+            let mut guard = self.write_state();
             guard.completed = false;
+            guard.expired_relink_token = None;
             match guard.token.clone() {
                 Some(existing) => (existing, false),
                 None => {
@@ -93,25 +103,51 @@ impl PairingHub {
     /// Marks pairing complete, invalidates the token, and broadcasts `Connected`.
     pub fn mark_connected(&self, jid: Option<String>) {
         {
-            let mut guard = self.state.write().expect("pairing state lock poisoned");
+            let mut guard = self.write_state();
             guard.token = None;
+            guard.expired_relink_token = None;
             guard.completed = true;
         }
         self.tx.send_replace(PairingUpdate::Connected { jid });
     }
 
-    /// Marks current pairing QR batch as expired and clears active token.
+    /// Marks current pairing QR batch as expired, moves the active token into a
+    /// single-use relink slot (so `/qr` and `/qr/ws` reject it while `/qr/relink`
+    /// can trigger a fresh pairing once), and notifies the browser UI.
     pub fn mark_expired(&self) {
         {
-            let mut guard = self.state.write().expect("pairing state lock poisoned");
-            guard.token = None;
+            let mut guard = self.write_state();
+            if let Some(tok) = guard.token.take() {
+                guard.expired_relink_token = Some(tok);
+            }
         }
         self.tx.send_replace(PairingUpdate::Expired);
     }
 
+    /// Resets pairing state before an in-process session relink so fresh QR codes can be served.
+    pub fn reset_for_relink(&self) {
+        {
+            let mut guard = self.write_state();
+            guard.token = None;
+            guard.expired_relink_token = None;
+            guard.completed = false;
+        }
+        self.tx.send_replace(PairingUpdate::Waiting);
+    }
+
+    /// Returns the currently active one-time pairing token, if a QR is waiting to be scanned.
+    pub fn current_token(&self) -> Option<String> {
+        let guard = self.read_state();
+        if guard.completed {
+            None
+        } else {
+            guard.token.clone()
+        }
+    }
+
     /// Validates whether the HTTP `/qr` request is allowed to render the pairing page.
     pub fn validate_token(&self, token: &str) -> Result<(), PairingTokenError> {
-        let guard = self.state.read().expect("pairing state lock poisoned");
+        let guard = self.read_state();
         if guard.completed {
             return Err(PairingTokenError::AlreadyCompleted);
         }
@@ -125,6 +161,33 @@ impl PairingHub {
             }
             _ => Err(PairingTokenError::InvalidToken),
         }
+    }
+
+    /// Validates and consumes a token for `POST /qr/relink` (accepts either the active
+    /// pairing token or the single-use `expired_relink_token` from the expired `/qr` page).
+    pub fn consume_relink_token(&self, token: &str) -> Result<(), PairingTokenError> {
+        if token.is_empty() {
+            return Err(PairingTokenError::InvalidToken);
+        }
+        let mut guard = self.write_state();
+        if guard.completed {
+            return Err(PairingTokenError::AlreadyCompleted);
+        }
+        if let Some(expected) = guard.token.as_deref()
+            && !expected.is_empty()
+            && constant_time_eq(expected, token)
+        {
+            guard.expired_relink_token = None;
+            return Ok(());
+        }
+        if let Some(expired) = guard.expired_relink_token.as_deref()
+            && !expired.is_empty()
+            && constant_time_eq(expired, token)
+        {
+            guard.expired_relink_token = None;
+            return Ok(());
+        }
+        Err(PairingTokenError::InvalidToken)
     }
 
     /// Validates token and atomically acquires the single exclusive WebSocket slot.
@@ -191,5 +254,25 @@ mod tests {
 
         drop(lease);
         assert!(hub.try_acquire_socket(&tok).is_ok());
+    }
+
+    #[test]
+    fn expired_qr_token_blocks_page_and_allows_single_use_relink() {
+        let hub = PairingHub::new();
+        let (tok, _) = hub.publish_qr("payload-exp", 60).unwrap();
+
+        hub.mark_expired();
+        assert_eq!(
+            hub.validate_token(&tok),
+            Err(PairingTokenError::InvalidToken)
+        );
+        assert!(hub.current_token().is_none());
+
+        // Single-use relink token works once after expiration and rejects replay.
+        assert!(hub.consume_relink_token(&tok).is_ok());
+        assert_eq!(
+            hub.consume_relink_token(&tok),
+            Err(PairingTokenError::InvalidToken)
+        );
     }
 }

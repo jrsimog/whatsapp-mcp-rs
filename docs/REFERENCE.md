@@ -1,63 +1,142 @@
 # Technical Reference
 
-Complete specification of MCP tools, official annotations, CLI subcommands, configuration precedence, environment variables, and local HTTP/MCP endpoints for `whatsapp-mcp-rs v0.4.0`.
+Complete specification of MCP tools, official annotations, CLI subcommands, configuration precedence, environment variables, HTTP control endpoints, outbound webhooks, and MCP Resources/Prompts for `whatsapp-mcp-rs` (`v0.4.0` baseline + current `main`).
 
 ## 1. MCP Tools Catalog
 
-63 tools are registered in `WhatsAppMcpServer` across 7 toolsets (core baseline listed below; `v0.4.0` additions, opt-in toolsets, Resources, and Prompts are detailed in Section 6). With default flags (`--toolsets default`, `--confirm-send false`, `--read-only false`), **43 tools** are active (`confirm_send` is omitted from `tools/list` until `--confirm-send` is enabled, and `groups`, `contacts`, and `business` are opt-in).
+**68 tools** are registered in `WhatsAppMcpServer` across **7 toolsets**. Startup flags `--toolsets`, `--read-only`, and `--confirm-send` prune excluded tools directly from `tools/list` via `ToolRouter::remove_route`.
 
-### `core` Toolset (11 Tools)
+### Toolset Presets Summary
+
+| Preset (`--toolsets`) | Active Tools | Notes |
+| :--- | :---: | :--- |
+| **`default`** (`core,messaging,media,admin`) | **47** (`48` with `--confirm-send`) | Balanced default profile (`groups`, `contacts`, `business` opt-in; `confirm_send` hidden unless `--confirm-send`) |
+| **`lean`** (alias `compact`) | **14** | Ultra-compact daily profile (`discover_tools`, `get_health`, `list_chats`, `list_messages`, `get_message_context`, `search_contacts`, `send_message`, `react_message`, `mark_read`, `download_media`, `send_file`, `send_audio_message`, `unlock_locked_chats`, `lock_locked_chats`) |
+| **`core`** | **17** | Read-only local search, calls, statuses, poll results, diagnostics, and locked-chat session gate |
+| **`all`** | **67** (`68` with `--confirm-send`) | Enables all 7 toolsets (`core`, `messaging`, `media`, `admin`, `groups`, `contacts`, `business`) |
+
+### `core` Toolset (17 Tools)
 
 | Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
 | :--- | :--- | :--- | :--- |
-| `get_health` | Return live protocol status, `connected_jid`, `version_source`, `reconnect_attempts`, uptime, and SQLite counts | none | `true / false / true / false` |
-| `get_usage_stats` | Return Linux RAM/CPU/disk snapshot, SQLite index counts, and per-tool call counts, error counts, p50/p95 latency, bytes, and estimated tokens | `window_hours: u64?` (default `24`) | `true / false / true / false` |
+| `discover_tools` | Rank and search all 68 MCP tools by natural-language intent (English or Spanish) and inspect how to enable disabled toolsets | `query*: String`, `toolset: String?`, `include_disabled: bool?` (`true`), `limit: usize?` (`8`, max `68`) | `true / false / true / false` |
+| `get_health` | Return live protocol status, `connected_jid`, `version_source`, `reconnect_attempts`, uptime, SQLite counts, and staged `update` status | none | `true / false / true / false` |
+| `get_usage_stats` | Return Linux RAM/CPU/disk snapshot, SQLite index counts, and per-tool call counts, error counts, p50/p95 latency, bytes, and estimated tokens | `window_hours: u64?` (`24`) | `true / false / true / false` |
 | `search_contacts` | Search contacts by name or phone number across both `@s.whatsapp.net` and LID-mapped entries (limit 50) | `query*: String` | `true / false / true / false` |
-| `list_messages` | List or full-text FTS5 search messages (diacritic-insensitive) with time, chat, and sender filters | `after: ISO-8601?`, `before: ISO-8601?`, `sender_phone_number: String?`, `chat_jid: String?`, `query: String?`, `limit: usize?` (`20`, max `200`), `page: usize?` (`0`), `include_context: bool?` (`false`), `context_before: usize?` (`1`), `context_after: usize?` (`1`) | `true / false / true / false` |
-| `list_chats` | List chats sorted by `last_active` or `name` (excludes `status@broadcast` and `@broadcast` by default) | `query: String?`, `limit: usize?` (`20`, max `200`), `page: usize?` (`0`), `include_last_message: bool?` (`true`), `sort_by: String?` (`"last_active"`), `include_broadcasts: bool?` (`false`) | `true / false / true / false` |
+| `list_messages` | List or full-text FTS5 search messages (diacritic-insensitive) with time, chat, sender, and starred filters | `after: ISO-8601?`, `before: ISO-8601?`, `sender_phone_number: String?`, `chat_jid: String?`, `query: String?`, `limit: usize?` (`20`, max `200`), `page: usize?` (`0`), `include_context: bool?` (`false`), `context_before: usize?` (`1`), `context_after: usize?` (`1`), `starred_only: bool?` (`false`) | `true / false / true / false` |
+| `list_chats` | List chats sorted by `last_active` or `name` (excludes `status@broadcast`, `@broadcast`, and locked chats by default) | `query: String?`, `limit: usize?` (`20`, max `200`), `page: usize?` (`0`), `include_last_message: bool?` (`true`), `sort_by: String?` (`"last_active"`), `include_broadcasts: bool?` (`false`), `unread_only: bool?` (`false`), `include_archived: bool?` (`true`), `archived_only: bool?` (`false`), `locked_only: bool?` (`false`) | `true / false / true / false` |
 | `get_chat` | Retrieve chat metadata and optional latest message by JID (supports LID or PN lookup) | `chat_jid*: String`, `include_last_message: bool?` (`true`) | `true / false / true / false` |
 | `get_direct_chat_by_contact` | Resolve a 1:1 direct chat by contact phone digits | `sender_phone_number*: String` | `true / false / true / false` |
-| `get_contact_chats` | List all direct and group chats involving a contact JID | `jid*: String`, `limit: usize?` (`20`), `page: usize?` (`0`) | `true / false / true / false` |
+| `get_contact_chats` | List all direct and group chats involving a contact JID | `jid*: String`, `limit: usize?` (`20`, max `200`), `page: usize?` (`0`) | `true / false / true / false` |
 | `get_last_interaction` | Retrieve the most recent stored message involving a contact or chat JID | `jid*: String` | `true / false / true / false` |
-| `get_message_context` | Retrieve neighboring messages and reactions before and after a specific message ID | `message_id*: String`, `before: usize?` (`5`, max `100`), `after: usize?` (`5`, max `100`) | `true / false / true / false` |
+| `get_message_context` | Retrieve neighboring messages and reactions before and after a specific message ID | `message_id*: String`, `before: usize?` (`5`), `after: usize?` (`5`) | `true / false / true / false` |
 | `list_groups` | List participating WhatsApp groups with subjects and participant counts (also refreshes chat names in SQLite) | none | `true / false / true / false` |
+| `unlock_locked_chats` | Request a zero-oracle out-of-band local browser unlock session for restricted/locked chats | `ttl_seconds: u64?` (`360`, clamped `180..=900`), `wait_seconds: u64?` (`60`, max `180`), `open_browser: bool?` (`true`) | `false / false / false / false` |
+| `lock_locked_chats` | Immediately re-lock all restricted/locked chats in memory | none | `false / false / true / false` |
+| `list_calls` | List recent stored WhatsApp voice and video call records | `limit: usize?` (`20`, max `200`), `page: usize?` (`0`), `missed_only: bool?` (`false`) | `true / false / true / false` |
+| `list_statuses` | List recent WhatsApp Status updates / stories from contacts | `sender: String?`, `after: ISO-8601?`, `limit: usize?` (`20`, max `200`), `page: usize?` (`0`) | `true / false / true / false` |
+| `get_poll_results` | Decrypt (`HKDF` / `AES-GCM`) and tally votes for a WhatsApp poll | `chat_jid*: String`, `poll_message_id*: String` | `true / false / true / false` |
 
-### `messaging` Toolset (4 Default Tools + `confirm_send`)
+### `messaging` Toolset (9 Default Tools + Optional `confirm_send` = 10)
 
 | Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
 | :--- | :--- | :--- | :--- |
 | `send_message` | Send a text message, optionally quoting a message ID, mentioning users, or sending typing activity (`0` to `10` s) | `recipient*: String`, `message*: String`, `reply_to_message_id: String?`, `mentions: Vec<String>?`, `typing_seconds: u8?` (`0`) | `false / false / false / true` |
+| `send_location` | Send a GPS map pin location to a WhatsApp chat | `recipient*: String`, `latitude*: f64`, `longitude*: f64`, `name: String?`, `address: String?` | `false / false / false / true` |
+| `send_contact` | Share a vCard 3.0 contact card with a WhatsApp chat | `recipient*: String`, `display_name*: String`, `phone_number*: String`, `organization: String?` | `false / false / false / true` |
 | `react_message` | Add or remove (empty `emoji`) a reaction emoji on a message | `chat_jid*: String`, `message_id*: String`, `emoji*: String`, `sender_jid: String?`, `from_me: bool?` (`false`) | `false / false / false / true` |
 | `send_poll` | Create and send an interactive poll (`2` to `12` choices) | `recipient*: String`, `question*: String`, `options*: Vec<String>`, `selectable_count: u32?` (`1`) | `false / false / false / true` |
+| `vote_poll` | Cast or clear votes on an existing WhatsApp poll | `chat_jid*: String`, `poll_message_id*: String`, `selected_options*: Vec<String>` | `false / false / true / true` |
+| `create_event` | Create and send a WhatsApp calendar event | `chat_jid*: String`, `name*: String`, `description: String?`, `start_time: i64?`, `end_time: i64?`, `join_link: String?`, `extra_guests_allowed: bool?` | `false / false / false / true` |
+| `respond_event` | Send an RSVP response to a WhatsApp calendar event | `chat_jid*: String`, `event_message_id*: String`, `response*: String` (`"going"`, `"not_going"`, `"maybe"`), `extra_guest_count: i32?` | `false / false / true / true` |
 | `mark_read` | Send read receipts for one or more message IDs in a chat | `chat_jid*: String`, `message_ids*: Vec<String>`, `sender_jid: String?` | `false / false / true / true` |
 | `confirm_send` | Execute a staged two-step draft using its single-use `confirm_token` (only exposed when `--confirm-send` is enabled) | `confirm_token*: String` | `false / true / false / true` |
 
-### `media` Toolset (3 Tools)
+### `media` Toolset (5 Tools)
 
 | Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
 | :--- | :--- | :--- | :--- |
-| `send_file` | Upload and send an image, video, audio, or document (enforces `check_send_file_allowed` sandbox; preserves PDF MIME and filename) | `recipient*: String`, `media_path*: String`, `caption: String?` | `false / false / false / true` |
+| `send_file` | Upload and send an image, video, audio, or document (enforces `check_send_file_allowed` sandbox; preserves PDF MIME and filename) | `recipient*: String`, `media_path*: String`, `caption: String?`, `reply_to_message_id: String?` | `false / false / false / true` |
 | `send_audio_message` | Upload and send an Ogg Opus voice note (PTT); converts other audio formats via `ffmpeg` when needed | `recipient*: String`, `media_path*: String` | `false / false / false / true` |
-| `download_media` | Download and decrypt stored media locally under `store/media/` (`0600`), with automatic `media_reupload` fallback and optional local `whisper` CLI transcription | `message_id*: String`, `chat_jid*: String`, `transcribe: bool?` (`false`) | `false / false / true / true` |
+| `download_media` | Download and decrypt stored media locally under `store/media/` (`0600`), with `media_reupload` recovery, optional Whisper transcription, PDF text extraction, video keyframes, inline images, and inline audio (`<= 5 MB`) protected by two-layer prompt-injection fencing | `message_id*: String`, `chat_jid*: String`, `transcribe: bool?` (`false`), `inline_image: bool?` (`false`), `extract_text: bool?` (`false`), `inline_audio: bool?` (`false`), `max_pages: u32?` (`10` text / `3` render), `max_frames: u32?` (`3`, max `5`) | `false / false / true / true` |
+| `post_status` | Publish a text or image/video WhatsApp Status update (story) | `text: String?`, `background_argb: u32?`, `media_path: String?`, `caption: String?`, `recipients: Vec<String>?` | `false / false / false / true` |
+| `revoke_status` | Delete/revoke a previously published WhatsApp Status update | `message_id*: String`, `recipients: Vec<String>?` | `false / true / true / true` |
 
-### `admin` Toolset (4 Tools)
+### `admin` Toolset (16 Tools)
 
 | Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
 | :--- | :--- | :--- | :--- |
 | `edit_message` | Edit the text content of a previously sent message | `chat_jid*: String`, `message_id*: String`, `new_text*: String` | `false / true / false / true` |
 | `delete_message` | Revoke a message for everyone (or as group admin via `admin_sender_jid`) and purge local FTS5 text | `chat_jid*: String`, `message_id*: String`, `admin_sender_jid: String?` | `false / true / false / true` |
-| `forward_message` | Forward an existing stored text or media message without re-uploading CDN media | `source_chat_jid*: String`, `message_id*: String`, `target_recipient*: String` | `false / false / false / true` |
+| `forward_message` | Forward an existing stored text, media, or sticker message without re-uploading CDN media | `source_chat_jid*: String`, `message_id*: String`, `target_recipient*: String` | `false / false / false / true` |
 | `fetch_history` | Request older history messages before the oldest stored anchor message from the primary phone | `chat_jid*: String`, `count: u32?` (`25`, clamped `1..=100`) | `false / false / true / true` |
+| `archive_chat` | Archive or unarchive a WhatsApp chat | `chat_jid*: String`, `archived*: bool` | `false / false / true / true` |
+| `pin_chat` | Pin or unpin a WhatsApp chat at the top of the list | `chat_jid*: String`, `pinned*: bool` | `false / false / true / true` |
+| `mute_chat` | Mute or unmute notifications for a WhatsApp chat | `chat_jid*: String`, `muted*: bool`, `duration_seconds: u64?` | `false / false / true / true` |
+| `lock_chat` | Mark or unmark a chat as locked/restricted | `chat_jid*: String`, `locked*: bool` | `false / false / true / true` |
+| `star_message` | Star or unstar a WhatsApp message | `chat_jid*: String`, `message_id*: String`, `from_me: bool?` (`false`), `sender_jid: String?`, `starred*: bool` | `false / false / true / true` |
+| `mark_chat_as_read` | Mark an entire WhatsApp chat as read or unread | `chat_jid*: String`, `read*: bool` | `false / false / true / true` |
+| `delete_message_for_me` | Delete a message locally for yourself only | `chat_jid*: String`, `message_id*: String`, `from_me: bool?` (`false`), `sender_jid: String?` | `false / true / true / true` |
+| `clear_chat` | Clear messages from a chat while keeping the conversation entry | `chat_jid*: String`, `delete_starred: bool?` (`false`), `delete_media: bool?` (`false`) | `false / true / false / true` |
+| `delete_chat` | Delete an entire chat conversation | `chat_jid*: String`, `delete_media: bool?` (`false`) | `false / true / false / true` |
+| `relink_session` | Reset stale `session.db*` Signal state in-process and start fresh QR pairing while preserving `messages.db` | `wait_seconds: u64?` (`15`, max `180`), `open_browser: bool?` (`true`) | `false / false / false / false` |
+| `check_update` | Check GitHub Releases in the background and stage a SHA-256 verified update without restarting | `background: bool?` (`true`) | `true / false / true / true` |
+| `apply_update` | Atomically swap in a staged verified update and trigger graceful restart only when `confirm_restart` is explicitly `true` | `confirm_restart: bool?` (`false`) | `false / false / false / false` |
+
+### `groups` Toolset (8 Tools, Opt-In)
+
+| Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
+| :--- | :--- | :--- | :--- |
+| `get_group_info` | Get group metadata, description, admins, and participants | `group_jid*: String` | `true / false / true / false` |
+| `create_group` | Create a new WhatsApp group with initial participants | `subject*: String`, `participants*: Vec<String>` | `false / false / false / true` |
+| `update_group_subject` | Rename a WhatsApp group's subject/title | `group_jid*: String`, `subject*: String` | `false / false / true / true` |
+| `update_group_description` | Update or clear a WhatsApp group's description | `group_jid*: String`, `description: String?` | `false / false / true / true` |
+| `manage_group_participants` | Add, remove, promote, or demote group participants | `group_jid*: String`, `action*: String` (`"add"`, `"remove"`, `"promote"`, `"demote"`), `participants*: Vec<String>` | `false / true / false / true` |
+| `get_group_invite_link` | Fetch or reset a group's invite link | `group_jid*: String`, `reset: bool?` (`false`) | `false / false / false / true` |
+| `get_group_membership_requests` | List pending join requests for a group | `group_jid*: String` | `true / false / true / false` |
+| `leave_group` | Leave a WhatsApp group | `group_jid*: String` | `false / true / true / true` |
+
+### `contacts` Toolset (9 Tools, Opt-In)
+
+| Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
+| :--- | :--- | :--- | :--- |
+| `save_contact` | Save or update a contact in WhatsApp | `jid*: String`, `full_name: String?`, `first_name: String?` | `false / false / true / true` |
+| `remove_contact` | Remove a contact from the WhatsApp address book | `jid*: String` | `false / true / true / true` |
+| `check_numbers` | Check which phone numbers or JIDs (`1..=50`) are registered on WhatsApp | `phones*: Vec<String>` | `true / false / true / true` |
+| `list_blocked_contacts` | List contacts currently in your personal blocklist | none | `true / false / true / false` |
+| `set_contact_blocked` | Block or unblock a contact in your own blocklist | `jid*: String`, `blocked*: bool` | `false / true / true / true` |
+| `get_profile_picture` | Fetch profile picture URL for a contact or group | `jid*: String`, `full_resolution: bool?` (`false`) | `true / false / true / false` |
+| `update_profile` | Update your own WhatsApp display push name or status text | `push_name: String?`, `status_text: String?` | `false / false / true / true` |
+| `list_newsletters` | List subscribed WhatsApp Channels / Newsletters | none | `true / false / true / false` |
+| `manage_newsletter` | Join, leave, mute, or unmute a WhatsApp Channel / Newsletter | `newsletter_jid*: String`, `action*: String` (`"join"`, `"leave"`, `"mute"`, `"unmute"`) | `false / false / true / true` |
+
+### `business` Toolset (3 Tools, Opt-In)
+
+| Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
+| :--- | :--- | :--- | :--- |
+| `get_business_catalog` | Browse a WhatsApp Business catalog | `jid*: String`, `limit: u32?` (`20`), `after: String?` | `true / false / true / false` |
+| `get_business_collections` | Browse a WhatsApp Business storefront collections | `jid*: String`, `limit: u32?` (`20`), `after: String?` | `true / false / true / false` |
+| `get_business_order` | Fetch details for a WhatsApp Business order | `jid*: String`, `order_id*: String`, `token*: String` | `true / false / true / false` |
+
+---
 
 ## 2. CLI Subcommands
 
 | Subcommand | Role | Exit Behavior |
 | :--- | :--- | :--- |
-| `whatsapp-mcp-rs daemon [OPTIONS]` | Starts the WhatsApp Web supervisor, HTTP control API, pairing endpoints, and optional `/mcp` Streamable HTTP transport | Runs until `SIGINT`/`SIGTERM` or terminal protocol state; cleans `.api_url` on exit |
+| `whatsapp-mcp-rs daemon [OPTIONS]` | Starts the WhatsApp Web supervisor, HTTP control API, pairing/unlock endpoints, optional `/mcp` Streamable HTTP transport, signed webhook dispatcher, and background release watcher | Runs until `SIGINT`/`SIGTERM` or terminal protocol state; removes `.api_url` on exit |
 | `whatsapp-mcp-rs mcp [OPTIONS]` | Starts the `stdio` JSON-RPC MCP server; logs strictly to `stderr`; triggers read-only LID sync if `lid_mappings == 0` | Runs until stdin closes |
-| `whatsapp-mcp-rs health [OPTIONS]` | Fetches `/api/health` and prints formatted JSON diagnostics | `0` on success, non-zero if unreachable |
+| `whatsapp-mcp-rs health [OPTIONS]` | Fetches `/api/health` and prints formatted JSON diagnostics (including staged update status) | `0` on success, non-zero if unreachable |
 | `whatsapp-mcp-rs stats [OPTIONS]` | Fetches `/api/stats` (falls back to local `messages.db` if daemon is offline) and prints resource + per-tool telemetry table or `--json` | `0` on success |
-| `whatsapp-mcp-rs doctor [OPTIONS]` | Audits `store_dir` (`700`) and `.api_token` (`600`), `.api_url` origin, SQLite WAL + LID count, `session.db`, daemon `/api/health`, `ffmpeg`, and `whisper` | `0` if 0 failures, `1` if any `[FAIL]` check |
+| `whatsapp-mcp-rs browsers` | Detects installed desktop browsers (Chrome, Chromium, Brave, Edge, Firefox, Safari) | `0` |
+| `whatsapp-mcp-rs set-lock-code [OPTIONS]` | Prompts with hidden terminal input to save a local PBKDF2-HMAC-SHA512 secret code for restricted/locked chats | `0` on success, non-zero on mismatch/empty |
+| `whatsapp-mcp-rs unlock [OPTIONS]` | Temporarily unlocks restricted/locked chats on the running daemon via hidden terminal input (`--ttl-seconds` default `360`, clamped `180..=900`) | `0` on success |
+| `whatsapp-mcp-rs lock [OPTIONS]` | Immediately re-locks restricted/locked chats on the running daemon | `0` on success |
+| `whatsapp-mcp-rs doctor [OPTIONS]` | Audits `store_dir` (`700`), `.api_token` (`600`), `.api_url`, SQLite WAL + LID count, `session.db` health (`wa_app_version`, `pending_e2ee_retries`), staged updates (`restart_pending`), daemon `/api/health`, installed browsers, `ffmpeg`, and `whisper` | `0` if 0 failures, `1` if any `[FAIL]` check |
+| `whatsapp-mcp-rs vault export [OPTIONS]` | Exports `chats`, `messages`, `contacts`, and `lid_mappings` into an atomic `0600` `.wmv` bundle with mandatory SHA-256 and optional HMAC-SHA256 | `0` on success |
+| `whatsapp-mcp-rs vault merge [OPTIONS]` | Verifies SHA-256 (and optional HMAC-SHA256) and idempotently merges a `.wmv` bundle into local `messages.db` | `0` on success |
+
+---
 
 ## 3. Configuration Reference and Precedence
 
@@ -69,79 +148,120 @@ Resolution order from highest to lowest priority:
 
 | Flag | Env Var | Subcommands | Default | Allowed Values / Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `--store-dir` | `WA_MCP_STORE_DIR` | All | `./store` | Directory path (`0700` enforced on Unix) |
+| `--store-dir` | `WA_MCP_STORE_DIR` | `daemon`, `mcp`, `health`, `stats`, `set-lock-code`, `unlock`, `lock`, `doctor`, `vault export`, `vault merge` | `./store` | Directory path (`0700` enforced on Unix) |
 | `--api-bind` | `WA_MCP_API_BIND` | `daemon` | `127.0.0.1:18785` | Host and port for HTTP listener |
 | `--strict-port` | `WA_MCP_STRICT_PORT` | `daemon` | `false` | Fail on `AddrInUse` instead of ephemeral `:0` fallback |
-| `--api-url` | `WA_MCP_API_URL` | `mcp`, `health`, `stats`, `doctor` | Auto `.api_url` / `http://127.0.0.1:18785` | Base URL of daemon HTTP API |
-| `--api-token` | `WA_MCP_API_TOKEN` | All | `store/.api_token` | Non-empty secret string |
+| `--allow-remote` | `WA_ALLOW_REMOTE` | `daemon` | `false` | Explicitly allow binding outside loopback (requires `--api-token` / `.api_token` `>= 16` chars) |
+| `--allowed-hosts` | `MCP_ALLOWED_HOSTS` | `daemon` | `localhost,127.0.0.1,::1` (+ bound host) | Comma-separated allowed `Host`/`Origin` entries (supports `*`) |
+| `--api-url` | `WA_MCP_API_URL` | `mcp`, `health`, `stats`, `unlock`, `lock`, `doctor` | Auto `.api_url` / `http://127.0.0.1:18785` | Base URL of daemon HTTP API |
+| `--api-token` | `WA_MCP_API_TOKEN` | `daemon`, `mcp`, `health`, `stats`, `unlock`, `lock`, `doctor` | `store/.api_token` | Non-empty secret string |
 | `--enable-http-mcp` | `WA_ENABLE_HTTP_MCP` | `daemon` | `true` | Mounts `/mcp` Streamable HTTP MCP endpoint |
-| `--toolsets` | `WA_MCP_TOOLSETS` | `daemon`, `mcp` | `default` | `default`, `all`, or comma-separated `core,messaging,media,admin,groups,contacts,business` |
+| `--toolsets` | `WA_MCP_TOOLSETS` | `daemon`, `mcp` | `default` | `default`, `lean` (`compact`), `all`, or comma-separated `core,messaging,media,admin,groups,contacts,business` |
 | `--read-only` | `WA_MCP_READ_ONLY` | `daemon`, `mcp` | `false` | Removes mutating tools and rejects HTTP writes |
 | `--allow-recipients` | `WA_ALLOW_RECIPIENTS` | `daemon`, `mcp` | None | Comma-separated phone numbers or JIDs |
 | `--allow-chats` | `WA_ALLOW_CHATS` | `daemon`, `mcp` | None | Comma-separated chat JIDs for read+write scoping |
 | `--send-dirs` | `WA_SEND_DIRS` | `daemon`, `mcp` | None | Path-list (`:` on Unix, `;` on Windows) of canonical allowed directories |
 | `--confirm-send` | `WA_CONFIRM_SEND` | `daemon`, `mcp` | `false` | Enables two-step draft + `confirm_send` token flow |
-| `--no-scrub` | `WA_NO_SCRUB` | `daemon`, `mcp` | `false` | Disables Unicode spoofing scrubber (scrubbing is on by default) |
+| `--no-scrub` | `WA_NO_SCRUB` | `daemon`, `mcp` | `false` | Disables inbound scrubbing and fencing (sets `UntrustedFenceMode::Off`) |
+| `--untrusted-fence` | `WA_UNTRUSTED_FENCE` | `daemon`, `mcp` | `compat` | Prompt-injection fencing mode: `compat`, `strict`, or `off` |
+| `--max-sends-per-minute` | `WA_MAX_SENDS_PER_MINUTE` | `daemon`, `mcp` | `30` | Sliding-window outbound rate limit per minute (`0` disables) |
+| `--dedup-window-secs` | `WA_DEDUP_WINDOW_SECS` | `daemon`, `mcp` | `30` | Duplicate-send cooldown window in seconds (`0` disables cooldown while keeping in-flight lock active) |
+| `--online-presence` | `WA_ONLINE_PRESENCE` | `daemon` | `false` | Advertise online presence instead of stealth `unavailable` presence |
 | `--qr-mode` | `WA_QR_MODE` | `daemon` | `web` | `web`, `terminal`, or `none` |
+| `--browser` | `WA_BROWSER` | `daemon` | `auto` | `auto`, `chrome`, `chromium`, `brave`, `edge`, `firefox`, `safari`, `system` |
+| `--browser-bin` (`--chrome-bin`) | `WA_BROWSER_BIN` | `daemon` | None | Explicit path to browser binary |
 | `--pair-phone` | `WA_PAIR_PHONE` | `daemon` | None | Phone digits with country code (`>= 7` digits) |
-| `--device-name` | `WA_DEVICE_NAME` | `daemon` | `whatsapp-mcp-rs (<OS>) [<4-char-host>]` | Device label shown in Linked Devices following WhatsApp style (e.g. `whatsapp-mcp-rs (Linux) [work]`) |
+| `--device-name` | `WA_DEVICE_NAME` | `daemon` | `whatsapp-mcp-rs (<OS>) [<4-char-host>]` | Device label shown in Linked Devices |
 | `--device-tag` | `WA_DEVICE_TAG` | `daemon` | First 4 chars of hostname | Overrides `[tag]` suffix; pass `none` or `""` to omit |
 | `--device-platform` | `WA_DEVICE_PLATFORM` | `daemon` | `desktop` | `desktop`, `chrome`, `firefox`, `safari`, `edge`, `opera`, `catalina` |
 | `--wa-version` | `WA_VERSION` | `daemon` | Auto `sw.js` | `MAJOR.MINOR.PATCH` string |
+| `--webhook-url` | `WA_WEBHOOK_URL` | `daemon` | None | HTTPS URL for signed outbound event webhooks (SSRF-guarded) |
+| `--webhook-secret` | `WA_WEBHOOK_SECRET` | `daemon` | None | HMAC-SHA256 signing secret for `X-WA-Signature-256` |
+| `--webhook-events` | `WA_WEBHOOK_EVENTS` | `daemon` | `message,connection` | Comma-separated event types (`message,connection` or `*`) |
+| `--webhook-include-content` | `WA_WEBHOOK_INCLUDE_CONTENT` | `daemon` | `false` | Opt-in: include message text body in `message` webhook payloads |
+| *(env only)* | `WA_NO_UPDATE_CHECK` | `daemon` | `false` | Set `1`, `true`, or `yes` to disable the 6h background GitHub Release watcher |
+| `--output` | none | `vault export` | *(required)* | Output `.wmv` file path (`0600` on Unix) |
+| `--input` | none | `vault merge` | *(required)* | Input `.wmv` file path |
+| `--passphrase` | `WA_VAULT_PASSPHRASE` | `vault export`, `vault merge` | None | Passphrase for HMAC-SHA256 tamper authentication (prefer env var) |
+| `--ttl-seconds` | none | `unlock` | `360` | Unlock TTL in seconds (clamped `180..=900`) |
 | `--window-hours` | none | `stats` | `24` | Clamped `1..=8760` hours |
 | `--json` | none | `stats` | `false` | Emit raw `UsageSummary` JSON |
 
-## 4. HTTP Control Plane and Streamable HTTP `/mcp`
+---
 
-All `/api/*` and `/mcp` routes enforce `Authorization: Bearer <token>` (`401 Unauthorized` when missing or mismatched).
+## 4. HTTP Control Plane, Webhooks, and Streamable HTTP `/mcp`
+
+All HTTP routes pass through the global `enforce_host_origin_mw` (`AllowedHostsPolicy`), returning **`403 Forbidden`** when a `Host` or `Origin` header is not allowlisted. All `/api/*` and `/mcp` routes additionally enforce `Authorization: Bearer <token>` (`401 Unauthorized` when missing or mismatched).
+
+### Core, Session, Updater, and Rich Messaging Routes
 
 | Method & Path | Purpose | Status Codes |
 | :--- | :--- | :--- |
-| `GET /api/health` | JSON `HealthResponse` (`protocol` + `store`) | `200`, `401` |
-| `GET /api/stats?window_hours=24` | JSON `UsageSummary` (`resources`, `store`, `by_tool`) | `200`, `401` |
-| `GET /api/groups` | List participating `GroupInfo` records | `200`, `401`, `502` |
-| `POST /api/send` | Send text (`typing_seconds`, `reply_to_message_id`, `mentions`) or `media_path` (sandboxed) | `200`, `400`, `401`, `404`, `502` |
-| `POST /api/send-audio` | Send Ogg Opus PTT voice note (`media_path` sandboxed) | `200`, `400`, `401`, `404`, `502` |
-| `POST /api/send-poll` | Create interactive poll (`recipient`, `question`, `options`, `selectable_count`) | `200`, `400`, `401`, `502` |
-| `POST /api/download` | Download media (`message_id`, `chat_jid`, `transcribe`) | `200`, `400`, `401`, `404`, `502` |
-| `POST /api/react` | Send or remove reaction | `200`, `400`, `401`, `502` |
-| `POST /api/edit` | Edit sent message text | `200`, `400`, `401`, `502` |
-| `POST /api/delete` | Revoke message for everyone | `200`, `400`, `401`, `502` |
-| `POST /api/forward` | Forward stored message | `200`, `400`, `401`, `404`, `502` |
-| `POST /api/mark-read` | Mark message IDs as read | `200`, `400`, `401`, `502` |
-| `POST /api/fetch-history` | Request history backfill from primary phone | `200`, `400`, `401`, `404`, `502` |
-| `POST / GET /mcp` | `rmcp` Streamable HTTP MCP transport (`Host` loopback allowlist + `Origin` rejection) | `200`, `401`, `421` (invalid Host/Origin) |
-| `GET /qr?token=...` | One-time HTML QR pairing view (`Cache-Control: no-store`, `X-Frame-Options: DENY`, auto `es`/`en` i18n) | `200`, `403`, `410` (already linked) |
+| `GET /api/health` | JSON `HealthResponse` (`protocol`, `store`, `update`) | `200`, `401`, `403` |
+| `GET /api/stats?window_hours=24` | JSON `UsageSummary` (`resources`, `store`, `by_tool`) | `200`, `401`, `403` |
+| `POST /api/auth/relink` | Trigger hot session relink (`wait_seconds`, `open_browser`; disabled in `--read-only`) | `200`, `400`, `401`, `403`, `502` |
+| `POST /api/update/check` | Query or launch background release check (`background`) | `200`, `401`, `403`, `502` |
+| `POST /api/update/apply` | Apply staged update and schedule graceful restart (`confirm_restart`; disabled in `--read-only`) | `200`, `400`, `401`, `403`, `502` |
+| `GET /api/groups` | List participating `GroupInfo` records (respects `--allow-chats` and locked chats) | `200`, `401`, `403`, `502` |
+| `POST /api/send` | Send text (`typing_seconds`, `reply_to_message_id`, `mentions`) or `media_path` (sandboxed) | `200`, `400`, `401`, `403`, `404`, `502` |
+| `POST /api/send-audio` | Send Ogg Opus PTT voice note (`media_path` sandboxed) | `200`, `400`, `401`, `403`, `404`, `502` |
+| `POST /api/send-poll` | Create interactive poll (`recipient`, `question`, `options`, `selectable_count`) | `200`, `400`, `401`, `403`, `502` |
+| `POST /api/send-location` | Send GPS map pin (`recipient`, `latitude`, `longitude`, `name`, `address`) | `200`, `400`, `401`, `403`, `502` |
+| `POST /api/send-contact` | Send vCard 3.0 contact (`recipient`, `display_name`, `phone_number`, `organization`) | `200`, `400`, `401`, `403`, `502` |
+| `POST /api/download` | Download media (`message_id`, `chat_jid`, `transcribe`) | `200`, `400`, `401`, `403`, `404`, `502` |
+| `POST /api/react` | Send or remove reaction | `200`, `400`, `401`, `403`, `502` |
+| `POST /api/edit` | Edit sent message text | `200`, `400`, `401`, `403`, `502` |
+| `POST /api/delete` | Revoke message for everyone | `200`, `400`, `401`, `403`, `502` |
+| `POST /api/forward` | Forward stored message | `200`, `400`, `401`, `403`, `404`, `502` |
+| `POST /api/mark-read` | Mark message IDs as read | `200`, `400`, `401`, `403`, `502` |
+| `POST /api/fetch-history` | Request history backfill from primary phone | `200`, `400`, `401`, `403`, `404`, `502` |
+
+### Extended Domain Routes
+
+| Category | Endpoints (`Authorization: Bearer <token>`) |
+| :--- | :--- |
+| **Chat & Message Organization** | `POST /api/chat/archive`, `POST /api/chat/pin`, `POST /api/chat/mute`, `POST /api/chat/lock`, `POST /api/chat/mark-read`, `POST /api/chat/clear`, `POST /api/chat/delete`, `POST /api/message/star`, `POST /api/message/delete-for-me` |
+| **Statuses** | `POST /api/status/text`, `POST /api/status/media`, `POST /api/status/revoke` |
+| **Polls & Events** | `POST /api/poll/vote`, `POST /api/poll/results`, `POST /api/event/create`, `POST /api/event/respond` |
+| **Groups** | `POST /api/group/info`, `POST /api/group/create`, `POST /api/group/subject`, `POST /api/group/description`, `POST /api/group/participants`, `POST /api/group/invite-link`, `POST /api/group/requests`, `POST /api/group/leave` |
+| **Contacts, Profile & Channels** | `POST /api/contact/save`, `POST /api/contact/remove`, `GET /api/contacts/blocked`, `POST /api/contact/block`, `POST /api/contacts/check-numbers`, `POST /api/profile/picture`, `POST /api/profile/update`, `GET /api/newsletters`, `POST /api/newsletter/manage` |
+| **Business** | `POST /api/business/catalog`, `POST /api/business/collections`, `POST /api/business/order` |
+| **Locked Chats API** | `GET /api/locked/status`, `POST /api/locked/request-unlock`, `POST /api/locked/verify`, `POST /api/locked/lock` |
+
+### Pairing, Local UI, and Streamable HTTP `/mcp`
+
+| Method & Path | Purpose | Status Codes |
+| :--- | :--- | :--- |
+| `POST / GET /mcp` | `rmcp` Streamable HTTP MCP transport (`Host`/`Origin` allowlist + Bearer auth + `enforce_origin_validation`) | `200`, `401`, `403`, `421` |
+| `GET /qr?token=...` | One-time HTML QR pairing view (`Cache-Control: no-store`, `X-Frame-Options: DENY`, auto `es`/`en` i18n, includes **Relink Session** control when expired) | `200`, `403`, `410` (already linked) |
 | `GET /qr/ws?token=...` | Exclusive WebSocket pairing stream (`SocketLease`) | `101`, `403`, `409` (active socket), `410` |
+| `POST /qr/relink?token=...` | Consumes single-use `expired_relink_token` to reset session and return fresh `qr_url` (disabled in `--read-only`) | `200`, `403`, `410`, `502` |
 | `GET / POST /unlock?token=...` | Zero-oracle local restricted-chat unlock view and PBKDF2 verifier (`no-store`, `DENY`, auto `es`/`en` i18n) | `200`, `400`, `403`, `429` |
 | `GET /assets/logo.png` | Embedded brand logo PNG (`image/png`, `X-Content-Type-Options: nosniff`) | `200` |
-| `GET/POST /api/locked/*` | Daemon locked-chat session control (`status`, `request-unlock`, `verify`, `lock`; Bearer auth) | `200`, `400`, `401` |
 
-## 6. v0.4.0 Additions
+### 4.1 Outbound Webhooks Contract
 
-### New CLI Subcommands and Flags
-- `whatsapp-mcp-rs browsers`: detect installed desktop browsers (Chrome, Chromium, Brave, Edge, Firefox, Safari).
-- `whatsapp-mcp-rs set-lock-code`: configure a local PBKDF2-HMAC-SHA512 secret code for restricted/locked chats.
-- `whatsapp-mcp-rs unlock [--ttl-seconds 360]` / `whatsapp-mcp-rs lock`: temporarily unlock (default 6 min, min 3 min, max 15 min; browser `/unlock` form offers `6 / 7 / 8 / 9 min` quick badges, a custom `3-15 min` progress slider, and a secret-code visibility toggle) or immediately re-lock restricted chats on the running daemon via hidden terminal input.
-- `daemon --browser <auto|chrome|chromium|brave|edge|firefox|safari|system>` (`WA_BROWSER`) and `--browser-bin <PATH>` (`WA_BROWSER_BIN`).
-- `daemon` / `mcp --max-sends-per-minute <N>` (`WA_MAX_SENDS_PER_MINUTE`, default `30`, `0` disables) for anti-ban outbound send rate limiting.
-- `--toolsets` now defaults to `default` (`core,messaging,media,admin`), with opt-in `groups`, `contacts`, and `business` toolsets (or `all`).
+When `--webhook-url` (`WA_WEBHOOK_URL`) is configured, `WebhookDispatcher` delivers asynchronous JSON events over a bounded 256-entry queue with up to 3 retry attempts (`200 ms`, `600 ms`, `1800 ms` backoff), 10-second timeout, zero HTTP redirects, SSRF host/IP filtering, and DNS-pinned socket resolution (`reqwest::ClientBuilder::resolve`).
 
-### New MCP Tools by Toolset
-- **`core` (default):** `unlock_locked_chats`, `lock_locked_chats`, `list_calls`, `list_statuses`, `get_poll_results`, plus `list_chats` filters (`unread_only`, `include_archived`, `archived_only`, `locked_only`) and `list_messages` filter (`starred_only`).
-- **`messaging` (default):** `send_location`, `send_contact`, `vote_poll`, `create_event`, `respond_event`.
-- **`media` (default):** `post_status`, `revoke_status`, plus `download_media(inline_image: true)` and MIME extension preservation.
-- **`admin` (default):** `archive_chat`, `pin_chat`, `mute_chat`, `lock_chat`, `star_message`, `mark_chat_as_read`, `delete_message_for_me`, `clear_chat`, `delete_chat`.
-- **`groups` (opt-in):** `get_group_info`, `create_group`, `update_group_subject`, `update_group_description`, `manage_group_participants`, `get_group_invite_link`, `get_group_membership_requests`, `leave_group`.
-- **`contacts` (opt-in):** `save_contact`, `remove_contact`, `list_blocked_contacts`, `set_contact_blocked`, `get_profile_picture`, `update_profile`, `list_newsletters`, `manage_newsletter`.
-- **`business` (opt-in):** `get_business_catalog`, `get_business_collections`, `get_business_order`.
+- **Subscribed event types (`--webhook-events`):** `message`, `connection` (default `message,connection`; `*` subscribes to all).
+- **Privacy default:** `message` payloads omit message body text unless `--webhook-include-content` (`WA_WEBHOOK_INCLUDE_CONTENT=true`) is enabled.
+- **JSON Envelope:** `{"delivery_id":"<uuid>","event":"message|connection","timestamp":<unix_secs>,"data":{...}}`
+- **HTTP Headers:** `Content-Type: application/json`, `X-WA-Event`, `X-WA-Delivery-Id`, `X-WA-Timestamp`, and `X-WA-Signature-256: sha256=<64-hex>` (when `--webhook-secret` is set).
+- **Signature formula:** `HMAC-SHA256(secret, "{timestamp}." || raw_body)`.
 
-### New Daemon HTTP Endpoints
-- Locked chats: `GET /api/locked/status`, `POST /api/locked/request-unlock`, `POST /api/locked/verify`, `POST /api/locked/lock`, `GET /unlock?token=...`, `POST /unlock?token=...`.
-- Chat and message organization: `/api/chat/{archive,pin,mute,lock,mark-read,clear,delete}`, `/api/message/{star,delete-for-me}`.
-- Statuses, polls, and events: `/api/status/{text,media,revoke}`, `/api/poll/{vote,results}`, `/api/event/{create,respond}`.
-- Groups, contacts, newsletters, business, and rich messaging: `/api/send-location`, `/api/send-contact`, `/api/group/{info,create,subject,description,participants,invite-link,requests,leave}`, `/api/contact/{save,remove,block}`, `GET /api/contacts/blocked`, `/api/profile/{picture,update}`, `GET /api/newsletters`, `/api/newsletter/manage`, `/api/business/{catalog,collections,order}`.
+---
 
-### MCP Resources and Prompts
-- **Resources (`resources/list`, `resources/read`):** `whatsapp://health`, `whatsapp://chats/recent`, `whatsapp://chats/unread`.
-- **Prompts (`prompts/list`, `prompts/get`):** `unread_digest`, `chat_summary` (`chat_jid`), `draft_reply` (`chat_jid`, optional `tone`).
+## 5. MCP Resources, Live Subscriptions (`2026-07-28`), and Prompts
+
+- **Resources (`resources/list`, `resources/read`):**
+  - `whatsapp://health`: live protocol status, `connected_jid`, version source, reconnect stats, SQLite counts, and staged update state.
+  - `whatsapp://chats/recent`: top 20 recent visible chats (honors `--allow-chats`, Unicode fencing, and locked-chat invisibility).
+  - `whatsapp://chats/unread`: visible chats with unread messages or `marked_as_unread`.
+- **Live Resource Subscriptions (`resources/subscribe`):**
+  - Enabled via `ServerCapabilities::builder().enable_resources_subscribe()`.
+  - `accepted_subscription_filter` accepts any subset of `whatsapp://health`, `whatsapp://chats/recent`, and `whatsapp://chats/unread`.
+  - `listen` polls store message/chat counts and gateway connection state every `1500 ms`, pushing `notifications/resources/updated` only on real state changes.
+- **Prompts (`prompts/list`, `prompts/get`):**
+  - `unread_digest`
+  - `chat_summary` (`chat_jid*`)
+  - `draft_reply` (`chat_jid*`, optional `tone`)

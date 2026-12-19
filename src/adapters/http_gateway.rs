@@ -9,13 +9,14 @@ use tracing::debug;
 
 use crate::domain::models::{
     ActionResult, BlockedContactInfo, BusinessPayload, DownloadResult, GroupDetails, GroupInfo,
-    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary, PollResults,
-    ProfilePictureInfo, SendResult,
+    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary,
+    NumberCheckResult, PollResults, ProfilePictureInfo, RelinkStatus, SendResult,
 };
 use crate::domain::security::{
     INTERNAL_AUDITED_HEADER, load_existing_api_token, read_active_api_url,
 };
 use crate::domain::telemetry::UsageSummary;
+use crate::domain::updater::{UpdateApplyResult, UpdateStatus};
 use crate::error::{AppError, AppResult};
 use crate::ports::gateway::WhatsAppGateway;
 
@@ -377,13 +378,24 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
         media_path: &str,
         caption: Option<&str>,
     ) -> AppResult<SendResult> {
+        self.send_file_with_reply(recipient, media_path, caption, None)
+            .await
+    }
+
+    async fn send_file_with_reply(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        caption: Option<&str>,
+        reply_to_message_id: Option<&str>,
+    ) -> AppResult<SendResult> {
         self.post_json(
             "/api/send",
             &SendRequestBody {
                 recipient,
                 message: caption,
                 media_path: Some(media_path),
-                reply_to_message_id: None,
+                reply_to_message_id,
                 mentions: None,
                 typing_seconds: 0,
             },
@@ -1023,6 +1035,45 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
                 "phone_number": phone_number,
                 "organization": organization,
             }),
+        )
+        .await
+    }
+
+    async fn check_numbers(&self, phones: &[String]) -> AppResult<Vec<NumberCheckResult>> {
+        self.post_json(
+            "/api/contacts/check-numbers",
+            &serde_json::json!({ "phones": phones }),
+        )
+        .await
+    }
+
+    async fn trigger_relink(
+        &self,
+        wait_seconds: u64,
+        open_browser: bool,
+    ) -> AppResult<RelinkStatus> {
+        self.post_json(
+            "/api/auth/relink",
+            &serde_json::json!({
+                "wait_seconds": wait_seconds,
+                "open_browser": open_browser,
+            }),
+        )
+        .await
+    }
+
+    async fn check_update(&self, background: bool) -> AppResult<UpdateStatus> {
+        self.post_json(
+            "/api/update/check",
+            &serde_json::json!({ "background": background }),
+        )
+        .await
+    }
+
+    async fn apply_update(&self, confirm_restart: bool) -> AppResult<UpdateApplyResult> {
+        self.post_json(
+            "/api/update/apply",
+            &serde_json::json!({ "confirm_restart": confirm_restart }),
         )
         .await
     }

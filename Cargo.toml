@@ -2,6 +2,7 @@
 name = "whatsapp-mcp-rs"
 version = "0.4.0"
 edition = "2024"
+rust-version = "1.95"
 description = "High-performance native Rust WhatsApp daemon and MCP server built on whatsapp-rust and rmcp"
 license = "MIT"
 
@@ -14,7 +15,7 @@ name = "whatsapp-mcp-rs"
 path = "src/main.rs"
 
 [dependencies]
-whatsapp-rust = "0.8"
+whatsapp-rust = "0.9"
 rmcp = { version = "3.12", features = [
     "server",
     "macros",
@@ -45,9 +46,21 @@ base64 = "0.22"
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+criterion = "0.5"
+
+[[bench]]
+name = "core_benchmarks"
+harness = false
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"

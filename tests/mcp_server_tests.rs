@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,7 +36,11 @@ impl WhatsAppGateway for TestGateway {
             protocol: HealthSnapshot {
                 status: ConnectionStatus::Connected,
                 connected_jid: Some("15550001111@s.whatsapp.net".to_string()),
+                connected_lid: None,
                 version_source: VersionSource::AutoSwJs,
+                wa_app_version: None,
+                wa_version_fetched_at: None,
+                pending_e2ee_retries: 0,
                 app_version_fallback: false,
                 reconnect_attempts: 0,
                 started_at: Utc::now(),
@@ -45,6 +51,7 @@ impl WhatsAppGateway for TestGateway {
                 uptime_seconds: 1,
             },
             store: StoreStats::default(),
+            update_status: None,
         })
     }
 
@@ -337,6 +344,7 @@ fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
     let names: BTreeSet<String> = tools.iter().map(|t| t.name.to_string()).collect();
 
     let expected = [
+        "discover_tools",
         "get_health",
         "get_usage_stats",
         "search_contacts",
@@ -400,6 +408,10 @@ fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
         "get_business_catalog",
         "get_business_collections",
         "get_business_order",
+        "check_numbers",
+        "relink_session",
+        "check_update",
+        "apply_update",
     ];
 
     assert_eq!(names.len(), expected.len());
@@ -427,14 +439,32 @@ fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
     let dir = TempDir::new().unwrap();
     let store = SqliteMessageStore::open(&dir.path().join("filter.db")).unwrap();
 
-    // Default confirm_send=false hides confirm_send AND keeps opt-in groups/contacts/business disabled (43 active tools)
+    // Default confirm_send=false hides confirm_send AND keeps opt-in groups/contacts/business disabled (47 active tools)
     let default_srv = WhatsAppMcpServer::new(store.clone(), Arc::new(TestGateway));
-    assert_eq!(default_srv.active_tools().len(), 43);
+    assert_eq!(default_srv.active_tools().len(), 47);
     assert!(
         !default_srv
             .active_tools()
             .iter()
             .any(|t| t.name == "get_group_info" || t.name == "get_business_catalog")
+    );
+
+    // Lean preset exposes 14 ultra-compact essential tools including discover_tools
+    let lean_srv = WhatsAppMcpServer::new_with_options(
+        store.clone(),
+        Arc::new(TestGateway),
+        SecurityPolicy::default(),
+        ToolsetsFilter::parse("lean").unwrap(),
+        None,
+        "mcp-stdio".to_string(),
+        dir.path().to_path_buf(),
+    );
+    assert_eq!(lean_srv.active_tools().len(), 14);
+    assert!(
+        lean_srv
+            .active_tools()
+            .iter()
+            .any(|t| t.name == "discover_tools")
     );
 
     // Opt-in toolsets activate cleanly when explicitly requested
@@ -447,7 +477,7 @@ fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
         "mcp-stdio".to_string(),
         dir.path().to_path_buf(),
     );
-    assert_eq!(all_srv.active_tools().len(), 62);
+    assert_eq!(all_srv.active_tools().len(), 67);
     assert!(
         all_srv
             .active_tools()
@@ -461,7 +491,7 @@ fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
             .any(|t| t.name == "get_business_catalog")
     );
 
-    // core-only toolset exposes 16 read/lock tools
+    // core-only toolset exposes 17 read/lock/discovery tools
     let core_srv = WhatsAppMcpServer::new_with_options(
         store.clone(),
         Arc::new(TestGateway),
@@ -471,7 +501,7 @@ fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
         "mcp-stdio".to_string(),
         dir.path().to_path_buf(),
     );
-    assert_eq!(core_srv.active_tools().len(), 16);
+    assert_eq!(core_srv.active_tools().len(), 17);
 
     // read_only=true removes all mutating tools cleanly while keeping read & local lock controls
     let ro_srv = WhatsAppMcpServer::new_with_policy(
@@ -625,6 +655,7 @@ async fn mcp_tool_invocations_read_sqlite_and_run_all_actions() {
                 recipient: "15550002222".to_string(),
                 media_path: token_path.to_string_lossy().to_string(),
                 caption: None,
+                reply_to_message_id: None,
             }))
             .await
             .is_err()
@@ -635,6 +666,7 @@ async fn mcp_tool_invocations_read_sqlite_and_run_all_actions() {
             recipient: "15550002222".to_string(),
             media_path: sample_pdf.to_string_lossy().to_string(),
             caption: Some("Prueba".to_string()),
+            reply_to_message_id: None,
         }))
         .await
         .unwrap();
@@ -1480,6 +1512,10 @@ async fn send_location_send_contact_inline_image_rate_limit_and_capabilities_wor
             chat_jid: "15550002222@s.whatsapp.net".to_string(),
             transcribe: Some(false),
             inline_image: Some(true),
+            extract_text: None,
+            inline_audio: None,
+            max_pages: None,
+            max_frames: None,
         }))
         .await
         .unwrap();
@@ -1596,4 +1632,162 @@ async fn send_location_send_contact_inline_image_rate_limit_and_capabilities_wor
     let unlock_err = unlock_res.unwrap_err();
     assert!(!unlock_err.message.contains("No tienes chats ocultos"));
     assert!(!unlock_err.message.contains("no secret code"));
+}
+
+#[tokio::test]
+async fn download_media_does_not_double_wrap_benign_transcript() {
+    struct AudioTranscriptGateway {
+        audio_path: String,
+    }
+
+    #[async_trait]
+    impl WhatsAppGateway for AudioTranscriptGateway {
+        async fn health(&self) -> AppResult<HealthResponse> {
+            TestGateway.health().await
+        }
+        async fn usage_stats(&self, w: u64) -> AppResult<UsageSummary> {
+            TestGateway.usage_stats(w).await
+        }
+        async fn send_text(
+            &self,
+            r: &str,
+            m: &str,
+            q: Option<&str>,
+            mn: &[String],
+            t: u8,
+        ) -> AppResult<SendResult> {
+            TestGateway.send_text(r, m, q, mn, t).await
+        }
+        async fn send_file(&self, r: &str, p: &str, c: Option<&str>) -> AppResult<SendResult> {
+            TestGateway.send_file(r, p, c).await
+        }
+        async fn send_audio(&self, r: &str, p: &str) -> AppResult<SendResult> {
+            TestGateway.send_audio(r, p).await
+        }
+        async fn send_poll(&self, r: &str, q: &str, o: &[String], c: u32) -> AppResult<SendResult> {
+            TestGateway.send_poll(r, q, o, c).await
+        }
+        async fn send_location(
+            &self,
+            r: &str,
+            lat: f64,
+            lon: f64,
+            n: Option<&str>,
+            a: Option<&str>,
+        ) -> AppResult<SendResult> {
+            TestGateway.send_location(r, lat, lon, n, a).await
+        }
+        async fn send_contact(
+            &self,
+            r: &str,
+            n: &str,
+            p: &str,
+            o: Option<&str>,
+        ) -> AppResult<SendResult> {
+            TestGateway.send_contact(r, n, p, o).await
+        }
+        async fn download_media(
+            &self,
+            _message_id: &str,
+            _chat_jid: &str,
+            _transcribe: bool,
+        ) -> AppResult<DownloadResult> {
+            Ok(DownloadResult {
+                success: true,
+                message: "ok".to_string(),
+                file_path: Some(self.audio_path.clone()),
+                mime_type: Some("audio/ogg".to_string()),
+                transcript: Some("Hola, nos vemos mañana a las 10".to_string()),
+            })
+        }
+        async fn react_message(
+            &self,
+            c: &str,
+            m: &str,
+            e: &str,
+            s: Option<&str>,
+            f: bool,
+        ) -> AppResult<ActionResult> {
+            TestGateway.react_message(c, m, e, s, f).await
+        }
+        async fn edit_message(&self, c: &str, m: &str, t: &str) -> AppResult<ActionResult> {
+            TestGateway.edit_message(c, m, t).await
+        }
+        async fn delete_message(
+            &self,
+            c: &str,
+            m: &str,
+            a: Option<&str>,
+        ) -> AppResult<ActionResult> {
+            TestGateway.delete_message(c, m, a).await
+        }
+        async fn forward_message(&self, s: &str, m: &str, t: &str) -> AppResult<SendResult> {
+            TestGateway.forward_message(s, m, t).await
+        }
+        async fn mark_read(
+            &self,
+            c: &str,
+            ids: &[String],
+            s: Option<&str>,
+        ) -> AppResult<ActionResult> {
+            TestGateway.mark_read(c, ids, s).await
+        }
+        async fn fetch_history(&self, c: &str, n: u32) -> AppResult<ActionResult> {
+            TestGateway.fetch_history(c, n).await
+        }
+        async fn list_groups(&self) -> AppResult<Vec<GroupInfo>> {
+            TestGateway.list_groups().await
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let media_dir = dir.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let ogg_path = media_dir.join("voice.ogg");
+    std::fs::write(&ogg_path, b"OggS\x00\x02dummy-opus-payload").unwrap();
+
+    let store = SqliteMessageStore::open(&dir.path().join("audio.db")).unwrap();
+    let srv = WhatsAppMcpServer::new_with_options(
+        store,
+        Arc::new(AudioTranscriptGateway {
+            audio_path: ogg_path.to_string_lossy().to_string(),
+        }),
+        SecurityPolicy::default(),
+        ToolsetsFilter::default_enabled(),
+        None,
+        "mcp-stdio".to_string(),
+        dir.path().to_path_buf(),
+    );
+
+    let out = srv
+        .download_media(Parameters(
+            whatsapp_mcp_rs::mcp::server::DownloadMediaArgs {
+                message_id: "m-voice-1".to_string(),
+                chat_jid: "15550002222@s.whatsapp.net".to_string(),
+                transcribe: Some(true),
+                inline_image: Some(false),
+                extract_text: Some(true),
+                inline_audio: Some(true),
+                max_pages: None,
+                max_frames: None,
+            },
+        ))
+        .await
+        .unwrap();
+
+    let json_text = &out.content[0].as_text().unwrap().text;
+    let parsed: serde_json::Value = serde_json::from_str(json_text).unwrap();
+    let inspection = &parsed["inspection"];
+    assert_eq!(inspection["security"]["risk_level"].as_str(), Some("low"));
+    assert!(
+        inspection["security"].get("injection_signals").is_none(),
+        "benign voice note must not emit injection signals: {inspection}"
+    );
+    assert_eq!(parsed["security"]["risk_level"].as_str(), Some("low"));
+    let extracted = inspection["extracted_text"].as_str().unwrap();
+    assert_eq!(
+        extracted.matches("<<<UNTRUSTED_WHATSAPP_DATA").count(),
+        1,
+        "must not double-wrap transcript: {extracted}"
+    );
 }

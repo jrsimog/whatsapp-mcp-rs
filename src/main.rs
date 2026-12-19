@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use rmcp::{ServiceExt, transport::stdio};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -22,11 +22,14 @@ use whatsapp_mcp_rs::domain::chat_lock::{
 use whatsapp_mcp_rs::domain::pairing::PairingHub;
 use whatsapp_mcp_rs::domain::protocol::{detect_system_hostname, resolve_device_name};
 use whatsapp_mcp_rs::domain::security::{
-    SecurityPolicy, api_token_path, api_url_path, load_existing_api_token,
-    load_or_create_api_token, read_active_api_url, remove_active_api_url_if_matches,
-    resolve_api_url, write_active_api_url,
+    AllowedHostsPolicy, SecurityPolicy, UntrustedFenceMode, api_token_path, api_url_path,
+    load_existing_api_token, load_or_create_api_token, read_active_api_url,
+    remove_active_api_url_if_matches, resolve_api_url, validate_bind_security,
+    write_active_api_url,
 };
 use whatsapp_mcp_rs::domain::telemetry::{AuditLogger, UsageSummary};
+use whatsapp_mcp_rs::domain::vault::{export_vault, merge_vault};
+use whatsapp_mcp_rs::domain::webhooks::{WebhookConfig, WebhookDispatcher};
 use whatsapp_mcp_rs::mcp::server::WhatsAppMcpServer;
 use whatsapp_mcp_rs::ports::gateway::WhatsAppGateway;
 use whatsapp_mcp_rs::storage::sqlite::SqliteMessageStore;
@@ -42,74 +45,104 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Args)]
+struct DaemonCliArgs {
+    /// Directory holding `session.db`, `messages.db`, `.api_token`, and downloaded media.
+    #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+    store_dir: PathBuf,
+    /// Socket bind address for the local control HTTP API.
+    #[arg(long, env = "WA_MCP_API_BIND", default_value = DEFAULT_API_BIND)]
+    api_bind: String,
+    /// Fail instead of falling back to an ephemeral free port if `api_bind` is occupied.
+    #[arg(long, env = "WA_MCP_STRICT_PORT", default_value_t = false)]
+    strict_port: bool,
+    /// Optional bearer token protecting `/api/*` and `/mcp` (defaults to `store/.api_token`).
+    #[arg(long, env = "WA_MCP_API_TOKEN")]
+    api_token: Option<String>,
+    /// Optional WhatsApp Web version override (`MAJOR.MINOR.PATCH`).
+    #[arg(long, env = "WA_VERSION")]
+    wa_version: Option<String>,
+    /// Optional phone number (digits with country code) to pair via code instead of QR.
+    #[arg(long, env = "WA_PAIR_PHONE")]
+    pair_phone: Option<String>,
+    /// Device name shown in WhatsApp -> Linked Devices (defaults to `whatsapp-mcp-rs (<OS>) [<4-char-host>]`).
+    #[arg(long, env = "WA_DEVICE_NAME")]
+    device_name: Option<String>,
+    /// Optional device tag appended as `[tag]` (defaults to first 4 chars of hostname; set `none` or `""` to omit).
+    #[arg(long, env = "WA_DEVICE_TAG")]
+    device_tag: Option<String>,
+    /// Linked Device icon/platform (desktop, chrome, firefox, safari, edge, opera, catalina).
+    #[arg(long, env = "WA_DEVICE_PLATFORM", default_value = "desktop")]
+    device_platform: String,
+    /// How pairing QR codes are displayed (`web`, `terminal`, or `none`).
+    #[arg(long, env = "WA_QR_MODE", default_value = "web")]
+    qr_mode: String,
+    /// Browser used to open local pairing and secure-unlock windows (`auto`, `chrome`, `chromium`, `brave`, `edge`, `firefox`, `safari`, `system`).
+    #[arg(long, env = "WA_BROWSER", default_value = DEFAULT_BROWSER)]
+    browser: String,
+    /// Optional explicit path to a browser binary (Chrome/Chromium/Brave/Edge/Firefox).
+    #[arg(long, alias = "chrome-bin", env = "WA_BROWSER_BIN")]
+    browser_bin: Option<PathBuf>,
+    /// Reject all mutating `/api/*` and `/mcp` write actions cleanly.
+    #[arg(long, env = "WA_MCP_READ_ONLY", default_value_t = false)]
+    read_only: bool,
+    /// Comma-separated list of permitted recipient phone numbers or JIDs.
+    #[arg(long, env = "WA_ALLOW_RECIPIENTS")]
+    allow_recipients: Option<String>,
+    /// Comma-separated list of permitted chat JIDs for both reads and writes.
+    #[arg(long, env = "WA_ALLOW_CHATS")]
+    allow_chats: Option<String>,
+    /// Colon-separated allowed root directories for outbound `send_file` / `send_audio`.
+    #[arg(long, env = "WA_SEND_DIRS")]
+    send_dirs: Option<String>,
+    /// Require two-step draft + `confirm_send` for outbound MCP messages and deletes.
+    #[arg(long, env = "WA_CONFIRM_SEND", default_value_t = false)]
+    confirm_send: bool,
+    /// Disable inbound Unicode bidi/control-char scrubbing (enabled by default).
+    #[arg(long, env = "WA_NO_SCRUB", default_value_t = false)]
+    no_scrub: bool,
+    /// Anti-ban rate limit for outbound sends per minute (`0` disables limit; default 30).
+    #[arg(long, env = "WA_MAX_SENDS_PER_MINUTE", default_value_t = 30)]
+    max_sends_per_minute: u32,
+    /// Cooldown window in seconds blocking consecutive duplicate sends to the same chat (`0` disables; default 30).
+    #[arg(long, env = "WA_DEDUP_WINDOW_SECS", default_value_t = 30)]
+    dedup_window_secs: u64,
+    /// Advertise online presence on connect instead of stealth `unavailable` presence.
+    #[arg(long, env = "WA_ONLINE_PRESENCE", default_value_t = false)]
+    online_presence: bool,
+    /// Comma-separated MCP toolsets for `/mcp` (`default`, `lean`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business`).
+    #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "default")]
+    toolsets: String,
+    /// Expose Streamable HTTP MCP endpoint on `/mcp` protected by Bearer auth.
+    #[arg(long, env = "WA_ENABLE_HTTP_MCP", default_value_t = true)]
+    enable_http_mcp: bool,
+    /// Prompt-injection fencing mode for inbound text (`compat`, `strict`, or `off`).
+    #[arg(long, env = "WA_UNTRUSTED_FENCE", default_value = "compat")]
+    untrusted_fence: String,
+    /// Explicitly allow binding outside loopback (requires a strong API token >= 16 chars).
+    #[arg(long, env = "WA_ALLOW_REMOTE", default_value_t = false)]
+    allow_remote: bool,
+    /// Comma-separated allowed HTTP Host/Origin entries protecting `/api/*` and `/mcp` against DNS rebinding.
+    #[arg(long, env = "MCP_ALLOWED_HOSTS")]
+    allowed_hosts: Option<String>,
+    /// Optional HTTPS URL for signed outbound event webhooks (SSRF-guarded).
+    #[arg(long, env = "WA_WEBHOOK_URL")]
+    webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 signing secret for `X-WA-Signature-256` webhook headers.
+    #[arg(long, env = "WA_WEBHOOK_SECRET")]
+    webhook_secret: Option<String>,
+    /// Comma-separated webhook event types (`message,connection` or `*`).
+    #[arg(long, env = "WA_WEBHOOK_EVENTS")]
+    webhook_events: Option<String>,
+    /// Opt-in: include message text body in `message` webhook payloads (default false).
+    #[arg(long, env = "WA_WEBHOOK_INCLUDE_CONTENT", default_value_t = false)]
+    webhook_include_content: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the persistent WhatsApp protocol daemon + local HTTP control API (+ optional /mcp).
-    Daemon {
-        /// Directory holding `session.db`, `messages.db`, `.api_token`, and downloaded media.
-        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
-        store_dir: PathBuf,
-        /// Socket bind address for the local control HTTP API.
-        #[arg(long, env = "WA_MCP_API_BIND", default_value = DEFAULT_API_BIND)]
-        api_bind: String,
-        /// Fail instead of falling back to an ephemeral free port if `api_bind` is occupied.
-        #[arg(long, env = "WA_MCP_STRICT_PORT", default_value_t = false)]
-        strict_port: bool,
-        /// Optional bearer token protecting `/api/*` and `/mcp` (defaults to `store/.api_token`).
-        #[arg(long, env = "WA_MCP_API_TOKEN")]
-        api_token: Option<String>,
-        /// Optional WhatsApp Web version override (`MAJOR.MINOR.PATCH`).
-        #[arg(long, env = "WA_VERSION")]
-        wa_version: Option<String>,
-        /// Optional phone number (digits with country code) to pair via code instead of QR.
-        #[arg(long, env = "WA_PAIR_PHONE")]
-        pair_phone: Option<String>,
-        /// Device name shown in WhatsApp -> Linked Devices (defaults to `whatsapp-mcp-rs (<OS>) [<4-char-host>]`).
-        #[arg(long, env = "WA_DEVICE_NAME")]
-        device_name: Option<String>,
-        /// Optional device tag appended as `[tag]` (defaults to first 4 chars of hostname; set `none` or `""` to omit).
-        #[arg(long, env = "WA_DEVICE_TAG")]
-        device_tag: Option<String>,
-        /// Linked Device icon/platform (desktop, chrome, firefox, safari, edge, opera, catalina).
-        #[arg(long, env = "WA_DEVICE_PLATFORM", default_value = "desktop")]
-        device_platform: String,
-        /// How pairing QR codes are displayed (`web`, `terminal`, or `none`).
-        #[arg(long, env = "WA_QR_MODE", default_value = "web")]
-        qr_mode: String,
-        /// Browser used to open local pairing and secure-unlock windows (`auto`, `chrome`, `chromium`, `brave`, `edge`, `firefox`, `safari`, `system`).
-        #[arg(long, env = "WA_BROWSER", default_value = DEFAULT_BROWSER)]
-        browser: String,
-        /// Optional explicit path to a browser binary (Chrome/Chromium/Brave/Edge/Firefox).
-        #[arg(long, alias = "chrome-bin", env = "WA_BROWSER_BIN")]
-        browser_bin: Option<PathBuf>,
-        /// Reject all mutating `/api/*` and `/mcp` write actions cleanly.
-        #[arg(long, env = "WA_MCP_READ_ONLY", default_value_t = false)]
-        read_only: bool,
-        /// Comma-separated list of permitted recipient phone numbers or JIDs.
-        #[arg(long, env = "WA_ALLOW_RECIPIENTS")]
-        allow_recipients: Option<String>,
-        /// Comma-separated list of permitted chat JIDs for both reads and writes.
-        #[arg(long, env = "WA_ALLOW_CHATS")]
-        allow_chats: Option<String>,
-        /// Colon-separated allowed root directories for outbound `send_file` / `send_audio`.
-        #[arg(long, env = "WA_SEND_DIRS")]
-        send_dirs: Option<String>,
-        /// Require two-step draft + `confirm_send` for outbound MCP messages and deletes.
-        #[arg(long, env = "WA_CONFIRM_SEND", default_value_t = false)]
-        confirm_send: bool,
-        /// Disable inbound Unicode bidi/control-char scrubbing (enabled by default).
-        #[arg(long, env = "WA_NO_SCRUB", default_value_t = false)]
-        no_scrub: bool,
-        /// Anti-ban rate limit for outbound sends per minute (`0` disables limit; default 30).
-        #[arg(long, env = "WA_MAX_SENDS_PER_MINUTE", default_value_t = 30)]
-        max_sends_per_minute: u32,
-        /// Comma-separated MCP toolsets for `/mcp` (`default`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business`).
-        #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "default")]
-        toolsets: String,
-        /// Expose Streamable HTTP MCP endpoint on `/mcp` protected by Bearer auth.
-        #[arg(long, env = "WA_ENABLE_HTTP_MCP", default_value_t = true)]
-        enable_http_mcp: bool,
-    },
+    Daemon(Box<DaemonCliArgs>),
     /// Run the MCP server over stdio (logs to stderr only).
     Mcp {
         /// Directory holding `messages.db` and `.api_token`.
@@ -142,9 +175,15 @@ enum Command {
         /// Anti-ban rate limit for outbound sends per minute (`0` disables limit; default 30).
         #[arg(long, env = "WA_MAX_SENDS_PER_MINUTE", default_value_t = 30)]
         max_sends_per_minute: u32,
-        /// Comma-separated MCP toolsets (`default`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business`).
+        /// Cooldown window in seconds blocking consecutive duplicate sends to the same chat (`0` disables; default 30).
+        #[arg(long, env = "WA_DEDUP_WINDOW_SECS", default_value_t = 30)]
+        dedup_window_secs: u64,
+        /// Comma-separated MCP toolsets (`default`, `lean`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business`).
         #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "default")]
         toolsets: String,
+        /// Prompt-injection fencing mode for inbound text (`compat`, `strict`, or `off`).
+        #[arg(long, env = "WA_UNTRUSTED_FENCE", default_value = "compat")]
+        untrusted_fence: String,
     },
     /// Query `/api/health` on the running daemon and print JSON diagnostics.
     Health {
@@ -223,6 +262,39 @@ enum Command {
         #[arg(long, env = "WA_MCP_API_TOKEN")]
         api_token: Option<String>,
     },
+    /// Portable, SHA-256 / HMAC-SHA256 verified vault export and idempotent merge utilities.
+    Vault {
+        #[command(subcommand)]
+        action: VaultCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VaultCommand {
+    /// Export chats, messages, contacts, and LID mappings into an integrity-checked `.wmv` bundle.
+    Export {
+        /// Directory holding `messages.db`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Output file path for the portable vault bundle (written with `0600` permissions).
+        #[arg(long)]
+        output: PathBuf,
+        /// Optional passphrase for HMAC-SHA256 tamper authentication (prefer env `WA_VAULT_PASSPHRASE`).
+        #[arg(long, env = "WA_VAULT_PASSPHRASE")]
+        passphrase: Option<String>,
+    },
+    /// Verify and idempotently merge a `.wmv` vault bundle into the local `messages.db`.
+    Merge {
+        /// Directory holding `messages.db`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Input path to a `.wmv` vault bundle produced by `vault export`.
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional passphrase matching an HMAC-SHA256 authenticated bundle (prefer env `WA_VAULT_PASSPHRASE`).
+        #[arg(long, env = "WA_VAULT_PASSPHRASE")]
+        passphrase: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -231,29 +303,39 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Daemon {
-            store_dir,
-            api_bind,
-            strict_port,
-            api_token,
-            wa_version,
-            pair_phone,
-            device_name,
-            device_tag,
-            device_platform,
-            qr_mode,
-            browser,
-            browser_bin,
-            read_only,
-            allow_recipients,
-            allow_chats,
-            send_dirs,
-            confirm_send,
-            no_scrub,
-            max_sends_per_minute,
-            toolsets,
-            enable_http_mcp,
-        } => {
+        Command::Daemon(args) => {
+            let DaemonCliArgs {
+                store_dir,
+                api_bind,
+                strict_port,
+                api_token,
+                wa_version,
+                pair_phone,
+                device_name,
+                device_tag,
+                device_platform,
+                qr_mode,
+                browser,
+                browser_bin,
+                read_only,
+                allow_recipients,
+                allow_chats,
+                send_dirs,
+                confirm_send,
+                no_scrub,
+                max_sends_per_minute,
+                dedup_window_secs,
+                online_presence,
+                toolsets,
+                enable_http_mcp,
+                untrusted_fence,
+                allow_remote,
+                allowed_hosts,
+                webhook_url,
+                webhook_secret,
+                webhook_events,
+                webhook_include_content,
+            } = *args;
             run_daemon(DaemonOptions {
                 store_dir,
                 api_bind,
@@ -273,7 +355,16 @@ async fn main() -> anyhow::Result<()> {
                 send_dirs,
                 confirm_send,
                 scrub_inbound: !no_scrub,
+                untrusted_fence,
+                allow_remote,
+                allowed_hosts,
+                webhook_url,
+                webhook_secret,
+                webhook_events,
+                webhook_include_content,
                 max_sends_per_minute: (max_sends_per_minute > 0).then_some(max_sends_per_minute),
+                dedup_window_secs: (dedup_window_secs > 0).then_some(dedup_window_secs),
+                stealth_presence: !online_presence,
                 toolsets,
                 enable_http_mcp,
             })
@@ -290,7 +381,9 @@ async fn main() -> anyhow::Result<()> {
             confirm_send,
             no_scrub,
             max_sends_per_minute,
+            dedup_window_secs,
             toolsets,
+            untrusted_fence,
         } => {
             run_mcp(McpOptions {
                 store_dir,
@@ -302,7 +395,9 @@ async fn main() -> anyhow::Result<()> {
                 send_dirs,
                 confirm_send,
                 scrub_inbound: !no_scrub,
+                untrusted_fence,
                 max_sends_per_minute: (max_sends_per_minute > 0).then_some(max_sends_per_minute),
+                dedup_window_secs: (dedup_window_secs > 0).then_some(dedup_window_secs),
                 toolsets,
             })
             .await
@@ -340,6 +435,7 @@ async fn main() -> anyhow::Result<()> {
             api_url,
             api_token,
         } => run_doctor(store_dir, api_url, api_token).await,
+        Command::Vault { action } => run_vault(action),
     }
 }
 
@@ -362,7 +458,16 @@ struct DaemonOptions {
     send_dirs: Option<String>,
     confirm_send: bool,
     scrub_inbound: bool,
+    untrusted_fence: String,
+    allow_remote: bool,
+    allowed_hosts: Option<String>,
+    webhook_url: Option<String>,
+    webhook_secret: Option<String>,
+    webhook_events: Option<String>,
+    webhook_include_content: bool,
     max_sends_per_minute: Option<u32>,
+    dedup_window_secs: Option<u64>,
+    stealth_presence: bool,
     toolsets: String,
     enable_http_mcp: bool,
 }
@@ -377,13 +482,15 @@ struct McpOptions {
     send_dirs: Option<String>,
     confirm_send: bool,
     scrub_inbound: bool,
+    untrusted_fence: String,
     max_sends_per_minute: Option<u32>,
+    dedup_window_secs: Option<u64>,
     toolsets: String,
 }
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("whatsapp_mcp_rs=info,warn"));
+        .unwrap_or_else(|_| EnvFilter::new("whatsapp_mcp_rs=info,whatsapp_rust::retry=info,warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -400,8 +507,16 @@ fn build_security_policy(
     store_dir: &Path,
     confirm_send: bool,
     scrub_inbound: bool,
+    untrusted_fence: &str,
+    allowed_hosts: AllowedHostsPolicy,
     max_sends_per_minute: Option<u32>,
+    dedup_window_secs: Option<u64>,
 ) -> anyhow::Result<SecurityPolicy> {
+    let fence_mode = if !scrub_inbound {
+        UntrustedFenceMode::Off
+    } else {
+        UntrustedFenceMode::parse(untrusted_fence).context("invalid --untrusted-fence")?
+    };
     let policy = SecurityPolicy::new(read_only, allow_recipients)
         .context("invalid --allow-recipients")?
         .with_allowed_chats(allow_chats)
@@ -410,8 +525,10 @@ fn build_security_policy(
         .with_send_dirs(send_dirs)
         .context("invalid --send-dirs")?
         .with_confirm_send(confirm_send)
-        .with_scrub_inbound(scrub_inbound)
-        .with_max_sends_per_minute(max_sends_per_minute);
+        .with_fence_mode(fence_mode)
+        .with_allowed_hosts(allowed_hosts)
+        .with_max_sends_per_minute(max_sends_per_minute)
+        .with_dedup_window_secs(dedup_window_secs);
     Ok(policy)
 }
 
@@ -456,6 +573,10 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     let toolsets = ToolsetsFilter::parse(&opts.toolsets).context("invalid --toolsets")?;
     let token = load_or_create_api_token(&opts.store_dir, opts.api_token.as_deref())
         .context("failed provisioning daemon API token")?;
+    validate_bind_security(&opts.api_bind, Some(&token), opts.allow_remote)
+        .context("bind security check failed")?;
+    let allowed_hosts =
+        AllowedHostsPolicy::from_csv_and_bind(opts.allowed_hosts.as_deref(), Some(&opts.api_bind));
     let security = build_security_policy(
         opts.read_only,
         opts.allow_recipients.as_deref(),
@@ -464,7 +585,10 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         &opts.store_dir,
         opts.confirm_send,
         opts.scrub_inbound,
+        &opts.untrusted_fence,
+        allowed_hosts,
         opts.max_sends_per_minute,
+        opts.dedup_window_secs,
     )?;
 
     let listener = bind_with_fallback(&opts.api_bind, opts.strict_port).await?;
@@ -494,8 +618,10 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         allow_chats: opts.allow_chats,
         send_dirs: opts.send_dirs,
         confirm_send: opts.confirm_send,
-        scrub_inbound: opts.scrub_inbound,
+        scrub_inbound: security.scrub_inbound,
         max_sends_per_minute: opts.max_sends_per_minute,
+        dedup_window_secs: opts.dedup_window_secs,
+        stealth_presence: opts.stealth_presence,
         toolsets: opts.toolsets,
         enable_http_mcp: opts.enable_http_mcp,
     };
@@ -527,6 +653,19 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         NativeWhatsAppAdapter::new(config.clone(), store.clone(), pairing.clone())
             .context("failed initializing native WhatsApp adapter")?,
     );
+    if let Some(ref wh_url) = opts.webhook_url {
+        let wh_cfg = WebhookConfig::new(
+            wh_url.clone(),
+            opts.webhook_secret.clone(),
+            opts.webhook_events.as_deref(),
+            opts.webhook_include_content,
+        )
+        .context("invalid webhook configuration")?;
+        let dispatcher =
+            WebhookDispatcher::spawn(wh_cfg).context("failed starting webhook dispatcher")?;
+        adapter.attach_webhook_dispatcher(dispatcher);
+        info!(webhook_url = %wh_url, include_content = opts.webhook_include_content, "signed outbound webhook dispatcher enabled");
+    }
 
     let router = build_router_full_with_chat_lock(
         adapter.clone(),
@@ -550,6 +689,17 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    adapter.attach_shutdown_tx(shutdown_tx.clone());
+
+    let disable_update_check = std::env::var("WA_NO_UPDATE_CHECK")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if !disable_update_check {
+        adapter.updater().spawn_background_watcher(
+            std::time::Duration::from_secs(6 * 3600),
+            shutdown_tx.subscribe(),
+        );
+    }
 
     let supervisor_adapter = adapter.clone();
     let supervisor_handle = tokio::spawn(async move {
@@ -596,7 +746,10 @@ async fn run_mcp(opts: McpOptions) -> anyhow::Result<()> {
         &opts.store_dir,
         opts.confirm_send,
         opts.scrub_inbound,
+        &opts.untrusted_fence,
+        AllowedHostsPolicy::default(),
         opts.max_sends_per_minute,
+        opts.dedup_window_secs,
     )?;
 
     let config = AppConfig {
@@ -852,7 +1005,32 @@ async fn run_doctor(
     let sess_db = store_dir.join("session.db");
     if sess_db.exists() {
         let own = SqliteMessageStore::read_own_pn_from_session_db(&sess_db);
-        println!("[PASS] session.db presente (own_jid={:?})", own);
+        let own_lid = SqliteMessageStore::read_own_lid_from_session_db(&sess_db);
+        let sess_health = SqliteMessageStore::read_session_health_from_session_db(&sess_db);
+        println!(
+            "[PASS] session.db presente (own_jid={:?}, own_lid={:?}, wa_app_version={:?}, fetched_at={:?}, pending_e2ee_retries={})",
+            own,
+            own_lid,
+            sess_health.wa_app_version,
+            sess_health.wa_version_fetched_at,
+            sess_health.pending_e2ee_retries
+        );
+        if sess_health.pending_e2ee_retries > 0 {
+            println!(
+                "[WARN] Hay {} registro(s) en base_keys (reintentos E2EE pendientes; posible 'Waiting for this message')",
+                sess_health.pending_e2ee_retries
+            );
+            warnings += 1;
+        }
+        if let Some(upd) =
+            whatsapp_mcp_rs::domain::updater::StagedUpdater::read_status_from_disk(&store_dir)
+            && upd.restart_pending
+        {
+            println!(
+                "[INFO] Actualización v{} descargada y verificada por SHA-256 (reinicio pendiente bajo confirmación del usuario).",
+                upd.available_version.as_deref().unwrap_or("unknown")
+            );
+        }
     } else {
         println!("[WARN] session.db no encontrado (requiere vinculación QR/código)");
         warnings += 1;
@@ -1013,6 +1191,35 @@ fn run_browsers() {
             b.engine.as_str(),
             b.binary.display()
         );
+    }
+}
+
+fn run_vault(action: VaultCommand) -> anyhow::Result<()> {
+    match action {
+        VaultCommand::Export {
+            store_dir,
+            output,
+            passphrase,
+        } => {
+            let store = SqliteMessageStore::open(&store_dir.join("messages.db"))
+                .context("failed opening SQLite message store")?;
+            let report = export_vault(&store, &output, passphrase.as_deref())
+                .context("vault export failed")?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        VaultCommand::Merge {
+            store_dir,
+            input,
+            passphrase,
+        } => {
+            let store = SqliteMessageStore::open(&store_dir.join("messages.db"))
+                .context("failed opening SQLite message store")?;
+            let report =
+                merge_vault(&store, &input, passphrase.as_deref()).context("vault merge failed")?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
     }
 }
 

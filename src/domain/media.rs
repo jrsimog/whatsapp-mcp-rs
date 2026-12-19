@@ -237,6 +237,18 @@ pub fn build_media_message(
     upload: UploadedMediaMeta,
     as_voice_note: bool,
 ) -> wa::Message {
+    build_media_message_with_context(info, caption, upload, as_voice_note, None)
+}
+
+/// Builds a `wa::Message` protobuf payload for image, video, audio, or document uploads
+/// with an optional quoted-message `ContextInfo`.
+pub fn build_media_message_with_context(
+    info: &MediaInfo,
+    caption: Option<&str>,
+    upload: UploadedMediaMeta,
+    as_voice_note: bool,
+    context_info: Option<wa::ContextInfo>,
+) -> wa::Message {
     let caption = caption
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -255,6 +267,9 @@ pub fn build_media_message(
             img.media_key_timestamp = Some(upload.media_key_timestamp);
             img.mimetype = Some(info.mime_type.clone());
             img.caption = caption;
+            if let Some(ctx) = context_info {
+                img.context_info = MessageField::some(ctx);
+            }
             msg.image_message = MessageField::some(img);
         }
         MediaCategory::Video => {
@@ -269,6 +284,9 @@ pub fn build_media_message(
             vid.mimetype = Some(info.mime_type.clone());
             vid.caption = caption;
             vid.streaming_sidecar = upload.streaming_sidecar;
+            if let Some(ctx) = context_info {
+                vid.context_info = MessageField::some(ctx);
+            }
             msg.video_message = MessageField::some(vid);
         }
         MediaCategory::Audio => {
@@ -283,6 +301,9 @@ pub fn build_media_message(
             aud.mimetype = Some(info.mime_type.clone());
             aud.ptt = Some(as_voice_note);
             aud.streaming_sidecar = upload.streaming_sidecar;
+            if let Some(ctx) = context_info {
+                aud.context_info = MessageField::some(ctx);
+            }
             msg.audio_message = MessageField::some(aud);
         }
         MediaCategory::Document => {
@@ -298,6 +319,9 @@ pub fn build_media_message(
             doc.file_name = Some(info.file_name.clone());
             doc.title = Some(info.file_name.clone());
             doc.caption = caption;
+            if let Some(ctx) = context_info {
+                doc.context_info = MessageField::some(ctx);
+            }
             msg.document_message = MessageField::some(doc);
         }
     }

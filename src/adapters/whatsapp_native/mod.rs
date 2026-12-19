@@ -1,0 +1,187 @@
+//! Modular native `whatsapp-rust 0.9` adapter organized by protocol domain
+//! (supervisor, event dispatcher, protobuf extractor, media ops, and thin gateway delegation).
+
+mod events;
+mod extractor;
+mod gateway;
+mod media_ops;
+mod ops_chats_social;
+mod ops_groups_contacts;
+mod ops_messaging;
+mod supervisor;
+
+#[cfg(test)]
+mod tests;
+
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+
+use tokio::sync::watch;
+use whatsapp_rust::prelude::{Client, Jid};
+
+use crate::config::AppConfig;
+use crate::domain::chat_lock::ChatLockHub;
+use crate::domain::jid::normalize_recipient;
+use crate::domain::pairing::PairingHub;
+use crate::domain::protocol::{ProtocolHealth, VersionSource, WaVersion};
+use crate::domain::updater::StagedUpdater;
+use crate::domain::webhooks::WebhookDispatcher;
+use crate::error::{AppError, AppResult};
+use crate::storage::sqlite::SqliteMessageStore;
+
+pub use extractor::{ExtractedEvent, ExtractedMessageFields, extract_message_payload};
+
+/// Native `whatsapp-rust 0.9` adapter implementing `WhatsAppGateway` plus resilient background supervision.
+pub struct NativeWhatsAppAdapter {
+    pub(super) config: AppConfig,
+    pub(super) store: SqliteMessageStore,
+    pub(super) health: ProtocolHealth,
+    pub(super) pairing: Arc<PairingHub>,
+    pub(super) chat_lock: Arc<ChatLockHub>,
+    pub(super) client_slot: Arc<RwLock<Option<Arc<Client>>>>,
+    pub(super) relink_tx: watch::Sender<u64>,
+    pub(super) updater: StagedUpdater,
+    pub(super) shutdown_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
+    pub(super) webhooks: Arc<RwLock<Option<WebhookDispatcher>>>,
+}
+
+impl NativeWhatsAppAdapter {
+    pub fn new(
+        config: AppConfig,
+        store: SqliteMessageStore,
+        pairing: Arc<PairingHub>,
+    ) -> AppResult<Self> {
+        let version_source = match config.wa_version.as_deref() {
+            Some(raw) => {
+                let _ = WaVersion::parse(raw)?;
+                VersionSource::EnvOverride(raw.trim().to_string())
+            }
+            None => VersionSource::AutoSwJs,
+        };
+        let (relink_tx, _) = watch::channel(0u64);
+        let updater = StagedUpdater::new(config.store_dir.clone());
+
+        Ok(Self {
+            config,
+            store,
+            health: ProtocolHealth::new(version_source),
+            pairing,
+            chat_lock: Arc::new(ChatLockHub::new()),
+            client_slot: Arc::new(RwLock::new(None)),
+            relink_tx,
+            updater,
+            shutdown_tx: Arc::new(RwLock::new(None)),
+            webhooks: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    pub fn attach_webhook_dispatcher(&self, dispatcher: WebhookDispatcher) {
+        match self.webhooks.write() {
+            Ok(mut guard) => *guard = Some(dispatcher),
+            Err(poisoned) => *poisoned.into_inner() = Some(dispatcher),
+        }
+    }
+
+    pub fn updater(&self) -> &StagedUpdater {
+        &self.updater
+    }
+
+    pub fn attach_shutdown_tx(&self, tx: watch::Sender<bool>) {
+        match self.shutdown_tx.write() {
+            Ok(mut guard) => *guard = Some(tx),
+            Err(poisoned) => *poisoned.into_inner() = Some(tx),
+        }
+    }
+
+    pub fn chat_lock(&self) -> Arc<ChatLockHub> {
+        self.chat_lock.clone()
+    }
+
+    pub fn health_tracker(&self) -> &ProtocolHealth {
+        &self.health
+    }
+
+    pub(super) fn set_client(&self, client: Option<Arc<Client>>) {
+        match self.client_slot.write() {
+            Ok(mut guard) => *guard = client,
+            Err(poisoned) => *poisoned.into_inner() = client,
+        }
+    }
+
+    pub(super) fn take_client(&self) -> Option<Arc<Client>> {
+        match self.client_slot.write() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    pub(super) fn active_client(&self) -> AppResult<Arc<Client>> {
+        self.client_slot
+            .read()
+            .map_err(|_| AppError::Protocol("client slot lock poisoned".to_string()))?
+            .clone()
+            .ok_or_else(|| {
+                AppError::Gateway("WhatsApp client is not connected right now".to_string())
+            })
+    }
+
+    pub(super) fn parse_jid(&self, recipient: &str) -> AppResult<(String, Jid)> {
+        let normalized = normalize_recipient(recipient)?;
+        let jid = Jid::from_str(&normalized).map_err(|e| {
+            AppError::Validation(format!("invalid WhatsApp JID '{normalized}': {e}"))
+        })?;
+        Ok((normalized, jid))
+    }
+
+    /// Resolves a send target to its canonical chat JID (`@lid` when known/existing for 1:1 chats)
+    /// so outbound messages route through the active LID namespace and never fork duplicate PN/LID
+    /// chat rows in `messages.db`.
+    pub(super) fn parse_send_jid(&self, recipient: &str) -> AppResult<(String, Jid)> {
+        let canonical = self.store.resolve_canonical_chat_jid(recipient)?;
+        let jid = Jid::from_str(&canonical).map_err(|e| {
+            AppError::Validation(format!("invalid WhatsApp JID '{canonical}': {e}"))
+        })?;
+        Ok((canonical, jid))
+    }
+
+    pub(super) fn resolve_status_recipients(&self, recipients: &[String]) -> AppResult<Vec<Jid>> {
+        if !recipients.is_empty() {
+            let mut out = Vec::with_capacity(recipients.len());
+            for raw in recipients {
+                out.push(self.parse_jid(raw)?.1);
+            }
+            return Ok(out);
+        }
+        let chats = self.store.list_chats(
+            None,
+            200,
+            0,
+            false,
+            crate::domain::models::ChatSortBy::LastActive,
+            false,
+        )?;
+        let mut out = Vec::new();
+        for c in chats {
+            if !c.is_group
+                && c.jid.ends_with("@s.whatsapp.net")
+                && let Ok(j) = Jid::from_str(&c.jid)
+            {
+                out.push(j);
+            }
+        }
+        if out.is_empty() {
+            return Err(AppError::Validation(
+                "no status recipients found; pass explicit `recipients` phone numbers or JIDs"
+                    .to_string(),
+            ));
+        }
+        Ok(out)
+    }
+
+    pub(super) fn own_sender_label(&self) -> String {
+        self.health
+            .snapshot()
+            .connected_jid
+            .unwrap_or_else(|| "me".to_string())
+    }
+}

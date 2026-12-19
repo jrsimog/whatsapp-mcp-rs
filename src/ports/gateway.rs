@@ -2,10 +2,11 @@ use async_trait::async_trait;
 
 use crate::domain::models::{
     ActionResult, BlockedContactInfo, BusinessPayload, DownloadResult, GroupDetails, GroupInfo,
-    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary, PollResults,
-    ProfilePictureInfo, SendResult,
+    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary,
+    NumberCheckResult, PollResults, ProfilePictureInfo, RelinkStatus, SendResult,
 };
 use crate::domain::telemetry::UsageSummary;
+use crate::domain::updater::{UpdateApplyResult, UpdateStatus};
 use crate::error::{AppError, AppResult};
 
 /// Port isolating the WhatsApp transport/protocol engine (`whatsapp-rust`, HTTP bridge, or mocks).
@@ -30,6 +31,16 @@ pub trait WhatsAppGateway: Send + Sync {
         media_path: &str,
         caption: Option<&str>,
     ) -> AppResult<SendResult>;
+
+    async fn send_file_with_reply(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        caption: Option<&str>,
+        _reply_to_message_id: Option<&str>,
+    ) -> AppResult<SendResult> {
+        self.send_file(recipient, media_path, caption).await
+    }
 
     async fn send_audio(&self, recipient: &str, media_path: &str) -> AppResult<SendResult>;
 
@@ -461,6 +472,34 @@ pub trait WhatsAppGateway: Send + Sync {
     ) -> AppResult<BusinessPayload> {
         Err(AppError::Gateway(
             "get_business_order not implemented".to_string(),
+        ))
+    }
+
+    async fn check_numbers(&self, _phones: &[String]) -> AppResult<Vec<NumberCheckResult>> {
+        Err(AppError::Gateway(
+            "check_numbers is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn trigger_relink(
+        &self,
+        _wait_seconds: u64,
+        _open_browser: bool,
+    ) -> AppResult<RelinkStatus> {
+        Err(AppError::Gateway(
+            "trigger_relink is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn check_update(&self, _background: bool) -> AppResult<UpdateStatus> {
+        Err(AppError::Gateway(
+            "check_update is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn apply_update(&self, _confirm_restart: bool) -> AppResult<UpdateApplyResult> {
+        Err(AppError::Gateway(
+            "apply_update is not supported by this gateway".to_string(),
         ))
     }
 }

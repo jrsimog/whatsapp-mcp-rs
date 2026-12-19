@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY benches ./benches
 COPY docs/assets/logo.png ./docs/assets/logo.png
 
 RUN cargo build --release --locked \
@@ -21,6 +22,8 @@ FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    ffmpeg \
+    poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 65532 --create-home --shell /usr/sbin/nologin wamcp \
     && mkdir -p /data \
@@ -38,6 +41,7 @@ ENV WA_MCP_STORE_DIR=/data
 # via `-p 127.0.0.1:18785:18785`, dynamic host port `-p 127.0.0.1:0:18785`, or `--network host`
 # (which automatically falls back to a free ephemeral port and writes `/data/.api_url`).
 ENV WA_MCP_API_BIND=0.0.0.0:18785
+ENV WA_ALLOW_REMOTE=true
 ENV WA_QR_MODE=terminal
 
 EXPOSE 18785
