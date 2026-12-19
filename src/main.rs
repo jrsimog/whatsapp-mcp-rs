@@ -1090,7 +1090,9 @@ async fn run_doctor(
 }
 
 fn read_hidden_secret(prompt: &str) -> anyhow::Result<String> {
-    use std::io::{IsTerminal, Write};
+    #[cfg(unix)]
+    use std::io::IsTerminal;
+    use std::io::Write;
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
 
