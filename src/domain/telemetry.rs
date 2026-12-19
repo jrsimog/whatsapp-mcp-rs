@@ -198,6 +198,7 @@ pub struct UsageSummary {
 
 /// Collects live process resource consumption (on Linux via `/proc/self/*`) and disk footprint.
 pub fn collect_process_stats(store_dir: &Path) -> SystemResourceSnapshot {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut snap = SystemResourceSnapshot {
         pid: Some(std::process::id()),
         messages_db_bytes: file_len(&store_dir.join("messages.db")),

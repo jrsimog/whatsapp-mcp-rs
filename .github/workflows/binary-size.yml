@@ -1,0 +1,83 @@
+name: Binary Size
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: binary-size-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  binary-size:
+    name: Release Binary Size Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust 1.96.0
+        uses: dtolnay/rust-toolchain@1.96.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-bloat
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-bloat
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin whatsapp-mcp-rs
+
+      - name: Measure binary size and enforce 40 MiB ceiling
+        run: |
+          BIN_PATH="target/release/whatsapp-mcp-rs"
+          SIZE_BYTES=$(stat -c%s "${BIN_PATH}")
+          SIZE_MIB=$(awk -v b="${SIZE_BYTES}" 'BEGIN { printf "%.2f", b / 1048576 }')
+          MAX_BYTES=41943040
+
+          cat <<EOF > size-metrics.json
+          {
+            "binary": "whatsapp-mcp-rs",
+            "bytes": ${SIZE_BYTES},
+            "mib": ${SIZE_MIB},
+            "ceiling_bytes": ${MAX_BYTES}
+          }
+          EOF
+
+          {
+            echo "## Release Binary Size"
+            echo ""
+            echo "| Binary | Size (bytes) | Size (MiB) | Ceiling (MiB) |"
+            echo "|---|---:|---:|---:|"
+            echo "| \`whatsapp-mcp-rs\` | ${SIZE_BYTES} | ${SIZE_MIB} | 40.00 |"
+            echo ""
+            echo "### Top 15 Crates (cargo-bloat)"
+            echo ""
+            echo '```text'
+            cargo bloat --release --locked --bin whatsapp-mcp-rs --crates -n 15
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${SIZE_BYTES}" -gt "${MAX_BYTES}" ]; then
+            echo "::error::Release binary size ${SIZE_BYTES} bytes (${SIZE_MIB} MiB) exceeds 40 MiB ceiling (${MAX_BYTES} bytes)."
+            exit 1
+          fi
+
+      - name: Upload size metrics
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-metrics
+          path: size-metrics.json
+          if-no-files-found: error
+          retention-days: 90

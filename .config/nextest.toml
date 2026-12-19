@@ -1,0 +1,15 @@
+# cargo-nextest configuration — process-per-test isolation and CI JUnit output.
+nextest-version = { required = "0.9.70" }
+
+[profile.default]
+slow-timeout = { period = "60s" }
+
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+slow-timeout = { period = "60s", terminate-after = 3 }
+status-level = "slow"
+final-status-level = "flaky"
+
+[profile.ci.junit]
+path = "junit.xml"

@@ -11,6 +11,9 @@
 Built for low memory overhead, millisecond full-text search, layered security, zero-collision developer networking, and live observability.
 
 [![CI](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/ci.yml)
+[![Supply Chain](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/supply-chain.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/supply-chain.yml)
+[![Binary Size](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/binary-size.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/binary-size.yml)
+[![Coverage](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/coverage.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/coverage.yml)
 [![MCP](https://img.shields.io/badge/MCP-2025--11--25%20%7C%202026--07--28-8A2BE2?logo=modelcontextprotocol&logoColor=white)](https://modelcontextprotocol.io/)
 [![Release](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/jrsimog/whatsapp-mcp-rs/releases)
 [![Rust](https://img.shields.io/badge/rust-1.96%2B-orange)](#prerequisites)

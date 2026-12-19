@@ -1,0 +1,46 @@
+# CodeRabbit configuration for jrsimog/whatsapp-mcp-rs
+language: "en-US"
+early_access: false
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+
+  path_instructions:
+    - path: "src/domain/security.rs"
+      instructions: |
+        Enforce all defense-in-depth invariants:
+        - Never weaken `Host`/`Origin` DNS-rebinding checks, constant-time token comparison, or `--allow-remote` fail-closed guards.
+        - Verify SSRF IP/host checks cover IPv4/IPv6 private, loopback, link-local, and CGNAT ranges.
+        - Keep two-layer nonce prompt-injection fencing and Unicode bidi/tag-block stripping intact.
+    - path: "src/daemon/http_api/**"
+      instructions: |
+        Enforce zero-oracle plausible deniability for locked chats (`chat_lock` must return uniform NotFound responses when locked),
+        check bearer auth + `--read-only` + `--allow-chats` parity with MCP tools, and verify audit logging on mutations.
+    - path: "src/mcp/server/**"
+      instructions: |
+        Every registered `#[tool]` must stay in exact 1:1 parity with `TOOL_CATALOG` in `discovery.rs`.
+        Respect `--read-only`, `--allow-chats`, `--allow-recipients`, `--confirm-send`, `chat_lock`, and untrusted-content fencing.
+    - path: "src/storage/sqlite/**"
+      instructions: |
+        Maintain single-writer + read-only WAL reader pool separation (`read_async`/`write_async` via `spawn_blocking`),
+        parameterized SQL queries, FTS5 trigger consistency, and `0700`/`0600` private permissions on store files.
+    - path: "src/adapters/whatsapp_native/**"
+      instructions: |
+        No `unsafe`, no `.unwrap()`, poison-safe locks, bounded channels/retries, and graceful session reconnect/relink lifecycle.
+    - path: ".github/workflows/**"
+      instructions: |
+        Keep minimal `permissions:`, `concurrency:` cancellation on PRs, `--locked` Cargo invocations,
+        and avoid interpolating untrusted PR titles/branches directly inside shell scripts.
+
+chat:
+  auto_reply: true

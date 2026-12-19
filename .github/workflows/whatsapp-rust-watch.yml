@@ -5,6 +5,10 @@ on:
     - cron: "0 8 * * 1"
   workflow_dispatch:
 
+concurrency:
+  group: upstream-watch-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   issues: write
@@ -42,10 +46,13 @@ jobs:
           gh issue create \
             --title "${TITLE}" \
             --label "dependencies" \
-            --body "Automated weekly protocol drift check detected a newer \`whatsapp-rust\` release on crates.io:
+            --body "$(cat <<EOF
+          Automated weekly protocol drift check detected a newer \`whatsapp-rust\` release on crates.io:
 
-- Pinned in \`Cargo.lock\`: \`${PINNED}\`
-- Latest stable on crates.io: \`${LATEST}\`
-- Upstream releases: https://github.com/oxidezap/whatsapp-rust/releases
+          - Pinned in \`Cargo.lock\`: \`${PINNED}\`
+          - Latest stable on crates.io: \`${LATEST}\`
+          - Upstream releases: https://github.com/oxidezap/whatsapp-rust/releases
 
-Run \`cargo update -p whatsapp-rust && cargo test\` to validate compatibility and protocol security fixes."
+          Run \`cargo update -p whatsapp-rust && cargo test\` to validate compatibility and protocol security fixes.
+          EOF
+          )"

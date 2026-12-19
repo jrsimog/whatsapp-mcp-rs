@@ -1,0 +1,8 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax", "style"],
+  "triggerOnUpdates": true,
+  "includeSummary": true,
+  "ignorePatterns": "Cargo.lock\ntarget/**\ndocs/assets/**\n",
+  "instructions": "Review strictly for Rust safety and security invariants: `unsafe_code` is forbidden and `clippy::unwrap_used` / `dbg_macro` are denied in Cargo.toml. Verify cross-platform cleanliness across Linux, macOS, and Windows (avoid target-specific unused_mut warnings). Enforce zero-oracle plausible deniability for locked chats, fail-closed non-loopback binds (`--allow-remote`), SSRF + DNS-pinned webhook delivery, 1:1 parity between MCP #[tool] registrations and `TOOL_CATALOG`, and parity between `--read-only` / `--allow-chats` checks in HTTP routes and MCP tools."
+}
