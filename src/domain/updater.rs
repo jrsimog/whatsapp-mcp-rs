@@ -1038,22 +1038,41 @@ mod tests {
         let store_dir = dir.path().join("store");
         fs::create_dir_all(&store_dir).unwrap();
 
-        // Build a real .tar.gz containing a synthetic `whatsapp-mcp-rs` binary
+        // Build a real release archive containing a synthetic binary matching the target OS.
         let src_dir = dir.path().join("pkg");
         fs::create_dir_all(&src_dir).unwrap();
-        let fake_new_bin = src_dir.join("whatsapp-mcp-rs");
+        let bin_name = if cfg!(windows) {
+            "whatsapp-mcp-rs.exe"
+        } else {
+            "whatsapp-mcp-rs"
+        };
+        let fake_new_bin = src_dir.join(bin_name);
         fs::write(&fake_new_bin, b"#!/bin/sh\necho whatsapp-mcp-rs 0.5.0\n").unwrap();
 
         let (triple, ext) = target_triple_suffix().unwrap();
         let asset_name = format!("whatsapp-mcp-rs-v0.5.0-{triple}{ext}");
         let archive_path = dir.path().join(&asset_name);
-        let tar_ok = std::process::Command::new("tar")
-            .args(["-C", src_dir.to_str().unwrap(), "-czf"])
-            .arg(&archive_path)
-            .arg("whatsapp-mcp-rs")
-            .status()
-            .unwrap();
-        assert!(tar_ok.success());
+        let archive_ok = if ext == ".zip" {
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Compress-Archive -LiteralPath $env:WA_ZIP_SRC -DestinationPath $env:WA_ZIP_DST -Force",
+                ])
+                .env("WA_ZIP_SRC", &fake_new_bin)
+                .env("WA_ZIP_DST", &archive_path)
+                .status()
+                .unwrap()
+        } else {
+            std::process::Command::new("tar")
+                .args(["-C", src_dir.to_str().unwrap(), "-czf"])
+                .arg(&archive_path)
+                .arg(bin_name)
+                .status()
+                .unwrap()
+        };
+        assert!(archive_ok.success());
 
         let archive_bytes = fs::read(&archive_path).unwrap();
         let archive_sha = sha256_hex(&archive_bytes);
@@ -1113,13 +1132,22 @@ mod tests {
 
         // 1. Background check downloads, verifies SHA-256, and stages without restarting.
         let status = updater.check_and_stage_now().await.unwrap();
-        assert_eq!(status.state, UpdateState::ReadyToRestart);
+        assert_eq!(
+            status.state,
+            UpdateState::ReadyToRestart,
+            "unexpected status: {status:?}"
+        );
         assert!(status.restart_pending);
         assert!(status.sha256_verified);
         assert_eq!(status.available_version.as_deref(), Some("0.5.0"));
 
         // 2. Simulated running target binary stays untouched while user has NOT confirmed restart.
-        let running_bin = dir.path().join("running-whatsapp-mcp-rs");
+        let running_bin_name = if cfg!(windows) {
+            "running-whatsapp-mcp-rs.exe"
+        } else {
+            "running-whatsapp-mcp-rs"
+        };
+        let running_bin = dir.path().join(running_bin_name);
         fs::write(&running_bin, b"OLD_BINARY_0_4_0").unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
