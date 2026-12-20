@@ -248,7 +248,7 @@ pub fn build_router_full_with_chat_lock(
             .enforce_origin_validation();
 
         let mcp_service = StreamableHttpService::new(
-            move || Ok(shared_mcp_server.clone()),
+            move || Ok(shared_mcp_server.for_new_session()),
             Arc::new(LocalSessionManager::default()),
             config,
         );

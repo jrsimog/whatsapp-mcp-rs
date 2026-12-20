@@ -80,7 +80,7 @@ Complete specification of MCP tools, official annotations, CLI subcommands, conf
 | `clear_chat` | Clear messages from a chat while keeping the conversation entry | `chat_jid*: String`, `delete_starred: bool?` (`false`), `delete_media: bool?` (`false`) | `false / true / false / true` |
 | `delete_chat` | Delete an entire chat conversation | `chat_jid*: String`, `delete_media: bool?` (`false`) | `false / true / false / true` |
 | `relink_session` | Reset stale `session.db*` Signal state in-process and start fresh QR pairing while preserving `messages.db` | `wait_seconds: u64?` (`15`, max `180`), `open_browser: bool?` (`true`) | `false / false / false / false` |
-| `check_update` | Check GitHub Releases in the background and stage a SHA-256 verified update without restarting | `background: bool?` (`true`) | `true / false / true / true` |
+| `check_update` | Check GitHub Releases in the background and stage a SHA-256 verified update without restarting (superseding older unapplied staged versions safely) | `background: bool?` (`true`) | `true / false / true / true` |
 | `apply_update` | Atomically swap in a staged verified update and trigger graceful restart only when `confirm_restart` is explicitly `true` | `confirm_restart: bool?` (`false`) | `false / false / false / false` |
 
 ### `groups` Toolset (8 Tools, Opt-In)
@@ -265,3 +265,6 @@ When `--webhook-url` (`WA_WEBHOOK_URL`) is configured, `WebhookDispatcher` deliv
   - `unread_digest`
   - `chat_summary` (`chat_jid*`)
   - `draft_reply` (`chat_jid*`, optional `tone`)
+- **Automatic Staged-Update Notices (`restart_pending: true`):**
+  - When a verified release is staged in `store/.updates/staged.json`, `ServerHandler::get_info` appends the update notice to `initialize` `instructions`.
+  - Active MCP tool calls (excluding `get_health`, `check_update`, and `apply_update`) append a once-per-staged-version `ContentBlock::text` notice at the end of `content` while keeping `content[0]` pure JSON (after any inline media blocks returned by tools such as `download_media`), adapting wording when `apply_update` is disabled (`--read-only` or `--toolsets lean`).

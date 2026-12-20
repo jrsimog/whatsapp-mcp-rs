@@ -24,9 +24,10 @@ Multimodal media inspection uses local shell-free subprocesses:
 - **Audio/video metadata and keyframes:** requires `ffmpeg` and `ffprobe`.
 - **Local voice note transcription (optional):** requires `whisper`, `whisper-cli`, or `faster-whisper` in `PATH`.
 
-Verify dependencies with:
+Verify `ffmpeg` and `whisper` availability with `doctor`, or verify all optional media binaries directly in `PATH`:
 ```bash
 whatsapp-mcp-rs doctor
+command -v pdftotext pdftoppm ffprobe ffmpeg whisper
 ```
 
 The official Docker image (`ghcr.io/jrsimog/whatsapp-mcp-rs`) ships with both `ffmpeg` and `poppler-utils` preinstalled.
@@ -64,7 +65,7 @@ By default, the daemon automatically falls back to a free ephemeral loopback por
 
 ## 7. Staged Background Updates & Manual Restart
 
-The daemon checks GitHub Releases in the background every 6 hours (opt out with `WA_NO_UPDATE_CHECK=1`), downloads and SHA-256 verifies new releases into `store/.updates/`, and reports `restart_pending: true` in `get_health` and `whatsapp-mcp-rs doctor`.
+The daemon checks GitHub Releases in the background every 6 hours (opt out with `WA_NO_UPDATE_CHECK=1`), downloads and SHA-256 verifies new releases into `store/.updates/`, cleans up obsolete `.updates/v*` directories when a newer release supersedes an unapplied one (while preserving any previously verified binary if the newer download or checksum fails), and surfaces pending restarts via `get_health`, `whatsapp-mcp-rs doctor`, MCP `initialize` instructions, and a one-time notice per staged version on MCP tool calls.
 
 It **never** restarts automatically while you are working. When you want to switch to the staged release:
 - Call `apply_update(confirm_restart: true)` from MCP, or

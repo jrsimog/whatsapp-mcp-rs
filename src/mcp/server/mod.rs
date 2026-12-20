@@ -10,7 +10,7 @@ mod tools_messaging;
 mod tools_read;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -25,6 +25,7 @@ use crate::config::{Toolset, ToolsetsFilter};
 use crate::domain::models::{ChatSummary, MessageRecord};
 use crate::domain::security::{PendingSendStore, SecurityPolicy, fence_untrusted_text};
 use crate::domain::telemetry::AuditLogger;
+use crate::domain::updater::{StagedUpdater, format_pending_update_notice};
 use crate::error::AppError;
 use crate::ports::gateway::WhatsAppGateway;
 use crate::storage::sqlite::SqliteMessageStore;
@@ -190,6 +191,8 @@ pub struct WhatsAppMcpServer {
     source_label: String,
     store_dir: PathBuf,
     tool_router: ToolRouter<Self>,
+    announced_update_version: Arc<Mutex<Option<String>>>,
+    has_apply_update_tool: bool,
 }
 
 impl WhatsAppMcpServer {
@@ -291,6 +294,7 @@ impl WhatsAppMcpServer {
                 router.remove_route(name);
             }
         }
+        let has_apply_update_tool = router.list_all().iter().any(|t| t.name == "apply_update");
 
         Self {
             store,
@@ -301,6 +305,24 @@ impl WhatsAppMcpServer {
             source_label,
             store_dir,
             tool_router: router,
+            announced_update_version: Arc::new(Mutex::new(None)),
+            has_apply_update_tool,
+        }
+    }
+
+    /// Clones shared server handles while isolating per-session update-notice state.
+    pub fn for_new_session(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            gateway: self.gateway.clone(),
+            security: self.security.clone(),
+            pending_sends: self.pending_sends.clone(),
+            audit: self.audit.clone(),
+            source_label: self.source_label.clone(),
+            store_dir: self.store_dir.clone(),
+            tool_router: self.tool_router.clone(),
+            announced_update_version: Arc::new(Mutex::new(None)),
+            has_apply_update_tool: self.has_apply_update_tool,
         }
     }
 
@@ -333,13 +355,44 @@ impl WhatsAppMcpServer {
         self.security.is_any_chat_allowed(&candidates)
     }
 
+    /// Returns a pending-update notice once per staged version for non-updater tools.
+    pub(super) fn pending_update_notice_for_tool(&self, tool: &str) -> Option<String> {
+        if matches!(tool, "get_health" | "check_update" | "apply_update") {
+            return None;
+        }
+        let upd = StagedUpdater::read_status_from_disk(&self.store_dir)
+            .filter(|status| status.restart_pending);
+        let Some(upd) = upd else {
+            let mut guard = match self.announced_update_version.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = None;
+            return None;
+        };
+        let ver = upd.available_version.as_deref()?;
+        let mut guard = match self.announced_update_version.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.as_deref() == Some(ver) {
+            return None;
+        }
+        *guard = Some(ver.to_string());
+        Some(format_pending_update_notice(
+            &upd.current_version,
+            ver,
+            self.has_apply_update_tool,
+        ))
+    }
+
     pub(super) fn record_outcome(
         &self,
         tool: &str,
         start: Instant,
         target: Option<&str>,
         is_mutating: bool,
-        res: Result<CallToolResult, McpError>,
+        mut res: Result<CallToolResult, McpError>,
     ) -> Result<CallToolResult, McpError> {
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         let (ok, bytes, outcome_label, err_detail) = match &res {
@@ -377,6 +430,12 @@ impl WhatsAppMcpServer {
                 latency_ms,
                 err_detail.as_deref(),
             );
+        }
+
+        if let Ok(ref mut call_res) = res
+            && let Some(notice) = self.pending_update_notice_for_tool(tool)
+        {
+            call_res.content.push(ContentBlock::text(notice));
         }
 
         res

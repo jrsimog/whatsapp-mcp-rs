@@ -1887,3 +1887,103 @@ async fn qr_relink_requires_valid_pairing_token_and_respects_read_only() {
         .unwrap();
     assert_eq!(replay_relink.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn streamable_http_mcp_delivers_staged_update_notice_independently_per_session() {
+    use whatsapp_mcp_rs::domain::updater::StagedUpdateManifest;
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("messages.db")).unwrap();
+    let app = build_router_full(
+        Arc::new(MockGateway::default()),
+        Arc::new(PairingHub::new()),
+        Some("secret-tok".to_string()),
+        SecurityPolicy::default(),
+        Some(store),
+        None,
+        ToolsetsFilter::default_enabled(),
+        dir.path().to_path_buf(),
+        true,
+    );
+
+    let s1 = mcp_http_open_session(&app, "secret-tok").await;
+    let s2 = mcp_http_open_session(&app, "secret-tok").await;
+    assert_ne!(s1, s2);
+
+    let updates_dir = dir.path().join(".updates");
+    let ver_dir = updates_dir.join("v99.1.0");
+    std::fs::create_dir_all(&ver_dir).unwrap();
+    let staged_bin = ver_dir.join("whatsapp-mcp-rs");
+    std::fs::write(&staged_bin, b"binary-99.1.0").unwrap();
+    let manifest = StagedUpdateManifest {
+        current_version: "0.4.0".to_string(),
+        staged_version: "99.1.0".to_string(),
+        staged_binary_path: staged_bin.to_string_lossy().to_string(),
+        binary_sha256: "deadbeef".to_string(),
+        archive_sha256: "cafebabe".to_string(),
+        release_url: "https://example.invalid/releases/tag/v99.1.0".to_string(),
+        downloaded_at: Utc::now(),
+    };
+    std::fs::write(
+        updates_dir.join("staged.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let call_list_chats = |session_id: &str, id: u64| {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "list_chats",
+                "arguments": {
+                    "limit": 10,
+                    "include_last_message": false
+                }
+            }
+        });
+        let app_clone = app.clone();
+        let sid = session_id.to_string();
+        async move {
+            let resp = app_clone
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "127.0.0.1:18785")
+                        .header("authorization", "Bearer secret-tok")
+                        .header("mcp-session-id", sid)
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(Body::from(req.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = to_bytes(resp.into_body(), 32 * 1024).await.unwrap();
+            parse_mcp_http_json(&body)
+        }
+    };
+
+    let s1_first = call_list_chats(&s1, 2).await;
+    let s1_first_content = s1_first["result"]["content"].as_array().unwrap();
+    assert_eq!(s1_first_content.len(), 2);
+    let s1_notice = s1_first_content.last().unwrap()["text"].as_str().unwrap();
+    assert!(s1_notice.contains("[whatsapp-mcp-rs update ready]"));
+    assert!(s1_notice.contains("v99.1.0"));
+
+    let s1_second = call_list_chats(&s1, 3).await;
+    assert_eq!(s1_second["result"]["content"].as_array().unwrap().len(), 1);
+
+    let s2_first = call_list_chats(&s2, 4).await;
+    let s2_first_content = s2_first["result"]["content"].as_array().unwrap();
+    assert_eq!(s2_first_content.len(), 2);
+    let s2_notice = s2_first_content.last().unwrap()["text"].as_str().unwrap();
+    assert!(s2_notice.contains("[whatsapp-mcp-rs update ready]"));
+    assert!(s2_notice.contains("v99.1.0"));
+
+    let s2_second = call_list_chats(&s2, 5).await;
+    assert_eq!(s2_second["result"]["content"].as_array().unwrap().len(), 1);
+}
