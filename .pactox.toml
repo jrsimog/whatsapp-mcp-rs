@@ -1,0 +1,26 @@
+lockfile = "mcp.lock.json"
+spec_version = "2026-07-28"
+
+[compat]
+providers = ["claude", "gemini", "openai", "cursor", "vscode"]
+fail_on_warning = false
+
+[tokens]
+max_total = 9500
+max_delta = 500
+warn_per_tool = 500
+
+[security]
+unicode_scan = true
+ansi_scan = true
+annotation_audit = true
+fail_on = "high"
+
+[diff]
+fail_on_breaking = true
+detect_description_drift = true
+baseline_mode = false
+
+[smoke]
+timeout_seconds = 10
+read_only_only = true

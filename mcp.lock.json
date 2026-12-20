@@ -1,0 +1,1858 @@
+{
+  "schema_version": "1",
+  "server": {
+    "name": "whatsapp-mcp-rs",
+    "version": "0.4.0",
+    "protocol_version": "2025-11-25"
+  },
+  "tools": [
+    {
+      "name": "apply_update",
+      "description": "Apply a previously downloaded and SHA-256 verified staged update and trigger graceful restart. ONLY pass confirm_restart=true when the user explicitly requests the restart; otherwise the current version continues running undisturbed.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "confirm_restart": {
+            "description": "Must be explicitly set to true ONLY after the user confirms they want to restart and apply the staged update. When false, the currently running version stays untouched.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "archive_chat",
+      "description": "Archive or unarchive a WhatsApp chat.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "archived": {
+            "description": "`true` to archive, `false` to unarchive.",
+            "type": "boolean"
+          },
+          "chat_jid": {
+            "description": "Chat JID or phone number.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "archived"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "check_update",
+      "description": "Check whether a newer whatsapp-mcp-rs release is available or already downloaded, SHA-256 verified, and staged in background. Never restarts automatically; reports restart_pending when ready.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "background": {
+            "description": "When true (default), runs the check and download in the background and returns the current status immediately without blocking. Set false to wait for the check/stage result.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "clear_chat",
+      "description": "Clear message history in a WhatsApp chat (optionally preserving starred messages).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID whose message history will be cleared.",
+            "type": "string"
+          },
+          "delete_media": {
+            "description": "Whether to also delete associated media (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "delete_starred": {
+            "description": "Whether to also delete starred messages (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "create_event",
+      "description": "Create a WhatsApp calendar event in a chat or group.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Target chat or group JID.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Optional event description.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_time": {
+            "description": "Optional event end time as Unix seconds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "extra_guests_allowed": {
+            "description": "Whether extra guests are allowed.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "join_link": {
+            "description": "Optional join/video call link.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Event title/name.",
+            "type": "string"
+          },
+          "start_time": {
+            "description": "Optional event start time as Unix seconds.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid",
+          "name"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "delete_chat",
+      "description": "Delete a WhatsApp chat thread from your chat list.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID to delete from your chat list.",
+            "type": "string"
+          },
+          "delete_media": {
+            "description": "Whether to also delete associated media (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "delete_message",
+      "description": "Revoke/delete a WhatsApp message for everyone (your own, or as group admin with admin_sender_jid).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "admin_sender_jid": {
+            "description": "When revoking someone else's message as group admin, supply their JID.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chat_jid": {
+            "description": "Chat JID containing the message to revoke.",
+            "type": "string"
+          },
+          "message_id": {
+            "description": "Target message ID to delete for everyone.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "message_id"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "delete_message_for_me",
+      "description": "Delete a WhatsApp message locally for yourself only (does not revoke for others).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID containing the message.",
+            "type": "string"
+          },
+          "from_me": {
+            "description": "Whether you authored the message (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "message_id": {
+            "description": "Message ID to delete locally for yourself only.",
+            "type": "string"
+          },
+          "sender_jid": {
+            "description": "Optional participant sender JID for group messages.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid",
+          "message_id"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "discover_tools",
+      "description": "Discover the best WhatsApp MCP tool(s) across the full 68-tool catalog by natural-language intent (English or Spanish), including disabled toolset hints.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "include_disabled": {
+            "description": "Include tools from disabled toolsets so the caller knows how to enable them (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Maximum ranked tools to return (default 8, max 68).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Natural-language intent or keyword describing the WhatsApp task (English or Spanish).",
+            "type": "string"
+          },
+          "toolset": {
+            "description": "Optional toolset filter (`core`, `messaging`, `media`, `admin`, `groups`, `contacts`, `business`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "download_media",
+      "description": "Download decrypted media from a stored WhatsApp message (auto-recovers expired CDN links, optionally transcribes audio via Whisper, or returns inline image content for vision models).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID containing the message.",
+            "type": "string"
+          },
+          "extract_text": {
+            "description": "If true and media is PDF, extract text locally (up to 10 pages, 64 KiB cap) wrapped in two-layer anti-injection defense.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "inline_audio": {
+            "description": "If true and media is audio or video (<= 5 MB), also return inline MCP audio content so multimodal AI models can verify spoken words directly.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "inline_image": {
+            "description": "If true, return inline MCP image content for images/stickers, rendered PDF pages (up to 3), or video keyframes (up to 3).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_frames": {
+            "description": "Maximum video keyframes to extract when `inline_image` is true (default 3, max 5).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_pages": {
+            "description": "Maximum PDF pages to extract/render (default 10 for text, 3 for page renders; capped).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message_id": {
+            "description": "WhatsApp message ID containing the media.",
+            "type": "string"
+          },
+          "transcribe": {
+            "description": "If true and media is audio or video, attempt local Whisper CLI transcription (protected by two-layer anti-injection defense).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message_id",
+          "chat_jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "edit_message",
+      "description": "Edit the text of a previously sent WhatsApp message.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID containing the message to edit.",
+            "type": "string"
+          },
+          "message_id": {
+            "description": "ID of your previously sent message to edit.",
+            "type": "string"
+          },
+          "new_text": {
+            "description": "Replacement message text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "message_id",
+          "new_text"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "fetch_history",
+      "description": "Request older message history for a chat on demand from your primary phone.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID to request older messages for from the primary phone.",
+            "type": "string"
+          },
+          "count": {
+            "description": "Number of messages to request (1-100, default 25).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "forward_message",
+      "description": "Forward an existing stored text or media message to another recipient without re-uploading media.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "message_id": {
+            "description": "Message ID to forward.",
+            "type": "string"
+          },
+          "source_chat_jid": {
+            "description": "Chat JID of the original stored message.",
+            "type": "string"
+          },
+          "target_recipient": {
+            "description": "Recipient phone number or JID to forward the message to.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_chat_jid",
+          "message_id",
+          "target_recipient"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "get_chat",
+      "description": "Get WhatsApp chat metadata by JID.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "JID of the chat to retrieve.",
+            "type": "string"
+          },
+          "include_last_message": {
+            "description": "Whether to include the latest message (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_contact_chats",
+      "description": "Get all WhatsApp chats involving a contact JID.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "jid": {
+            "description": "Contact JID to look up shared chats for.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum chats to return (default 20, max 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page": {
+            "description": "Zero-based page number (default 0).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_direct_chat_by_contact",
+      "description": "Get direct WhatsApp chat metadata by contact phone number.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "sender_phone_number": {
+            "description": "Phone number with country code to search for.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sender_phone_number"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_health",
+      "description": "Get protocol connection health, version source, reconnection stats, and SQLite index counts.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_last_interaction",
+      "description": "Get the most recent WhatsApp message involving a contact or chat JID.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "jid": {
+            "description": "Contact or chat JID to inspect.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_message_context",
+      "description": "Get surrounding message context (and reactions) before and after a specific message ID.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "after": {
+            "description": "Number of messages after target (default 5).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "Number of messages before target (default 5).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message_id": {
+            "description": "Target message ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_poll_results",
+      "description": "Decrypt and aggregate votes for a stored WhatsApp poll.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID containing the poll.",
+            "type": "string"
+          },
+          "poll_message_id": {
+            "description": "Poll creation message ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "poll_message_id"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_usage_stats",
+      "description": "Get live RAM/CPU/disk usage, SQLite index counts, and per-tool latency/token consumption metrics.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "window_hours": {
+            "description": "Time window in hours to aggregate per-tool telemetry (default 24).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_calls",
+      "description": "List recent incoming and missed WhatsApp calls persisted locally (excludes locked contacts unless unlocked).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "limit": {
+            "description": "Maximum number of calls to return (default 20, max 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "missed_only": {
+            "description": "Return only missed calls (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "page": {
+            "description": "Zero-based page number (default 0).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_chats",
+      "description": "List WhatsApp chats sorted by last activity or name (excludes status broadcasts by default).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "archived_only": {
+            "description": "Return only archived chats (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "include_archived": {
+            "description": "Whether to include archived chats (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "include_broadcasts": {
+            "description": "Whether to include broadcast/status feeds (`status@broadcast`) (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "include_last_message": {
+            "description": "Whether to include the latest message in each chat (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Maximum number of chats to return (default 20, max 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "locked_only": {
+            "description": "Return only locked/hidden chats (requires an active unlock session; default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "page": {
+            "description": "Zero-based page number (default 0).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Optional filter by chat name or JID.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sort_by": {
+            "description": "Sort order: \"last_active\" (default) or \"name\".",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unread_only": {
+            "description": "Return only chats with unread messages or marked as unread (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_groups",
+      "description": "List participating WhatsApp groups with subjects and participant counts.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_messages",
+      "description": "List or full-text search WhatsApp messages with optional date, sender, chat, reactions, and context filters.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "after": {
+            "description": "Optional ISO-8601 timestamp; return messages strictly after this instant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "Optional ISO-8601 timestamp; return messages strictly before this instant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chat_jid": {
+            "description": "Optional chat JID to filter messages by chat.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "context_after": {
+            "description": "Number of messages after each match when include_context is true (default 1).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "context_before": {
+            "description": "Number of messages before each match when include_context is true (default 1).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "include_context": {
+            "description": "Whether to include neighboring context messages around matches (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Maximum number of messages to return (default 20, max 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page": {
+            "description": "Zero-based page number for pagination (default 0).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Optional full-text search query powered by SQLite FTS5.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sender_phone_number": {
+            "description": "Optional phone number to filter messages by sender.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "starred_only": {
+            "description": "Return only starred messages (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_statuses",
+      "description": "List WhatsApp Status/Story updates from contacts, optionally filtered by sender or timestamp.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "after": {
+            "description": "Optional ISO-8601 timestamp; return statuses strictly after this instant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Maximum number of statuses to return (default 20, max 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page": {
+            "description": "Zero-based page number (default 0).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sender": {
+            "description": "Optional sender name, phone number, or JID substring filter.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "lock_chat",
+      "description": "Move a chat into or out of WhatsApp's restricted/locked chats folder.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID or phone number.",
+            "type": "string"
+          },
+          "locked": {
+            "description": "`true` to move chat into restricted/locked chats, `false` to unlock it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "locked"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "lock_locked_chats",
+      "description": "Immediately re-lock hidden/restricted chats before the temporary unlock TTL expires.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "mark_chat_as_read",
+      "description": "Mark an entire WhatsApp chat as read or unread across linked devices.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID or phone number.",
+            "type": "string"
+          },
+          "read": {
+            "description": "`true` to mark whole chat read, `false` to mark as unread.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "read"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "mark_read",
+      "description": "Send read receipts for one or more WhatsApp message IDs in a chat.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID to mark messages as read in.",
+            "type": "string"
+          },
+          "message_ids": {
+            "description": "List of message IDs to mark read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sender_jid": {
+            "description": "Optional participant JID (required for group read receipts if specific sender).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid",
+          "message_ids"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "mute_chat",
+      "description": "Mute or unmute notifications for a WhatsApp chat (optionally for a duration in seconds).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID or phone number.",
+            "type": "string"
+          },
+          "duration_seconds": {
+            "description": "Optional mute duration in seconds (omit to mute indefinitely when `muted=true`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "muted": {
+            "description": "`true` to mute, `false` to unmute.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "muted"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "pin_chat",
+      "description": "Pin or unpin a WhatsApp chat at the top of your chat list.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID or phone number.",
+            "type": "string"
+          },
+          "pinned": {
+            "description": "`true` to pin, `false` to unpin.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "pinned"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "post_status",
+      "description": "Post a text, image, or video WhatsApp Status/Story update.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "background_argb": {
+            "description": "Optional ARGB background color integer for text statuses (default dark slate).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "caption": {
+            "description": "Optional caption when posting an image or video status.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_path": {
+            "description": "Optional local path to an image or video file for a media status update.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recipients": {
+            "description": "Optional explicit list of recipient phone numbers or JIDs (defaults to known direct contacts).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "Text body for a text status update (provide either `text` or `media_path`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "react_message",
+      "description": "React with an emoji to a WhatsApp message (pass empty string to remove your reaction).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID containing the target message.",
+            "type": "string"
+          },
+          "emoji": {
+            "description": "Emoji to react with (empty string removes existing reaction).",
+            "type": "string"
+          },
+          "from_me": {
+            "description": "Whether the target message was sent by your own account (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "message_id": {
+            "description": "Target message ID.",
+            "type": "string"
+          },
+          "sender_jid": {
+            "description": "Optional original sender JID (helpful in group chats when not stored).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid",
+          "message_id",
+          "emoji"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "relink_session",
+      "description": "Trigger an in-process WhatsApp session relink (clears only session.db* while preserving messages.db and FTS5, then opens the local QR pairing window).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "open_browser": {
+            "description": "Automatically open the local browser QR pairing window (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "wait_seconds": {
+            "description": "Seconds to wait for QR generation or pairing completion (default 15, max 180).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "respond_event",
+      "description": "Respond (RSVP going/not_going/maybe) to a WhatsApp event.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat or group JID containing the event.",
+            "type": "string"
+          },
+          "event_message_id": {
+            "description": "Event creation message ID.",
+            "type": "string"
+          },
+          "extra_guest_count": {
+            "description": "Optional number of extra guests.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "response": {
+            "description": "RSVP response: `\"going\"`, `\"not_going\"`, or `\"maybe\"`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "event_message_id",
+          "response"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "revoke_status",
+      "description": "Delete/revoke a previously posted WhatsApp Status/Story update.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "message_id": {
+            "description": "Message ID of your previously posted status update to delete.",
+            "type": "string"
+          },
+          "recipients": {
+            "description": "Optional recipient list matching the original status audience.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message_id"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "search_contacts",
+      "description": "Search WhatsApp contacts by name or phone number (including LID-resolved names).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "query": {
+            "description": "Search term to match against contact names or phone numbers.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "send_audio_message",
+      "description": "Send an audio file as a WhatsApp voice message (Ogg Opus PTT).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "media_path": {
+            "description": "Absolute path to audio file (converted to Ogg Opus voice note if needed).",
+            "type": "string"
+          },
+          "recipient": {
+            "description": "Phone number (with country code) or full WhatsApp JID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient",
+          "media_path"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "send_contact",
+      "description": "Share a WhatsApp contact card (vCard 3.0) with display name, phone number, and optional organization.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "display_name": {
+            "description": "Display name for the shared contact card (vCard FN).",
+            "type": "string"
+          },
+          "organization": {
+            "description": "Optional company or organization name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phone_number": {
+            "description": "Contact phone number with country code (e.g. \"+15551234567\").",
+            "type": "string"
+          },
+          "recipient": {
+            "description": "Phone number (with country code) or full WhatsApp JID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient",
+          "display_name",
+          "phone_number"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "send_file",
+      "description": "Send an image, video, audio, or document file (including PDF with proper MIME and filename) via WhatsApp.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "caption": {
+            "description": "Optional caption attached to documents, images, or videos.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_path": {
+            "description": "Absolute path to the local file to upload and send.",
+            "type": "string"
+          },
+          "recipient": {
+            "description": "Phone number (with country code) or full WhatsApp JID.",
+            "type": "string"
+          },
+          "reply_to_message_id": {
+            "description": "Optional message ID to quote/reply to within the target chat.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "recipient",
+          "media_path"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "send_location",
+      "description": "Send a geographic location pin (latitude, longitude, optional place name and address) via WhatsApp.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "address": {
+            "description": "Optional street address shown below the pin name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latitude": {
+            "description": "Latitude in decimal degrees (-90.0 to 90.0).",
+            "format": "double",
+            "type": "number"
+          },
+          "longitude": {
+            "description": "Longitude in decimal degrees (-180.0 to 180.0).",
+            "format": "double",
+            "type": "number"
+          },
+          "name": {
+            "description": "Optional place name shown on the map pin.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recipient": {
+            "description": "Phone number (with country code) or full WhatsApp JID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient",
+          "latitude",
+          "longitude"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "send_message",
+      "description": "Send a text message to a WhatsApp phone number or JID, optionally quoting a message, mentioning users, or showing typing indicator.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "mentions": {
+            "description": "Optional list of phone numbers or JIDs to mention (`@user`) in group messages.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "Message text to send.",
+            "type": "string"
+          },
+          "recipient": {
+            "description": "Phone number (with country code) or full WhatsApp JID.",
+            "type": "string"
+          },
+          "reply_to_message_id": {
+            "description": "Optional message ID to quote/reply to within the target chat.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "typing_seconds": {
+            "description": "Optional typing indicator duration in seconds (0-10, default 0) before sending.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "recipient",
+          "message"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "send_poll",
+      "description": "Create and send an interactive WhatsApp poll (2 to 12 options) to a person or group.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "options": {
+            "description": "2 to 12 poll option labels.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "question": {
+            "description": "Poll question text.",
+            "type": "string"
+          },
+          "recipient": {
+            "description": "Phone number (with country code) or full WhatsApp JID.",
+            "type": "string"
+          },
+          "selectable_count": {
+            "description": "Maximum selectable choices per voter (default 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "recipient",
+          "question",
+          "options"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "star_message",
+      "description": "Star or unstar a specific WhatsApp message.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID containing the message.",
+            "type": "string"
+          },
+          "from_me": {
+            "description": "Whether you authored the message (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "message_id": {
+            "description": "Message ID to star or unstar.",
+            "type": "string"
+          },
+          "sender_jid": {
+            "description": "Optional participant sender JID for group messages.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "starred": {
+            "description": "`true` to star, `false` to unstar.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "message_id",
+          "starred"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "unlock_locked_chats",
+      "description": "Open the universal local browser locker (/unlock) for restricted/hidden chats without ever revealing whether restricted chats or a secret code exist and without ever passing the secret code to the AI.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "open_browser": {
+            "description": "Automatically open the local browser unlock window (default true).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "ttl_seconds": {
+            "description": "Duration in seconds to keep locked chats unlocked in memory (min 180 = 3 min, default 360 = 6 min, max 900 = 15 min).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "wait_seconds": {
+            "description": "Seconds to wait for the user to enter their secret code in the local browser window (default 60, max 180).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "vote_poll",
+      "description": "Vote on a WhatsApp poll by message ID and option names.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID containing the poll.",
+            "type": "string"
+          },
+          "poll_message_id": {
+            "description": "Poll creation message ID.",
+            "type": "string"
+          },
+          "selected_options": {
+            "description": "Exact option text(s) to vote for (empty list clears your vote).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "chat_jid",
+          "poll_message_id",
+          "selected_options"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    }
+  ],
+  "resources": [
+    {
+      "uri": "whatsapp://chats/recent",
+      "name": "recent_chats",
+      "description": "Top 20 recent visible chats (excludes locked chats unless unlocked).",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "whatsapp://chats/unread",
+      "name": "unread_chats",
+      "description": "Visible chats with unread messages or marked as unread.",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "whatsapp://health",
+      "name": "health",
+      "description": "Live protocol connection status, version, and SQLite counts.",
+      "mimeType": "application/json"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "chat_summary",
+      "description": "Summarize recent activity, decisions, and open questions in a specific WhatsApp chat.",
+      "requiredArguments": [
+        "chat_jid"
+      ]
+    },
+    {
+      "name": "draft_reply",
+      "description": "Read recent context from a WhatsApp chat and draft a concise reply without sending it.",
+      "requiredArguments": [
+        "chat_jid"
+      ]
+    },
+    {
+      "name": "unread_digest",
+      "description": "Summarize all unread WhatsApp conversations grouped by urgency and suggest replies."
+    }
+  ]
+}
