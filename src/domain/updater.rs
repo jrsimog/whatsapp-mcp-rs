@@ -6,15 +6,18 @@
 //!   WhatsApp daemon remain 100% operational on the current version.
 //! - Never replaces the running binary or restarts the process automatically.
 //! - Stages verified binaries under `<store_dir>/.updates/v<version>/` and writes
-//!   `<store_dir>/.updates/staged.json` so `get_health` and `check_update` can
-//!   surface `restart_pending: true`.
+//!   `<store_dir>/.updates/staged.json` so `get_health`, `check_update`, and MCP
+//!   clients can surface `restart_pending: true` once per staged version.
+//! - When a newer release supersedes an unapplied staged version, stages the
+//!   newer release directly while preserving the prior verified binary on error,
+//!   prevents version downgrades, and reclaims obsolete `.updates/v*` folders.
 //! - Only performs an atomic binary swap and graceful shutdown when the user
 //!   explicitly calls `apply_update(confirm_restart: true)`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -118,6 +121,7 @@ pub struct StagedUpdater {
     current_version: String,
     release_api_url: String,
     in_flight: Arc<AtomicBool>,
+    disk_op_lock: Arc<Mutex<()>>,
     state: Arc<RwLock<UpdateStatus>>,
 }
 
@@ -135,23 +139,8 @@ impl StagedUpdater {
         current_version: String,
         release_api_url: String,
     ) -> Self {
-        let initial = load_staged_manifest(&store_dir)
-            .filter(|m| is_newer_semver(&current_version, &m.staged_version))
-            .filter(|m| Path::new(&m.staged_binary_path).exists())
-            .map(|m| UpdateStatus {
-                state: UpdateState::ReadyToRestart,
-                current_version: current_version.clone(),
-                available_version: Some(m.staged_version.clone()),
-                restart_pending: true,
-                sha256_verified: true,
-                staged_binary_path: Some(m.staged_binary_path),
-                release_url: Some(m.release_url),
-                checked_at: Some(m.downloaded_at),
-                message: format!(
-                    "Update v{} is downloaded, SHA-256 verified, and staged. Restart pending: current v{} stays active until the user explicitly confirms with apply_update(confirm_restart: true).",
-                    m.staged_version, current_version
-                ),
-            })
+        let initial = load_staged_manifest_for_current(&store_dir, &current_version)
+            .map(|m| build_ready_status(&current_version, &m, None))
             .unwrap_or_else(|| UpdateStatus {
                 state: UpdateState::Idle,
                 current_version: current_version.clone(),
@@ -169,7 +158,15 @@ impl StagedUpdater {
             current_version,
             release_api_url,
             in_flight: Arc::new(AtomicBool::new(false)),
+            disk_op_lock: Arc::new(Mutex::new(())),
             state: Arc::new(RwLock::new(initial)),
+        }
+    }
+
+    fn lock_disk_ops(&self) -> MutexGuard<'_, ()> {
+        match self.disk_op_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         }
     }
 
@@ -184,27 +181,9 @@ impl StagedUpdater {
     /// Reads any valid staged update status directly from disk (used by stdio MCP clients
     /// inspecting the shared `store_dir` without holding the daemon's in-memory handle).
     pub fn read_status_from_disk(store_dir: &Path) -> Option<UpdateStatus> {
-        let current = env!("CARGO_PKG_VERSION").to_string();
-        let manifest = load_staged_manifest(store_dir)?;
-        if !is_newer_semver(&current, &manifest.staged_version)
-            || !Path::new(&manifest.staged_binary_path).exists()
-        {
-            return None;
-        }
-        Some(UpdateStatus {
-            state: UpdateState::ReadyToRestart,
-            current_version: current.clone(),
-            available_version: Some(manifest.staged_version.clone()),
-            restart_pending: true,
-            sha256_verified: true,
-            staged_binary_path: Some(manifest.staged_binary_path),
-            release_url: Some(manifest.release_url),
-            checked_at: Some(manifest.downloaded_at),
-            message: format!(
-                "Update v{} is downloaded, SHA-256 verified, and staged. Restart pending: current v{} stays active until the user explicitly confirms with apply_update(confirm_restart: true).",
-                manifest.staged_version, current
-            ),
-        })
+        let current = env!("CARGO_PKG_VERSION");
+        let manifest = load_staged_manifest_for_current(store_dir, current)?;
+        Some(build_ready_status(current, &manifest, None))
     }
 
     fn set_status(&self, status: UpdateStatus) {
@@ -266,10 +245,15 @@ impl StagedUpdater {
         }
         let _guard = InFlightReset(&self.in_flight);
 
-        // If a newer version is already staged and intact on disk, keep reporting ReadyToRestart
-        // while still checking if an even newer release arrived.
         let prev = self.status();
-        if !prev.restart_pending {
+        let existing_valid = {
+            let _disk_guard = self.lock_disk_ops();
+            load_verified_staged_manifest(&self.store_dir, &self.current_version)
+        };
+        let has_valid_staged = existing_valid.is_some();
+        if let Some(ref existing) = existing_valid {
+            self.set_status(build_ready_status(&self.current_version, existing, None));
+        } else if !prev.restart_pending {
             self.set_status(UpdateStatus {
                 state: UpdateState::Checking,
                 checked_at: Some(Utc::now()),
@@ -290,7 +274,7 @@ impl StagedUpdater {
                 Err(err) => {
                     let msg = format!("failed parsing release metadata: {err}");
                     warn!("{msg}");
-                    if !prev.restart_pending {
+                    if !has_valid_staged && !prev.restart_pending {
                         self.set_status(UpdateStatus {
                             state: UpdateState::Error,
                             checked_at: Some(Utc::now()),
@@ -304,7 +288,7 @@ impl StagedUpdater {
             Ok(resp) => {
                 let msg = format!("release check returned HTTP {}", resp.status());
                 warn!("{msg}");
-                if !prev.restart_pending {
+                if !has_valid_staged && !prev.restart_pending {
                     self.set_status(UpdateStatus {
                         state: UpdateState::Error,
                         checked_at: Some(Utc::now()),
@@ -317,7 +301,7 @@ impl StagedUpdater {
             Err(err) => {
                 let msg = format!("release check network error: {err}");
                 warn!("{msg}");
-                if !prev.restart_pending {
+                if !has_valid_staged && !prev.restart_pending {
                     self.set_status(UpdateStatus {
                         state: UpdateState::Error,
                         checked_at: Some(Utc::now()),
@@ -341,14 +325,33 @@ impl StagedUpdater {
                 checked_at: Some(Utc::now()),
                 message: format!("v{} is up to date.", self.current_version),
             };
-            if !prev.restart_pending {
+            if !has_valid_staged && !prev.restart_pending {
                 self.set_status(status);
             }
             return Ok(self.status());
         }
 
         let latest_ver = normalize_version(&release.tag_name);
+        if let Some(ref existing) = existing_valid
+            && !is_newer_semver(&existing.staged_version, &latest_ver)
+        {
+            let custom_msg = (existing.staged_version != latest_ver).then(|| {
+                format!(
+                    "Update v{} is already staged and newer than release v{}. Restart pending: current v{} remains active until you explicitly confirm with apply_update(confirm_restart: true).",
+                    existing.staged_version, latest_ver, self.current_version
+                )
+            });
+            let status = build_ready_status(&self.current_version, existing, custom_msg);
+            self.set_status(status.clone());
+            return Ok(status);
+        }
+
         if !is_newer_semver(&self.current_version, &latest_ver) {
+            {
+                let _disk_guard = self.lock_disk_ops();
+                remove_stale_staged_manifest(&self.store_dir);
+                cleanup_obsolete_staged_dirs(&self.store_dir, None);
+            }
             let status = UpdateStatus {
                 state: UpdateState::UpToDate,
                 current_version: self.current_version.clone(),
@@ -367,76 +370,85 @@ impl StagedUpdater {
             return Ok(status);
         }
 
-        // Already staged this exact version? Verify it still exists and skip re-downloading.
-        if let Some(existing) = load_staged_manifest(&self.store_dir)
-            && existing.staged_version == latest_ver
-            && Path::new(&existing.staged_binary_path).exists()
-            && verify_file_sha256(
-                Path::new(&existing.staged_binary_path),
-                &existing.binary_sha256,
-            )
-            .unwrap_or(false)
-        {
-            let status = UpdateStatus {
-                state: UpdateState::ReadyToRestart,
-                current_version: self.current_version.clone(),
-                available_version: Some(latest_ver.clone()),
-                restart_pending: true,
-                sha256_verified: true,
-                staged_binary_path: Some(existing.staged_binary_path),
-                release_url: Some(existing.release_url),
-                checked_at: Some(Utc::now()),
-                message: format!(
-                    "Update v{} is already downloaded, verified, and staged. Restart pending: current v{} remains active until you explicitly confirm with apply_update(confirm_restart: true).",
-                    latest_ver, self.current_version
-                ),
-            };
-            self.set_status(status.clone());
-            return Ok(status);
-        }
-
         let Some((archive_asset, sha_asset)) = select_platform_assets(&release.assets) else {
             let msg = format!(
                 "New release v{latest_ver} found, but no matching prebuilt archive + .sha256 asset for this platform ({}-{}).",
                 std::env::consts::ARCH,
                 std::env::consts::OS
             );
-            let status = UpdateStatus {
-                state: UpdateState::Error,
-                current_version: self.current_version.clone(),
-                available_version: Some(latest_ver),
-                restart_pending: false,
-                sha256_verified: false,
-                staged_binary_path: None,
-                release_url: Some(release.html_url),
-                checked_at: Some(Utc::now()),
-                message: msg,
+            let status = match existing_valid {
+                Some(ref existing) => build_ready_status(
+                    &self.current_version,
+                    existing,
+                    Some(format!(
+                        "{msg} Previously staged v{} remains ready for restart.",
+                        existing.staged_version
+                    )),
+                ),
+                None => UpdateStatus {
+                    state: UpdateState::Error,
+                    current_version: self.current_version.clone(),
+                    available_version: Some(latest_ver),
+                    restart_pending: false,
+                    sha256_verified: false,
+                    staged_binary_path: None,
+                    release_url: Some(release.html_url),
+                    checked_at: Some(Utc::now()),
+                    message: msg,
+                },
             };
             self.set_status(status.clone());
             return Ok(status);
         };
 
         if archive_asset.size > MAX_DOWNLOAD_BYTES {
-            return Err(AppError::Validation(format!(
+            let reason = format!(
                 "update asset '{}' exceeds 128 MiB safety limit",
                 archive_asset.name
-            )));
+            );
+            if let Some(ref existing) = existing_valid {
+                let status = build_ready_status(
+                    &self.current_version,
+                    existing,
+                    Some(format!(
+                        "Failed staging v{latest_ver} ({reason}); previously staged v{} remains ready for restart.",
+                        existing.staged_version
+                    )),
+                );
+                self.set_status(status.clone());
+                return Ok(status);
+            }
+            return Err(AppError::Validation(reason));
         }
 
-        self.set_status(UpdateStatus {
-            state: UpdateState::Downloading,
-            current_version: self.current_version.clone(),
-            available_version: Some(latest_ver.clone()),
-            restart_pending: false,
-            sha256_verified: false,
-            staged_binary_path: None,
-            release_url: Some(release.html_url.clone()),
-            checked_at: Some(Utc::now()),
-            message: format!(
-                "Downloading and verifying v{} ({}) in background while v{} stays active...",
-                latest_ver, archive_asset.name, self.current_version
-            ),
-        });
+        match existing_valid {
+            Some(ref existing) => {
+                self.set_status(build_ready_status(
+                    &self.current_version,
+                    existing,
+                    Some(format!(
+                        "Update v{} is staged and ready; downloading newer v{} ({}) in background while v{} stays active...",
+                        existing.staged_version, latest_ver, archive_asset.name, self.current_version
+                    )),
+                ));
+            }
+            None => {
+                self.set_status(UpdateStatus {
+                    state: UpdateState::Downloading,
+                    current_version: self.current_version.clone(),
+                    available_version: Some(latest_ver.clone()),
+                    restart_pending: false,
+                    sha256_verified: false,
+                    staged_binary_path: None,
+                    release_url: Some(release.html_url.clone()),
+                    checked_at: Some(Utc::now()),
+                    message: format!(
+                        "Downloading and verifying v{} ({}) in background while v{} stays active...",
+                        latest_ver, archive_asset.name, self.current_version
+                    ),
+                });
+            }
+        }
 
         let stage_result = self
             .download_verify_and_stage(
@@ -455,38 +467,42 @@ impl StagedUpdater {
                     path = %manifest.staged_binary_path,
                     "background update staged and SHA-256 verified; awaiting user-confirmed restart"
                 );
-                let status = UpdateStatus {
-                    state: UpdateState::ReadyToRestart,
-                    current_version: self.current_version.clone(),
-                    available_version: Some(manifest.staged_version.clone()),
-                    restart_pending: true,
-                    sha256_verified: true,
-                    staged_binary_path: Some(manifest.staged_binary_path),
-                    release_url: Some(manifest.release_url),
-                    checked_at: Some(Utc::now()),
-                    message: format!(
+                let status = build_ready_status(
+                    &self.current_version,
+                    &manifest,
+                    Some(format!(
                         "Update v{} downloaded, SHA-256 verified, and ready to apply. Restart pending: continuing on v{} until the user explicitly confirms with apply_update(confirm_restart: true).",
                         manifest.staged_version, self.current_version
-                    ),
-                };
+                    )),
+                );
                 self.set_status(status.clone());
                 Ok(status)
             }
             Err(err) => {
                 warn!(error = %err, "background update staging failed");
-                let status = UpdateStatus {
-                    state: UpdateState::Error,
-                    current_version: self.current_version.clone(),
-                    available_version: Some(latest_ver),
-                    restart_pending: false,
-                    sha256_verified: false,
-                    staged_binary_path: None,
-                    release_url: Some(release.html_url),
-                    checked_at: Some(Utc::now()),
-                    message: format!(
-                        "Failed staging update (continuing safely on v{}): {err}",
-                        self.current_version
+                let status = match existing_valid {
+                    Some(ref existing) => build_ready_status(
+                        &self.current_version,
+                        existing,
+                        Some(format!(
+                            "Failed staging v{latest_ver} ({err}); previously staged v{} remains verified and ready until apply_update(confirm_restart: true).",
+                            existing.staged_version
+                        )),
                     ),
+                    None => UpdateStatus {
+                        state: UpdateState::Error,
+                        current_version: self.current_version.clone(),
+                        available_version: Some(latest_ver),
+                        restart_pending: false,
+                        sha256_verified: false,
+                        staged_binary_path: None,
+                        release_url: Some(release.html_url),
+                        checked_at: Some(Utc::now()),
+                        message: format!(
+                            "Failed staging update (continuing safely on v{}): {err}",
+                            self.current_version
+                        ),
+                    },
                 };
                 self.set_status(status.clone());
                 Ok(status)
@@ -505,11 +521,10 @@ impl StagedUpdater {
         let updates_root = self.store_dir.join(".updates");
         enforce_private_dir(&updates_root)?;
         let safe_ver = sanitize_version_segment(latest_ver)?;
-        let version_dir = updates_root.join(format!("v{safe_ver}"));
-        enforce_private_dir(&version_dir)?;
+        let safe_dir_name = format!("v{safe_ver}");
+        let version_dir = updates_root.join(&safe_dir_name);
         let safe_asset_name = sanitize_asset_filename(&archive_asset.name)?;
 
-        // 1. Download expected SHA-256 checksum text
         let sha_text = client
             .get(&sha_asset.browser_download_url)
             .send()
@@ -522,7 +537,6 @@ impl StagedUpdater {
             .map_err(|e| AppError::Gateway(format!("failed reading checksum body: {e}")))?;
         let expected_sha = parse_sha256_hex(&sha_text)?;
 
-        // 2. Download archive bytes (bounded)
         let bytes = client
             .get(&archive_asset.browser_download_url)
             .send()
@@ -540,7 +554,6 @@ impl StagedUpdater {
             ));
         }
 
-        // 3. Mandatory cryptographic SHA-256 verification before touching disk extraction
         let actual_sha = sha256_hex(&bytes);
         if !constant_time_eq(&actual_sha, &expected_sha) {
             return Err(AppError::Validation(format!(
@@ -549,42 +562,65 @@ impl StagedUpdater {
             )));
         }
 
-        let archive_path = version_dir.join(safe_asset_name);
-        fs::write(&archive_path, &bytes)?;
-        enforce_private_file(&archive_path)?;
+        enforce_private_dir(&version_dir)?;
+        let stage_disk_result: AppResult<StagedUpdateManifest> = async {
+            let archive_path = version_dir.join(safe_asset_name);
+            fs::write(&archive_path, &bytes)?;
+            enforce_private_file(&archive_path)?;
 
-        // 4. Extract binary cleanly into isolated staging directory (shell-free)
-        let staged_binary = extract_staged_binary(&archive_path, &version_dir).await?;
-        let _ = fs::remove_file(&archive_path);
+            let staged_binary = extract_staged_binary(&archive_path, &version_dir).await?;
+            remove_file_best_effort(&archive_path);
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755))?;
+            }
+
+            let bin_bytes = fs::read(&staged_binary)?;
+            let binary_sha256 = sha256_hex(&bin_bytes);
+
+            let manifest = StagedUpdateManifest {
+                current_version: self.current_version.clone(),
+                staged_version: latest_ver.to_string(),
+                staged_binary_path: staged_binary.to_string_lossy().to_string(),
+                binary_sha256,
+                archive_sha256: actual_sha,
+                release_url: release_url.to_string(),
+                downloaded_at: Utc::now(),
+            };
+
+            let json = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+                AppError::Protocol(format!("failed serializing staged manifest: {e}"))
+            })?;
+
+            {
+                let _disk_guard = self.lock_disk_ops();
+                if !staged_binary.exists() {
+                    return Err(AppError::Storage(
+                        "staged binary removed during concurrent apply".to_string(),
+                    ));
+                }
+                let manifest_path = updates_root.join(STAGED_MANIFEST_FILE);
+                let tmp_manifest = updates_root.join(format!("{STAGED_MANIFEST_FILE}.tmp"));
+                fs::write(&tmp_manifest, json)?;
+                enforce_private_file(&tmp_manifest)?;
+                fs::rename(&tmp_manifest, &manifest_path)?;
+                cleanup_obsolete_staged_dirs(&self.store_dir, Some(&safe_dir_name));
+            }
+
+            Ok(manifest)
         }
+        .await;
 
-        let bin_bytes = fs::read(&staged_binary)?;
-        let binary_sha256 = sha256_hex(&bin_bytes);
-
-        let manifest = StagedUpdateManifest {
-            current_version: self.current_version.clone(),
-            staged_version: latest_ver.to_string(),
-            staged_binary_path: staged_binary.to_string_lossy().to_string(),
-            binary_sha256,
-            archive_sha256: actual_sha,
-            release_url: release_url.to_string(),
-            downloaded_at: Utc::now(),
-        };
-
-        let manifest_path = updates_root.join(STAGED_MANIFEST_FILE);
-        let tmp_manifest = updates_root.join(format!("{STAGED_MANIFEST_FILE}.tmp"));
-        let json = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| AppError::Protocol(format!("failed serializing staged manifest: {e}")))?;
-        fs::write(&tmp_manifest, json)?;
-        enforce_private_file(&tmp_manifest)?;
-        fs::rename(&tmp_manifest, &manifest_path)?;
-
-        Ok(manifest)
+        match stage_disk_result {
+            Ok(manifest) => Ok(manifest),
+            Err(err) => {
+                let _disk_guard = self.lock_disk_ops();
+                remove_dir_best_effort(&version_dir);
+                Err(err)
+            }
+        }
     }
 
     /// Applies a previously staged update ONLY when `confirm_restart` is explicitly `true`.
@@ -595,6 +631,7 @@ impl StagedUpdater {
         target_binary_override: Option<&Path>,
         shutdown_tx: Option<&watch::Sender<bool>>,
     ) -> AppResult<UpdateApplyResult> {
+        let _disk_guard = self.lock_disk_ops();
         let Some(manifest) = load_staged_manifest(&self.store_dir) else {
             return Ok(UpdateApplyResult {
                 applied: false,
@@ -662,7 +699,8 @@ impl StagedUpdater {
 
         match atomic_replace_binary(&staged_path, &target_exe) {
             Ok(()) => {
-                let _ = fs::remove_file(self.store_dir.join(".updates").join(STAGED_MANIFEST_FILE));
+                remove_stale_staged_manifest(&self.store_dir);
+                cleanup_obsolete_staged_dirs(&self.store_dir, None);
                 let restart_scheduled = if let Some(tx) = shutdown_tx {
                     let _ = tx.send(true);
                     true
@@ -765,6 +803,126 @@ fn load_staged_manifest(store_dir: &Path) -> Option<StagedUpdateManifest> {
     let path = store_dir.join(".updates").join(STAGED_MANIFEST_FILE);
     let raw = fs::read(path).ok()?;
     serde_json::from_slice(&raw).ok()
+}
+
+fn load_staged_manifest_for_current(
+    store_dir: &Path,
+    current_version: &str,
+) -> Option<StagedUpdateManifest> {
+    let manifest = load_staged_manifest(store_dir)?;
+    if !is_newer_semver(current_version, &manifest.staged_version) {
+        return None;
+    }
+    if !Path::new(&manifest.staged_binary_path).exists() {
+        return None;
+    }
+    Some(manifest)
+}
+
+fn load_verified_staged_manifest(
+    store_dir: &Path,
+    current_version: &str,
+) -> Option<StagedUpdateManifest> {
+    let manifest = load_staged_manifest_for_current(store_dir, current_version)?;
+    let intact = verify_file_sha256(
+        Path::new(&manifest.staged_binary_path),
+        &manifest.binary_sha256,
+    )
+    .unwrap_or(false);
+    intact.then_some(manifest)
+}
+
+fn build_ready_status(
+    current_version: &str,
+    manifest: &StagedUpdateManifest,
+    custom_message: Option<String>,
+) -> UpdateStatus {
+    let message = custom_message.unwrap_or_else(|| {
+        format!(
+            "Update v{} is downloaded, SHA-256 verified, and staged. Restart pending: current v{} stays active until the user explicitly confirms with apply_update(confirm_restart: true).",
+            manifest.staged_version, current_version
+        )
+    });
+    UpdateStatus {
+        state: UpdateState::ReadyToRestart,
+        current_version: current_version.to_string(),
+        available_version: Some(manifest.staged_version.clone()),
+        restart_pending: true,
+        sha256_verified: true,
+        staged_binary_path: Some(manifest.staged_binary_path.clone()),
+        release_url: Some(manifest.release_url.clone()),
+        checked_at: Some(manifest.downloaded_at),
+        message,
+    }
+}
+
+/// Formats a concise user-facing notice when a verified staged release is waiting for confirmation.
+pub fn format_pending_update_notice(
+    current_version: &str,
+    available_version: &str,
+    can_apply_via_mcp: bool,
+) -> String {
+    let cur = normalize_version(current_version);
+    let avail = normalize_version(available_version);
+    if can_apply_via_mcp {
+        format!(
+            "[whatsapp-mcp-rs update ready] v{avail} is downloaded and SHA-256 verified in background while v{cur} remains active. Inform the user that a restart is pending and apply only if they confirm via apply_update(confirm_restart: true)."
+        )
+    } else {
+        format!(
+            "[whatsapp-mcp-rs update ready] v{avail} is downloaded and SHA-256 verified in background while v{cur} remains active. Inform the user that a restart is pending and ask whether they want to apply it manually (run whatsapp-mcp-rs doctor or apply_update in non-read-only admin mode)."
+        )
+    }
+}
+
+fn remove_file_best_effort(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(path = %path.display(), error = %err, "failed removing temporary update file");
+    }
+}
+
+fn remove_dir_best_effort(path: &Path) {
+    if let Err(err) = fs::remove_dir_all(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(path = %path.display(), error = %err, "failed removing staged update directory");
+    }
+}
+
+fn remove_stale_staged_manifest(store_dir: &Path) {
+    let manifest_path = store_dir.join(".updates").join(STAGED_MANIFEST_FILE);
+    remove_file_best_effort(&manifest_path);
+}
+
+fn cleanup_obsolete_staged_dirs(store_dir: &Path, keep_dir_name: Option<&str>) {
+    let updates_root = store_dir.join(".updates");
+    let Ok(entries) = fs::read_dir(&updates_root) else {
+        return;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with('v') {
+            continue;
+        }
+        if keep_dir_name == Some(name_str) {
+            continue;
+        }
+        remove_dir_best_effort(&entry.path());
+    }
 }
 
 pub fn normalize_version(tag: &str) -> String {
@@ -1286,5 +1444,366 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(updater.status().state, UpdateState::ReadyToRestart);
         assert!(updater.status().restart_pending);
+    }
+
+    #[derive(Clone)]
+    struct MockReleaseData {
+        tag: String,
+        asset_name: String,
+        archive_bytes: Vec<u8>,
+        sha_hex: String,
+    }
+
+    fn build_test_release_archive(
+        scratch_dir: &Path,
+        version: &str,
+        payload: &[u8],
+    ) -> MockReleaseData {
+        let pkg_dir = scratch_dir.join(format!("pkg-v{version}"));
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let bin_name = if cfg!(windows) {
+            "whatsapp-mcp-rs.exe"
+        } else {
+            "whatsapp-mcp-rs"
+        };
+        let bin_path = pkg_dir.join(bin_name);
+        fs::write(&bin_path, payload).unwrap();
+
+        let (triple, ext) = target_triple_suffix().unwrap();
+        let asset_name = format!("whatsapp-mcp-rs-v{version}-{triple}{ext}");
+        let archive_path = scratch_dir.join(&asset_name);
+        let status = if ext == ".zip" {
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Compress-Archive -LiteralPath $env:WA_ZIP_SRC -DestinationPath $env:WA_ZIP_DST -Force",
+                ])
+                .env("WA_ZIP_SRC", &bin_path)
+                .env("WA_ZIP_DST", &archive_path)
+                .status()
+                .unwrap()
+        } else {
+            std::process::Command::new("tar")
+                .args(["-C", pkg_dir.to_str().unwrap(), "-czf"])
+                .arg(&archive_path)
+                .arg(bin_name)
+                .status()
+                .unwrap()
+        };
+        assert!(status.success());
+
+        let archive_bytes = fs::read(&archive_path).unwrap();
+        let sha_hex = sha256_hex(&archive_bytes);
+        MockReleaseData {
+            tag: format!("v{version}"),
+            asset_name,
+            archive_bytes,
+            sha_hex,
+        }
+    }
+
+    async fn spawn_mutable_release_server(
+        initial: MockReleaseData,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<MockReleaseData>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let state = Arc::new(std::sync::Mutex::new(initial));
+
+        let app = Router::new()
+            .route(
+                "/latest",
+                get({
+                    let state = Arc::clone(&state);
+                    let base = base.clone();
+                    move || async move {
+                        let cur = state.lock().unwrap().clone();
+                        axum::Json(serde_json::json!({
+                            "tag_name": cur.tag,
+                            "draft": false,
+                            "prerelease": false,
+                            "html_url": format!("https://example.invalid/releases/{}", cur.tag),
+                            "assets": [
+                                {
+                                    "name": cur.asset_name,
+                                    "browser_download_url": format!("{base}/archive"),
+                                    "size": cur.archive_bytes.len()
+                                },
+                                {
+                                    "name": format!("{}.sha256", cur.asset_name),
+                                    "browser_download_url": format!("{base}/archive.sha256"),
+                                    "size": 90
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/archive",
+                get({
+                    let state = Arc::clone(&state);
+                    move || async move { state.lock().unwrap().archive_bytes.clone() }
+                }),
+            )
+            .route(
+                "/archive.sha256",
+                get({
+                    let state = Arc::clone(&state);
+                    move || async move {
+                        let cur = state.lock().unwrap().clone();
+                        format!("{}  {}\n", cur.sha_hex, cur.asset_name)
+                    }
+                }),
+            );
+
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, state, handle)
+    }
+
+    #[tokio::test]
+    async fn newer_release_supersedes_unapplied_staged_update_and_cleans_old_dir() {
+        let dir = TempDir::new().unwrap();
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let rel_05 = build_test_release_archive(dir.path(), "0.5.0", b"BINARY_0_5_0");
+        let rel_06 = build_test_release_archive(dir.path(), "0.6.0", b"BINARY_0_6_0");
+        let (base, state, server) = spawn_mutable_release_server(rel_05).await;
+
+        let updater = StagedUpdater::with_config(
+            store_dir.clone(),
+            "0.4.0".to_string(),
+            format!("{base}/latest"),
+        );
+
+        let st_05 = updater.check_and_stage_now().await.unwrap();
+        assert_eq!(st_05.state, UpdateState::ReadyToRestart);
+        assert!(st_05.restart_pending);
+        assert_eq!(st_05.available_version.as_deref(), Some("0.5.0"));
+        assert!(store_dir.join(".updates").join("v0.5.0").exists());
+
+        *state.lock().unwrap() = rel_06;
+        let st_06 = updater.check_and_stage_now().await.unwrap();
+        assert_eq!(st_06.state, UpdateState::ReadyToRestart);
+        assert!(st_06.restart_pending);
+        assert!(st_06.sha256_verified);
+        assert_eq!(st_06.available_version.as_deref(), Some("0.6.0"));
+        assert!(!store_dir.join(".updates").join("v0.5.0").exists());
+        assert!(store_dir.join(".updates").join("v0.6.0").exists());
+
+        let running_bin = dir.path().join(if cfg!(windows) {
+            "running-whatsapp-mcp-rs.exe"
+        } else {
+            "running-whatsapp-mcp-rs"
+        });
+        fs::write(&running_bin, b"BINARY_0_4_0").unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let applied = updater
+            .apply_staged(true, Some(&running_bin), Some(&shutdown_tx))
+            .unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.target_version.as_deref(), Some("0.6.0"));
+        assert!(*shutdown_rx.borrow());
+        assert_eq!(fs::read(&running_bin).unwrap(), b"BINARY_0_6_0");
+        assert!(!store_dir.join(".updates").join("v0.6.0").exists());
+        assert!(
+            !store_dir
+                .join(".updates")
+                .join(STAGED_MANIFEST_FILE)
+                .exists()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_newer_release_preserves_previously_staged_update() {
+        let dir = TempDir::new().unwrap();
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let rel_05 = build_test_release_archive(dir.path(), "0.5.0", b"BINARY_0_5_0");
+        let mut bad_rel_06 = build_test_release_archive(dir.path(), "0.6.0", b"BINARY_0_6_0");
+        bad_rel_06.sha_hex =
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string();
+
+        let (base, state, server) = spawn_mutable_release_server(rel_05).await;
+        let updater = StagedUpdater::with_config(
+            store_dir.clone(),
+            "0.4.0".to_string(),
+            format!("{base}/latest"),
+        );
+
+        let st_05 = updater.check_and_stage_now().await.unwrap();
+        assert_eq!(st_05.available_version.as_deref(), Some("0.5.0"));
+
+        *state.lock().unwrap() = bad_rel_06;
+        let st_after_fail = updater.check_and_stage_now().await.unwrap();
+        assert_eq!(st_after_fail.state, UpdateState::ReadyToRestart);
+        assert!(st_after_fail.restart_pending);
+        assert!(st_after_fail.sha256_verified);
+        assert_eq!(st_after_fail.available_version.as_deref(), Some("0.5.0"));
+        assert!(store_dir.join(".updates").join("v0.5.0").exists());
+        assert!(!store_dir.join(".updates").join("v0.6.0").exists());
+
+        let running_bin = dir.path().join(if cfg!(windows) {
+            "running-whatsapp-mcp-rs.exe"
+        } else {
+            "running-whatsapp-mcp-rs"
+        });
+        fs::write(&running_bin, b"BINARY_0_4_0").unwrap();
+        let applied = updater
+            .apply_staged(true, Some(&running_bin), None)
+            .unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.target_version.as_deref(), Some("0.5.0"));
+        assert_eq!(fs::read(&running_bin).unwrap(), b"BINARY_0_5_0");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn older_release_does_not_downgrade_already_staged_update() {
+        let dir = TempDir::new().unwrap();
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let rel_06 = build_test_release_archive(dir.path(), "0.6.0", b"BINARY_0_6_0");
+        let rel_051 = build_test_release_archive(dir.path(), "0.5.1", b"BINARY_0_5_1");
+        let rel_04 = build_test_release_archive(dir.path(), "0.4.0", b"BINARY_0_4_0");
+        let rel_039 = build_test_release_archive(dir.path(), "0.3.9", b"BINARY_0_3_9");
+
+        let (base, state, server) = spawn_mutable_release_server(rel_06).await;
+        let updater = StagedUpdater::with_config(
+            store_dir.clone(),
+            "0.4.0".to_string(),
+            format!("{base}/latest"),
+        );
+
+        let st_06 = updater.check_and_stage_now().await.unwrap();
+        assert_eq!(st_06.available_version.as_deref(), Some("0.6.0"));
+
+        for rollback_rel in [rel_051, rel_04, rel_039] {
+            let tag = rollback_rel.tag.clone();
+            *state.lock().unwrap() = rollback_rel;
+            let st_after = updater.check_and_stage_now().await.unwrap();
+            assert_eq!(st_after.state, UpdateState::ReadyToRestart);
+            assert!(st_after.restart_pending);
+            assert_eq!(st_after.available_version.as_deref(), Some("0.6.0"));
+            assert!(store_dir.join(".updates").join("v0.6.0").exists());
+            assert!(
+                store_dir
+                    .join(".updates")
+                    .join(STAGED_MANIFEST_FILE)
+                    .exists()
+            );
+            assert!(!store_dir.join(".updates").join(&tag).exists());
+        }
+
+        let running_bin = dir.path().join(if cfg!(windows) {
+            "running-whatsapp-mcp-rs.exe"
+        } else {
+            "running-whatsapp-mcp-rs"
+        });
+        fs::write(&running_bin, b"BINARY_0_4_0").unwrap();
+        let applied = updater
+            .apply_staged(true, Some(&running_bin), None)
+            .unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.target_version.as_deref(), Some("0.6.0"));
+        assert_eq!(fs::read(&running_bin).unwrap(), b"BINARY_0_6_0");
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_cleanup_waits_for_confirmed_apply_lock() {
+        let dir = TempDir::new().unwrap();
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let rel_05 = build_test_release_archive(dir.path(), "0.5.0", b"BINARY_0_5_0");
+        let rel_06 = build_test_release_archive(dir.path(), "0.6.0", b"BINARY_0_6_0");
+        let (base, state, server) = spawn_mutable_release_server(rel_05).await;
+        let updater = StagedUpdater::with_config(
+            store_dir.clone(),
+            "0.4.0".to_string(),
+            format!("{base}/latest"),
+        );
+
+        let st_05 = updater.check_and_stage_now().await.unwrap();
+        assert_eq!(st_05.available_version.as_deref(), Some("0.5.0"));
+        assert!(store_dir.join(".updates").join("v0.5.0").exists());
+
+        *state.lock().unwrap() = rel_06;
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let updater_lock = updater.clone();
+        let holder = std::thread::spawn(move || {
+            let _apply_guard = updater_lock.lock_disk_ops();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.await.unwrap();
+
+        let updater_bg = updater.clone();
+        let check_task = tokio::spawn(async move { updater_bg.check_and_stage_now().await });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(store_dir.join(".updates").join("v0.5.0").exists());
+        assert!(
+            store_dir
+                .join(".updates")
+                .join(STAGED_MANIFEST_FILE)
+                .exists()
+        );
+        assert!(!store_dir.join(".updates").join("v0.6.0").exists());
+        assert!(!check_task.is_finished());
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let st_06 = check_task.await.unwrap().unwrap();
+        assert_eq!(st_06.state, UpdateState::ReadyToRestart);
+        assert_eq!(st_06.available_version.as_deref(), Some("0.6.0"));
+        assert!(!store_dir.join(".updates").join("v0.5.0").exists());
+        assert!(store_dir.join(".updates").join("v0.6.0").exists());
+
+        let running_bin = dir.path().join(if cfg!(windows) {
+            "running-whatsapp-mcp-rs.exe"
+        } else {
+            "running-whatsapp-mcp-rs"
+        });
+        fs::write(&running_bin, b"BINARY_0_4_0").unwrap();
+        let applied = updater
+            .apply_staged(true, Some(&running_bin), None)
+            .unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.target_version.as_deref(), Some("0.6.0"));
+        assert_eq!(fs::read(&running_bin).unwrap(), b"BINARY_0_6_0");
+
+        server.abort();
+    }
+
+    #[test]
+    fn format_pending_update_notice_adapts_to_apply_tool_availability() {
+        let admin_notice = format_pending_update_notice("v0.4.0", "0.5.0", true);
+        assert!(admin_notice.contains("v0.5.0"));
+        assert!(admin_notice.contains("v0.4.0"));
+        assert!(admin_notice.contains("apply_update(confirm_restart: true)"));
+
+        let readonly_notice = format_pending_update_notice("0.4.0", "v0.5.0", false);
+        assert!(readonly_notice.contains("v0.5.0"));
+        assert!(!readonly_notice.contains("confirm_restart: true"));
+        assert!(readonly_notice.contains("non-read-only admin mode"));
     }
 }

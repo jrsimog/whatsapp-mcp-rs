@@ -1791,3 +1791,106 @@ async fn download_media_does_not_double_wrap_benign_transcript() {
         "must not double-wrap transcript: {extracted}"
     );
 }
+
+#[tokio::test]
+async fn mcp_surfaces_staged_update_notice_once_per_version_and_reannounces_newer_version() {
+    use rmcp::ServerHandler;
+    use whatsapp_mcp_rs::domain::updater::StagedUpdateManifest;
+
+    let dir = TempDir::new().unwrap();
+    let store_dir = dir.path();
+    let store = SqliteMessageStore::open(&store_dir.join("messages.db")).unwrap();
+
+    let stage_release = |ver: &str| {
+        let updates_dir = store_dir.join(".updates");
+        let ver_dir = updates_dir.join(format!("v{ver}"));
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        let staged_bin = ver_dir.join("whatsapp-mcp-rs");
+        std::fs::write(&staged_bin, format!("binary-{ver}").as_bytes()).unwrap();
+        let manifest = StagedUpdateManifest {
+            current_version: "0.4.0".to_string(),
+            staged_version: ver.to_string(),
+            staged_binary_path: staged_bin.to_string_lossy().to_string(),
+            binary_sha256: "deadbeef".to_string(),
+            archive_sha256: "cafebabe".to_string(),
+            release_url: format!("https://example.invalid/releases/tag/v{ver}"),
+            downloaded_at: Utc::now(),
+        };
+        std::fs::write(
+            updates_dir.join("staged.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let srv = WhatsAppMcpServer::new_with_options(
+        store.clone(),
+        Arc::new(TestGateway),
+        SecurityPolicy::default(),
+        ToolsetsFilter::default_enabled(),
+        None,
+        "mcp-stdio".to_string(),
+        store_dir.to_path_buf(),
+    );
+
+    let list_args = || ListChatsArgs {
+        limit: Some(10),
+        include_last_message: Some(false),
+        ..Default::default()
+    };
+
+    let initial = srv.list_chats(Parameters(list_args())).await.unwrap();
+    assert_eq!(initial.content.len(), 1);
+
+    stage_release("99.1.0");
+    let info = srv.get_info();
+    let instructions = info.instructions.unwrap();
+    assert!(instructions.contains("v99.1.0"), "{instructions}");
+    assert!(
+        instructions.contains("apply_update(confirm_restart: true)"),
+        "{instructions}"
+    );
+
+    let first_with_stage = srv.list_chats(Parameters(list_args())).await.unwrap();
+    assert_eq!(first_with_stage.content.len(), 2);
+    let first_json: serde_json::Value =
+        serde_json::from_str(&first_with_stage.content[0].as_text().unwrap().text).unwrap();
+    assert!(first_json.is_array());
+    let first_notice = &first_with_stage.content[1].as_text().unwrap().text;
+    assert!(first_notice.contains("[whatsapp-mcp-rs update ready]"));
+    assert!(first_notice.contains("v99.1.0"));
+    assert!(first_notice.contains("apply_update(confirm_restart: true)"));
+
+    let second_same_ver = srv.list_chats(Parameters(list_args())).await.unwrap();
+    assert_eq!(second_same_ver.content.len(), 1);
+
+    stage_release("99.2.0");
+    let superseded = srv.list_chats(Parameters(list_args())).await.unwrap();
+    assert_eq!(superseded.content.len(), 2);
+    let second_notice = &superseded.content[1].as_text().unwrap().text;
+    assert!(second_notice.contains("v99.2.0"));
+
+    stage_release("99.3.0");
+    let health = srv.get_health().await.unwrap();
+    assert_eq!(health.content.len(), 1);
+
+    let lean_srv = WhatsAppMcpServer::new_with_options(
+        store,
+        Arc::new(TestGateway),
+        SecurityPolicy::new(true, None).unwrap(),
+        ToolsetsFilter::parse("lean").unwrap(),
+        None,
+        "mcp-stdio".to_string(),
+        store_dir.to_path_buf(),
+    );
+    let lean_out = lean_srv.list_chats(Parameters(list_args())).await.unwrap();
+    assert_eq!(lean_out.content.len(), 2);
+    let lean_notice = &lean_out.content[1].as_text().unwrap().text;
+    assert!(lean_notice.contains("v99.3.0"));
+    assert!(!lean_notice.contains("confirm_restart: true"));
+    assert!(lean_notice.contains("non-read-only admin mode"));
+
+    std::fs::remove_file(store_dir.join(".updates").join("staged.json")).unwrap();
+    let after_clear = srv.list_chats(Parameters(list_args())).await.unwrap();
+    assert_eq!(after_clear.content.len(), 1);
+}

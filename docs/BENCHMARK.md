@@ -121,12 +121,13 @@ The **10 tests** in `tests/stress_tests.rs` verify:
 Run the full verification, stress, eval, and benchmark suites locally:
 
 ```bash
-# 1. Full test suite (118 tests across unit + 6 integration test targets)
+# 1. Full test suite (130 tests across unit + 7 integration test targets; or `cargo nextest run --profile ci --locked`)
 cargo test
 
-# 2. Targeted synthetic performance, FTS5, and stress checks
+# 2. Targeted synthetic performance, FTS5, CLI E2E, and stress checks
 cargo test --test storage_tests
 cargo test --test stress_tests
+cargo test --test cli_e2e_tests
 cargo test --test tool_selection_eval_tests
 
 # 3. Criterion hot-path microbenchmarks
