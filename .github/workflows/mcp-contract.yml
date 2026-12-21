@@ -38,9 +38,8 @@ jobs:
         run: cargo build --release --locked
 
       - name: Run pactox contract audit
-        uses: jrsimog/pactox@e16872584d4389efb1dff10f37012891b25e6ac0 # v0.1.0
+        uses: jrsimog/pactox@28ff099413666f8c85725e6107be06ca5b7fd16c # v0.2.0
         with:
-          version: v0.1.0
           stdio: './target/release/whatsapp-mcp-rs mcp'
           sarif-output: pactox.sarif
 
