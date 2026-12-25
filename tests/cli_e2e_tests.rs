@@ -88,6 +88,7 @@ fn cli_vault_export_and_merge_roundtrip_and_tamper_rejection() {
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         })
         .expect("seed source message");
     drop(src_store);
@@ -248,4 +249,49 @@ fn cli_mcp_stdio_initialize_and_lean_tools_list() {
     drop(stdin);
     let status = child.wait().expect("wait for mcp stdio shutdown");
     assert!(status.success(), "mcp stdio exited with failure: {status}");
+}
+
+/// Ensures remote daemon mode rejects a short read-only API token when --allow-remote is set.
+#[test]
+fn cli_daemon_rejects_short_read_only_api_token_with_allow_remote() {
+    let dir = TempDir::new().expect("create tempdir");
+    let mut child = Command::new(bin())
+        .args(["daemon", "--store-dir"])
+        .arg(dir.path())
+        .args([
+            "--api-bind",
+            "0.0.0.0:18799",
+            "--allow-remote",
+            "--qr-mode",
+            "none",
+            "--api-token",
+            "strong-primary-token-12345",
+            "--read-only-api-token",
+            "short",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon with weak read-only token");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll daemon child status") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    let status = status.expect(
+        "daemon must exit promptly and reject weak --read-only-api-token with --allow-remote",
+    );
+    assert!(
+        !status.success(),
+        "daemon must reject weak --read-only-api-token with --allow-remote"
+    );
 }

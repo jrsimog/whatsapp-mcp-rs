@@ -1,21 +1,31 @@
 use async_trait::async_trait;
 
 use crate::domain::models::{
-    ActionResult, BlockedContactInfo, BusinessPayload, DownloadResult, GroupDetails, GroupInfo,
-    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary,
-    NumberCheckResult, PollResults, ProfilePictureInfo, RelinkStatus, SendResult,
+    ActionResult, BlockedContactInfo, BusinessPayload, CallLinkInfo, ChatLabelsSnapshot,
+    CommunitySummary, DownloadResult, GroupDetails, GroupInfo, GroupInviteOutcome,
+    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterMessageSummary,
+    NewsletterSummary, NumberCheckResult, OutboundSafetyStatus, PollResults, ProfilePictureInfo,
+    RelinkStatus, SendResult,
 };
 use crate::domain::telemetry::UsageSummary;
 use crate::domain::updater::{UpdateApplyResult, UpdateStatus};
 use crate::error::{AppError, AppResult};
 
+fn not_impl<T>(op: &str) -> AppResult<T> {
+    Err(AppError::Gateway(format!("{op} not implemented")))
+}
+
+fn unsupported<T>(op: &str) -> AppResult<T> {
+    Err(AppError::Gateway(format!(
+        "{op} is not supported by this gateway"
+    )))
+}
+
 /// Port isolating the WhatsApp transport/protocol engine (`whatsapp-rust`, HTTP bridge, or mocks).
 #[async_trait]
 pub trait WhatsAppGateway: Send + Sync {
     async fn health(&self) -> AppResult<HealthResponse>;
-
     async fn usage_stats(&self, window_hours: u64) -> AppResult<UsageSummary>;
-
     async fn send_text(
         &self,
         recipient: &str,
@@ -24,26 +34,51 @@ pub trait WhatsAppGateway: Send + Sync {
         mentions: &[String],
         typing_seconds: u8,
     ) -> AppResult<SendResult>;
-
     async fn send_file(
         &self,
         recipient: &str,
         media_path: &str,
         caption: Option<&str>,
     ) -> AppResult<SendResult>;
-
     async fn send_file_with_reply(
         &self,
-        recipient: &str,
-        media_path: &str,
-        caption: Option<&str>,
-        _reply_to_message_id: Option<&str>,
+        r: &str,
+        p: &str,
+        c: Option<&str>,
+        _reply: Option<&str>,
     ) -> AppResult<SendResult> {
-        self.send_file(recipient, media_path, caption).await
+        self.send_file(r, p, c).await
     }
-
+    async fn send_file_with_options(
+        &self,
+        r: &str,
+        p: &str,
+        c: Option<&str>,
+        rep: Option<&str>,
+        _doc: bool,
+        _vo: bool,
+    ) -> AppResult<SendResult> {
+        self.send_file_with_reply(r, p, c, rep).await
+    }
     async fn send_audio(&self, recipient: &str, media_path: &str) -> AppResult<SendResult>;
-
+    async fn send_audio_with_options(
+        &self,
+        r: &str,
+        p: &str,
+        _rep: Option<&str>,
+        _vo: bool,
+    ) -> AppResult<SendResult> {
+        self.send_audio(r, p).await
+    }
+    async fn send_sticker(
+        &self,
+        _r: &str,
+        _p: &str,
+        _a: Option<&str>,
+        _rep: Option<&str>,
+    ) -> AppResult<SendResult> {
+        unsupported("send_sticker")
+    }
     async fn send_poll(
         &self,
         recipient: &str,
@@ -51,39 +86,31 @@ pub trait WhatsAppGateway: Send + Sync {
         options: &[String],
         selectable_count: u32,
     ) -> AppResult<SendResult>;
-
     async fn send_location(
         &self,
-        _recipient: &str,
-        _latitude: f64,
-        _longitude: f64,
-        _name: Option<&str>,
-        _address: Option<&str>,
+        _r: &str,
+        _lat: f64,
+        _lon: f64,
+        _n: Option<&str>,
+        _a: Option<&str>,
     ) -> AppResult<SendResult> {
-        Err(AppError::Gateway(
-            "send_location is not supported by this gateway".to_string(),
-        ))
+        unsupported("send_location")
     }
-
     async fn send_contact(
         &self,
-        _recipient: &str,
-        _display_name: &str,
-        _phone_number: &str,
-        _organization: Option<&str>,
+        _r: &str,
+        _n: &str,
+        _ph: &str,
+        _org: Option<&str>,
     ) -> AppResult<SendResult> {
-        Err(AppError::Gateway(
-            "send_contact is not supported by this gateway".to_string(),
-        ))
+        unsupported("send_contact")
     }
-
     async fn download_media(
         &self,
         message_id: &str,
         chat_jid: &str,
         transcribe: bool,
     ) -> AppResult<DownloadResult>;
-
     async fn react_message(
         &self,
         chat_jid: &str,
@@ -92,39 +119,32 @@ pub trait WhatsAppGateway: Send + Sync {
         sender_jid: Option<&str>,
         from_me: bool,
     ) -> AppResult<ActionResult>;
-
     async fn edit_message(
         &self,
         chat_jid: &str,
         message_id: &str,
         new_text: &str,
     ) -> AppResult<ActionResult>;
-
     async fn delete_message(
         &self,
         chat_jid: &str,
         message_id: &str,
         admin_sender_jid: Option<&str>,
     ) -> AppResult<ActionResult>;
-
     async fn forward_message(
         &self,
         source_chat_jid: &str,
         message_id: &str,
         target_recipient: &str,
     ) -> AppResult<SendResult>;
-
     async fn mark_read(
         &self,
         chat_jid: &str,
         message_ids: &[String],
         sender_jid: Option<&str>,
     ) -> AppResult<ActionResult>;
-
     async fn fetch_history(&self, chat_jid: &str, count: u32) -> AppResult<ActionResult>;
-
     async fn list_groups(&self) -> AppResult<Vec<GroupInfo>>;
-
     async fn locked_chats_status(&self) -> AppResult<LockedChatsStatus> {
         Ok(LockedChatsStatus {
             unlocked: false,
@@ -133,18 +153,14 @@ pub trait WhatsAppGateway: Send + Sync {
             message: None,
         })
     }
-
     async fn request_locked_chats_unlock(
         &self,
-        _ttl_secs: u64,
-        _wait_seconds: u64,
-        _open_browser: bool,
+        _ttl: u64,
+        _wait: u64,
+        _open: bool,
     ) -> AppResult<LockedChatsStatus> {
-        Err(AppError::Gateway(
-            "locked chat unlock is not supported by this gateway".to_string(),
-        ))
+        unsupported("locked chat unlock")
     }
-
     async fn lock_chats_session(&self) -> AppResult<ActionResult> {
         Ok(ActionResult {
             success: true,
@@ -152,354 +168,270 @@ pub trait WhatsAppGateway: Send + Sync {
             id: None,
         })
     }
-
-    // --- Block 2A: Chat & Message Organization ---
-
-    async fn archive_chat(&self, _chat_jid: &str, _archived: bool) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "archive_chat not implemented".to_string(),
-        ))
+    /// Archives or unarchives a chat.
+    async fn archive_chat(&self, _jid: &str, _arch: bool) -> AppResult<ActionResult> {
+        not_impl("archive_chat")
     }
-
-    async fn pin_chat(&self, _chat_jid: &str, _pinned: bool) -> AppResult<ActionResult> {
-        Err(AppError::Gateway("pin_chat not implemented".to_string()))
+    async fn pin_chat(&self, _jid: &str, _pin: bool) -> AppResult<ActionResult> {
+        not_impl("pin_chat")
     }
-
-    async fn mute_chat(
-        &self,
-        _chat_jid: &str,
-        _muted: bool,
-        _duration_seconds: Option<u64>,
-    ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway("mute_chat not implemented".to_string()))
+    async fn mute_chat(&self, _j: &str, _m: bool, _d: Option<u64>) -> AppResult<ActionResult> {
+        not_impl("mute_chat")
     }
-
-    async fn lock_chat(&self, _chat_jid: &str, _locked: bool) -> AppResult<ActionResult> {
-        Err(AppError::Gateway("lock_chat not implemented".to_string()))
+    async fn lock_chat(&self, _jid: &str, _lock: bool) -> AppResult<ActionResult> {
+        not_impl("lock_chat")
     }
-
     async fn star_message(
         &self,
-        _chat_jid: &str,
-        _message_id: &str,
-        _from_me: bool,
-        _sender_jid: Option<&str>,
-        _starred: bool,
+        _j: &str,
+        _id: &str,
+        _me: bool,
+        _s: Option<&str>,
+        _st: bool,
     ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "star_message not implemented".to_string(),
-        ))
+        not_impl("star_message")
     }
-
-    async fn mark_chat_as_read(&self, _chat_jid: &str, _read: bool) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "mark_chat_as_read not implemented".to_string(),
-        ))
+    async fn mark_chat_as_read(&self, _jid: &str, _read: bool) -> AppResult<ActionResult> {
+        not_impl("mark_chat_as_read")
     }
-
     async fn delete_message_for_me(
         &self,
-        _chat_jid: &str,
-        _message_id: &str,
-        _from_me: bool,
-        _sender_jid: Option<&str>,
+        _j: &str,
+        _id: &str,
+        _me: bool,
+        _s: Option<&str>,
     ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "delete_message_for_me not implemented".to_string(),
-        ))
+        not_impl("delete_message_for_me")
     }
-
-    async fn clear_chat(
-        &self,
-        _chat_jid: &str,
-        _delete_starred: bool,
-        _delete_media: bool,
-    ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway("clear_chat not implemented".to_string()))
+    async fn clear_chat(&self, _j: &str, _st: bool, _m: bool) -> AppResult<ActionResult> {
+        not_impl("clear_chat")
     }
-
-    async fn delete_chat(&self, _chat_jid: &str, _delete_media: bool) -> AppResult<ActionResult> {
-        Err(AppError::Gateway("delete_chat not implemented".to_string()))
+    async fn delete_chat(&self, _jid: &str, _m: bool) -> AppResult<ActionResult> {
+        not_impl("delete_chat")
     }
-
-    // --- Block 2B: Statuses ---
-
+    /// Publishes a text status update.
     async fn post_status_text(
         &self,
-        _text: &str,
-        _background_argb: Option<u32>,
-        _recipients: &[String],
+        _t: &str,
+        _bg: Option<u32>,
+        _recs: &[String],
     ) -> AppResult<SendResult> {
-        Err(AppError::Gateway(
-            "post_status_text not implemented".to_string(),
-        ))
+        not_impl("post_status_text")
     }
-
     async fn post_status_media(
         &self,
-        _media_path: &str,
-        _caption: Option<&str>,
-        _recipients: &[String],
+        _p: &str,
+        _c: Option<&str>,
+        _recs: &[String],
     ) -> AppResult<SendResult> {
-        Err(AppError::Gateway(
-            "post_status_media not implemented".to_string(),
-        ))
+        not_impl("post_status_media")
     }
-
-    async fn revoke_status(
-        &self,
-        _message_id: &str,
-        _recipients: &[String],
-    ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "revoke_status not implemented".to_string(),
-        ))
+    async fn revoke_status(&self, _id: &str, _recs: &[String]) -> AppResult<ActionResult> {
+        not_impl("revoke_status")
     }
-
-    // --- Block 2C: Polls & Events ---
-
-    async fn vote_poll(
-        &self,
-        _chat_jid: &str,
-        _poll_message_id: &str,
-        _selected_options: &[String],
-    ) -> AppResult<SendResult> {
-        Err(AppError::Gateway("vote_poll not implemented".to_string()))
+    /// Votes on an existing poll message.
+    async fn vote_poll(&self, _j: &str, _id: &str, _o: &[String]) -> AppResult<SendResult> {
+        not_impl("vote_poll")
     }
-
-    async fn get_poll_results(
-        &self,
-        _chat_jid: &str,
-        _poll_message_id: &str,
-    ) -> AppResult<PollResults> {
-        Err(AppError::Gateway(
-            "get_poll_results not implemented".to_string(),
-        ))
+    async fn get_poll_results(&self, _jid: &str, _id: &str) -> AppResult<PollResults> {
+        not_impl("get_poll_results")
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn create_event(
         &self,
-        _chat_jid: &str,
-        _name: &str,
-        _description: Option<&str>,
-        _start_time: Option<i64>,
-        _end_time: Option<i64>,
-        _join_link: Option<&str>,
-        _extra_guests_allowed: Option<bool>,
+        _j: &str,
+        _n: &str,
+        _d: Option<&str>,
+        _st: Option<i64>,
+        _et: Option<i64>,
+        _lnk: Option<&str>,
+        _eg: Option<bool>,
     ) -> AppResult<SendResult> {
-        Err(AppError::Gateway(
-            "create_event not implemented".to_string(),
-        ))
+        not_impl("create_event")
     }
-
     async fn respond_event(
         &self,
-        _chat_jid: &str,
-        _event_message_id: &str,
-        _response: &str,
-        _extra_guest_count: Option<i32>,
+        _j: &str,
+        _id: &str,
+        _r: &str,
+        _g: Option<i32>,
     ) -> AppResult<SendResult> {
-        Err(AppError::Gateway(
-            "respond_event not implemented".to_string(),
-        ))
+        not_impl("respond_event")
     }
-
-    // --- Block 3: Groups, Contacts/Profile/Newsletters, Business ---
-
-    async fn get_group_info(&self, _group_jid: &str) -> AppResult<GroupDetails> {
-        Err(AppError::Gateway(
-            "get_group_info not implemented".to_string(),
-        ))
+    /// Fetches group metadata and participants.
+    async fn get_group_info(&self, _jid: &str) -> AppResult<GroupDetails> {
+        not_impl("get_group_info")
     }
-
-    async fn create_group(
-        &self,
-        _subject: &str,
-        _participants: &[String],
-    ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "create_group not implemented".to_string(),
-        ))
+    async fn create_group(&self, _sub: &str, _parts: &[String]) -> AppResult<ActionResult> {
+        not_impl("create_group")
     }
-
-    async fn update_group_subject(
-        &self,
-        _group_jid: &str,
-        _subject: &str,
-    ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "update_group_subject not implemented".to_string(),
-        ))
+    async fn update_group_subject(&self, _jid: &str, _sub: &str) -> AppResult<ActionResult> {
+        not_impl("update_group_subject")
     }
-
     async fn update_group_description(
         &self,
-        _group_jid: &str,
-        _description: Option<&str>,
+        _j: &str,
+        _d: Option<&str>,
     ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "update_group_description not implemented".to_string(),
-        ))
+        not_impl("update_group_description")
     }
-
     async fn manage_group_participants(
         &self,
-        _group_jid: &str,
-        _action: &str,
-        _participants: &[String],
+        _j: &str,
+        _a: &str,
+        _p: &[String],
     ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "manage_group_participants not implemented".to_string(),
-        ))
+        not_impl("manage_group_participants")
     }
-
-    async fn get_group_invite_link(
-        &self,
-        _group_jid: &str,
-        _reset: bool,
-    ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "get_group_invite_link not implemented".to_string(),
-        ))
+    async fn get_group_invite_link(&self, _jid: &str, _reset: bool) -> AppResult<ActionResult> {
+        not_impl("get_group_invite_link")
     }
-
     async fn get_group_membership_requests(
         &self,
-        _group_jid: &str,
+        _j: &str,
     ) -> AppResult<Vec<GroupMembershipRequestInfo>> {
-        Err(AppError::Gateway(
-            "get_group_membership_requests not implemented".to_string(),
-        ))
+        not_impl("get_group_membership_requests")
     }
-
-    async fn leave_group(&self, _group_jid: &str) -> AppResult<ActionResult> {
-        Err(AppError::Gateway("leave_group not implemented".to_string()))
+    async fn leave_group(&self, _jid: &str) -> AppResult<ActionResult> {
+        not_impl("leave_group")
     }
-
     async fn save_contact(
         &self,
-        _jid: &str,
-        _full_name: Option<&str>,
-        _first_name: Option<&str>,
+        _j: &str,
+        _fn_: Option<&str>,
+        _first: Option<&str>,
     ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "save_contact not implemented".to_string(),
-        ))
+        not_impl("save_contact")
     }
-
     async fn remove_contact(&self, _jid: &str) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "remove_contact not implemented".to_string(),
-        ))
+        not_impl("remove_contact")
     }
-
     async fn list_blocked_contacts(&self) -> AppResult<Vec<BlockedContactInfo>> {
-        Err(AppError::Gateway(
-            "list_blocked_contacts not implemented".to_string(),
-        ))
+        not_impl("list_blocked_contacts")
     }
-
-    async fn set_contact_blocked(&self, _jid: &str, _blocked: bool) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "set_contact_blocked not implemented".to_string(),
-        ))
+    async fn set_contact_blocked(&self, _jid: &str, _b: bool) -> AppResult<ActionResult> {
+        not_impl("set_contact_blocked")
     }
-
-    async fn get_profile_picture(
-        &self,
-        _jid: &str,
-        _full_resolution: bool,
-    ) -> AppResult<ProfilePictureInfo> {
-        Err(AppError::Gateway(
-            "get_profile_picture not implemented".to_string(),
-        ))
+    async fn get_profile_picture(&self, _j: &str, _full: bool) -> AppResult<ProfilePictureInfo> {
+        not_impl("get_profile_picture")
     }
-
-    async fn update_profile(
-        &self,
-        _push_name: Option<&str>,
-        _status_text: Option<&str>,
-    ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "update_profile not implemented".to_string(),
-        ))
+    async fn update_profile(&self, _p: Option<&str>, _s: Option<&str>) -> AppResult<ActionResult> {
+        not_impl("update_profile")
     }
-
     async fn list_newsletters(&self) -> AppResult<Vec<NewsletterSummary>> {
-        Err(AppError::Gateway(
-            "list_newsletters not implemented".to_string(),
-        ))
+        not_impl("list_newsletters")
     }
-
-    async fn manage_newsletter(
-        &self,
-        _newsletter_jid: &str,
-        _action: &str,
-    ) -> AppResult<ActionResult> {
-        Err(AppError::Gateway(
-            "manage_newsletter not implemented".to_string(),
-        ))
+    async fn manage_newsletter(&self, _jid: &str, _act: &str) -> AppResult<ActionResult> {
+        not_impl("manage_newsletter")
     }
-
     async fn get_business_catalog(
         &self,
-        _jid: &str,
-        _limit: u32,
-        _after: Option<&str>,
+        _j: &str,
+        _l: u32,
+        _a: Option<&str>,
     ) -> AppResult<BusinessPayload> {
-        Err(AppError::Gateway(
-            "get_business_catalog not implemented".to_string(),
-        ))
+        not_impl("get_business_catalog")
     }
-
     async fn get_business_collections(
         &self,
-        _jid: &str,
-        _limit: u32,
-        _after: Option<&str>,
+        _j: &str,
+        _l: u32,
+        _a: Option<&str>,
     ) -> AppResult<BusinessPayload> {
-        Err(AppError::Gateway(
-            "get_business_collections not implemented".to_string(),
-        ))
+        not_impl("get_business_collections")
     }
-
     async fn get_business_order(
         &self,
-        _jid: &str,
-        _order_id: &str,
-        _token: &str,
+        _j: &str,
+        _id: &str,
+        _t: &str,
     ) -> AppResult<BusinessPayload> {
-        Err(AppError::Gateway(
-            "get_business_order not implemented".to_string(),
-        ))
+        not_impl("get_business_order")
     }
-
-    async fn check_numbers(&self, _phones: &[String]) -> AppResult<Vec<NumberCheckResult>> {
-        Err(AppError::Gateway(
-            "check_numbers is not supported by this gateway".to_string(),
-        ))
+    async fn check_numbers(&self, _ph: &[String]) -> AppResult<Vec<NumberCheckResult>> {
+        unsupported("check_numbers")
     }
-
-    async fn trigger_relink(
+    async fn trigger_relink(&self, _wait: u64, _open: bool) -> AppResult<RelinkStatus> {
+        unsupported("trigger_relink")
+    }
+    async fn check_update(&self, _bg: bool) -> AppResult<UpdateStatus> {
+        unsupported("check_update")
+    }
+    async fn apply_update(&self, _confirm: bool) -> AppResult<UpdateApplyResult> {
+        unsupported("apply_update")
+    }
+    async fn reject_call(&self, _id: &str, _caller: &str) -> AppResult<ActionResult> {
+        unsupported("reject_call")
+    }
+    async fn create_call_link(&self, _media: &str) -> AppResult<CallLinkInfo> {
+        unsupported("create_call_link")
+    }
+    async fn list_labels(&self) -> AppResult<ChatLabelsSnapshot> {
+        unsupported("list_labels")
+    }
+    async fn manage_label(
         &self,
-        _wait_seconds: u64,
-        _open_browser: bool,
-    ) -> AppResult<RelinkStatus> {
-        Err(AppError::Gateway(
-            "trigger_relink is not supported by this gateway".to_string(),
-        ))
+        _a: &str,
+        _id: Option<&str>,
+        _n: Option<&str>,
+        _c: Option<i32>,
+    ) -> AppResult<ActionResult> {
+        unsupported("manage_label")
     }
-
-    async fn check_update(&self, _background: bool) -> AppResult<UpdateStatus> {
-        Err(AppError::Gateway(
-            "check_update is not supported by this gateway".to_string(),
-        ))
+    async fn set_chat_labels(
+        &self,
+        _j: &str,
+        _a: &str,
+        _ids: &[String],
+    ) -> AppResult<ActionResult> {
+        unsupported("set_chat_labels")
     }
-
-    async fn apply_update(&self, _confirm_restart: bool) -> AppResult<UpdateApplyResult> {
-        Err(AppError::Gateway(
-            "apply_update is not supported by this gateway".to_string(),
-        ))
+    async fn update_group_settings(
+        &self,
+        _j: &str,
+        _ann: Option<bool>,
+        _lck: Option<bool>,
+        _eph: Option<u32>,
+        _app: Option<bool>,
+    ) -> AppResult<ActionResult> {
+        unsupported("update_group_settings")
+    }
+    async fn handle_group_membership_requests(
+        &self,
+        _j: &str,
+        _a: &str,
+        _p: &[String],
+    ) -> AppResult<ActionResult> {
+        unsupported("handle_group_membership_requests")
+    }
+    async fn join_group_by_invite(&self, _i: &str, _p: bool) -> AppResult<GroupInviteOutcome> {
+        unsupported("join_group_by_invite")
+    }
+    async fn list_communities(&self) -> AppResult<Vec<CommunitySummary>> {
+        unsupported("list_communities")
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn manage_community(
+        &self,
+        _a: &str,
+        _j: Option<&str>,
+        _n: Option<&str>,
+        _d: Option<&str>,
+        _s: &[String],
+        _p: &[String],
+        _rm: bool,
+    ) -> AppResult<ActionResult> {
+        unsupported("manage_community")
+    }
+    async fn get_newsletter_messages(
+        &self,
+        _j: &str,
+        _c: u32,
+        _b: Option<u64>,
+    ) -> AppResult<Vec<NewsletterMessageSummary>> {
+        unsupported("get_newsletter_messages")
+    }
+    async fn set_outbound_kill_switch(&self, _on: bool) -> AppResult<OutboundSafetyStatus> {
+        unsupported("set_outbound_kill_switch")
     }
 }

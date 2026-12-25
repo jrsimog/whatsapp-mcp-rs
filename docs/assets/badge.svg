@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="214" height="20" role="img" aria-label="WhatsApp MCP: Native Rust v0.5.0">
+  <title>WhatsApp MCP: Native Rust v0.5.0</title>
+  <defs>
+    <clipPath id="r">
+      <rect width="214" height="20" rx="4" fill="#fff"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#r)">
+    <rect width="106" height="20" fill="#0c161a"/>
+    <rect x="106" width="108" height="20" fill="#17624a"/>
+  </g>
+  <g fill="none" stroke="#34d399" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" transform="translate(7,3)">
+    <path d="M7 1.2 12 3.2v3.6c0 3.2-2.1 5.3-5 6.4-2.9-1.1-5-3.2-5-6.4V3.2L7 1.2z"/>
+    <path d="m4.8 7.1 1.5 1.5 3-3.1"/>
+  </g>
+  <g fill="#f3f7f8" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">
+    <text x="59" y="14">whatsapp-mcp</text>
+    <text x="160" y="14">rust v0.5.0</text>
+  </g>
+</svg>

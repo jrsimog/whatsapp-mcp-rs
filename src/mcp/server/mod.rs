@@ -2,16 +2,24 @@
 
 mod args;
 pub mod discovery;
+mod guards;
 mod handler;
+mod tools_automation;
+mod tools_automation_outbox;
 mod tools_chats_social;
+mod tools_contacts_business;
+mod tools_governance;
 mod tools_groups_contacts;
 mod tools_media_actions;
 mod tools_messaging;
+mod tools_messaging_ext;
 mod tools_read;
+mod tools_read_ext;
+mod tools_social_events;
+mod toolsets;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use rmcp::{
@@ -21,163 +29,15 @@ use rmcp::{
 };
 use serde::Serialize;
 
-use crate::config::{Toolset, ToolsetsFilter};
-use crate::domain::models::{ChatSummary, MessageRecord};
-use crate::domain::security::{PendingSendStore, SecurityPolicy, fence_untrusted_text};
+use crate::config::ToolsetsFilter;
+use crate::domain::security::{PendingSendStore, SecurityPolicy};
 use crate::domain::telemetry::AuditLogger;
-use crate::domain::updater::{StagedUpdater, format_pending_update_notice};
 use crate::error::AppError;
 use crate::ports::gateway::WhatsAppGateway;
 use crate::storage::sqlite::SqliteMessageStore;
 
 pub use args::*;
-
-const CORE_TOOLS: &[&str] = &[
-    "discover_tools",
-    "get_health",
-    "get_usage_stats",
-    "search_contacts",
-    "list_messages",
-    "list_chats",
-    "get_chat",
-    "get_direct_chat_by_contact",
-    "get_contact_chats",
-    "get_last_interaction",
-    "get_message_context",
-    "list_groups",
-    "unlock_locked_chats",
-    "lock_locked_chats",
-    "list_calls",
-    "list_statuses",
-    "get_poll_results",
-];
-
-const MESSAGING_TOOLS: &[&str] = &[
-    "send_message",
-    "send_location",
-    "send_contact",
-    "react_message",
-    "send_poll",
-    "vote_poll",
-    "create_event",
-    "respond_event",
-    "mark_read",
-    "confirm_send",
-];
-
-const MEDIA_TOOLS: &[&str] = &[
-    "send_file",
-    "send_audio_message",
-    "download_media",
-    "post_status",
-    "revoke_status",
-];
-
-const ADMIN_TOOLS: &[&str] = &[
-    "edit_message",
-    "delete_message",
-    "forward_message",
-    "fetch_history",
-    "archive_chat",
-    "pin_chat",
-    "mute_chat",
-    "lock_chat",
-    "star_message",
-    "mark_chat_as_read",
-    "delete_message_for_me",
-    "clear_chat",
-    "delete_chat",
-    "relink_session",
-    "check_update",
-    "apply_update",
-];
-
-const GROUPS_TOOLS: &[&str] = &[
-    "get_group_info",
-    "create_group",
-    "update_group_subject",
-    "update_group_description",
-    "manage_group_participants",
-    "get_group_invite_link",
-    "get_group_membership_requests",
-    "leave_group",
-];
-
-const CONTACTS_TOOLS: &[&str] = &[
-    "save_contact",
-    "remove_contact",
-    "check_numbers",
-    "list_blocked_contacts",
-    "set_contact_blocked",
-    "get_profile_picture",
-    "update_profile",
-    "list_newsletters",
-    "manage_newsletter",
-];
-
-const BUSINESS_TOOLS: &[&str] = &[
-    "get_business_catalog",
-    "get_business_collections",
-    "get_business_order",
-];
-
-const LEAN_TOOLS: &[&str] = &[
-    "discover_tools",
-    "get_health",
-    "list_chats",
-    "list_messages",
-    "get_message_context",
-    "search_contacts",
-    "send_message",
-    "react_message",
-    "mark_read",
-    "download_media",
-    "send_file",
-    "send_audio_message",
-    "unlock_locked_chats",
-    "lock_locked_chats",
-];
-
-const MUTATING_TOOLS: &[&str] = &[
-    "send_message",
-    "send_location",
-    "send_contact",
-    "send_file",
-    "send_audio_message",
-    "react_message",
-    "edit_message",
-    "delete_message",
-    "forward_message",
-    "mark_read",
-    "send_poll",
-    "vote_poll",
-    "create_event",
-    "respond_event",
-    "post_status",
-    "revoke_status",
-    "archive_chat",
-    "pin_chat",
-    "mute_chat",
-    "lock_chat",
-    "star_message",
-    "mark_chat_as_read",
-    "delete_message_for_me",
-    "clear_chat",
-    "delete_chat",
-    "create_group",
-    "update_group_subject",
-    "update_group_description",
-    "manage_group_participants",
-    "leave_group",
-    "save_contact",
-    "remove_contact",
-    "set_contact_blocked",
-    "update_profile",
-    "manage_newsletter",
-    "confirm_send",
-    "relink_session",
-    "apply_update",
-];
+use toolsets::{MUTATING_TOOLS, prune_router_for_toolsets};
 
 /// MCP Server exposing fast WAL/FTS5 WhatsApp reads, hardened security controls,
 /// resource/token telemetry, and native gateway writes via `rmcp 3.12`.
@@ -199,10 +59,17 @@ impl WhatsAppMcpServer {
     /// Composes all domain sub-routers into the unified MCP tool router.
     pub fn tool_router() -> ToolRouter<Self> {
         let mut router = Self::read_router();
+        router.merge(Self::read_ext_router());
         router.merge(Self::messaging_router());
+        router.merge(Self::messaging_ext_router());
         router.merge(Self::media_actions_router());
         router.merge(Self::chats_social_router());
+        router.merge(Self::social_events_router());
         router.merge(Self::groups_contacts_router());
+        router.merge(Self::contacts_business_router());
+        router.merge(Self::automation_router());
+        router.merge(Self::automation_outbox_router());
+        router.merge(Self::governance_router());
         router
     }
 
@@ -215,6 +82,10 @@ impl WhatsAppMcpServer {
         gateway: Arc<dyn WhatsAppGateway>,
         security: SecurityPolicy,
     ) -> Self {
+        let store_dir = store
+            .store_dir()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("./store"));
         Self::new_with_options(
             store,
             gateway,
@@ -222,7 +93,7 @@ impl WhatsAppMcpServer {
             ToolsetsFilter::default_enabled(),
             None,
             "mcp-stdio".to_string(),
-            PathBuf::from("./store"),
+            store_dir,
         )
     }
 
@@ -236,56 +107,7 @@ impl WhatsAppMcpServer {
         store_dir: PathBuf,
     ) -> Self {
         let mut router = Self::tool_router();
-
-        if toolsets.is_lean() {
-            let keep: std::collections::HashSet<&str> = LEAN_TOOLS.iter().copied().collect();
-            let all_names: Vec<String> = router
-                .list_all()
-                .into_iter()
-                .map(|t| t.name.to_string())
-                .collect();
-            for name in all_names {
-                if !keep.contains(name.as_str()) {
-                    router.remove_route(&name);
-                }
-            }
-        } else {
-            if !toolsets.includes(Toolset::Core) {
-                for name in CORE_TOOLS {
-                    router.remove_route(name);
-                }
-            }
-            if !toolsets.includes(Toolset::Messaging) {
-                for name in MESSAGING_TOOLS {
-                    router.remove_route(name);
-                }
-            }
-            if !toolsets.includes(Toolset::Media) {
-                for name in MEDIA_TOOLS {
-                    router.remove_route(name);
-                }
-            }
-            if !toolsets.includes(Toolset::Admin) {
-                for name in ADMIN_TOOLS {
-                    router.remove_route(name);
-                }
-            }
-            if !toolsets.includes(Toolset::Groups) {
-                for name in GROUPS_TOOLS {
-                    router.remove_route(name);
-                }
-            }
-            if !toolsets.includes(Toolset::Contacts) {
-                for name in CONTACTS_TOOLS {
-                    router.remove_route(name);
-                }
-            }
-            if !toolsets.includes(Toolset::Business) {
-                for name in BUSINESS_TOOLS {
-                    router.remove_route(name);
-                }
-            }
-        }
+        prune_router_for_toolsets(&mut router, &toolsets);
         if !security.confirm_send {
             router.remove_route("confirm_send");
         }
@@ -334,188 +156,6 @@ impl WhatsAppMcpServer {
     /// Returns active tools for this server instance (after `--read-only` / `--toolsets` pruning).
     pub fn active_tools(&self) -> Vec<Tool> {
         self.tool_router.list_all()
-    }
-
-    pub(super) fn check_chat_read(&self, raw_jid: &str) -> Result<(), McpError> {
-        let candidates = self.store.resolve_jid_equivalents(raw_jid);
-        self.security
-            .check_chat_read_candidates(raw_jid, &candidates)
-            .map_err(to_mcp_err)
-    }
-
-    pub(super) fn check_write(&self, target: &str) -> Result<(), McpError> {
-        let candidates = self.store.resolve_jid_equivalents(target);
-        self.security
-            .check_write_candidates(Some(target), &candidates)
-            .map_err(to_mcp_err)
-    }
-
-    pub(super) fn is_chat_allowed_resolved(&self, raw_jid: &str) -> bool {
-        let candidates = self.store.resolve_jid_equivalents(raw_jid);
-        self.security.is_any_chat_allowed(&candidates)
-    }
-
-    /// Returns a pending-update notice once per staged version for non-updater tools.
-    pub(super) fn pending_update_notice_for_tool(&self, tool: &str) -> Option<String> {
-        if matches!(tool, "get_health" | "check_update" | "apply_update") {
-            return None;
-        }
-        let upd = StagedUpdater::read_status_from_disk(&self.store_dir)
-            .filter(|status| status.restart_pending);
-        let Some(upd) = upd else {
-            let mut guard = match self.announced_update_version.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *guard = None;
-            return None;
-        };
-        let ver = upd.available_version.as_deref()?;
-        let mut guard = match self.announced_update_version.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if guard.as_deref() == Some(ver) {
-            return None;
-        }
-        *guard = Some(ver.to_string());
-        Some(format_pending_update_notice(
-            &upd.current_version,
-            ver,
-            self.has_apply_update_tool,
-        ))
-    }
-
-    pub(super) fn record_outcome(
-        &self,
-        tool: &str,
-        start: Instant,
-        target: Option<&str>,
-        is_mutating: bool,
-        mut res: Result<CallToolResult, McpError>,
-    ) -> Result<CallToolResult, McpError> {
-        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let (ok, bytes, outcome_label, err_detail) = match &res {
-            Ok(call_res) => {
-                let b: usize = call_res
-                    .content
-                    .iter()
-                    .filter_map(|c| c.as_text().map(|t| t.text.len()))
-                    .sum();
-                let staged = is_mutating
-                    && call_res.content.iter().any(|c| {
-                        c.as_text()
-                            .is_some_and(|t| t.text.contains("\"confirmation_required\""))
-                    });
-                (
-                    true,
-                    b,
-                    if staged { "staged" } else { "ok" },
-                    None::<String>,
-                )
-            }
-            Err(e) => (false, 0, "error", Some(e.message.to_string())),
-        };
-
-        let _ = self
-            .store
-            .record_tool_usage(&self.source_label, tool, latency_ms, bytes, ok);
-
-        if is_mutating && let Some(ref audit) = self.audit {
-            let _ = audit.log(
-                &self.source_label,
-                tool,
-                target,
-                outcome_label,
-                latency_ms,
-                err_detail.as_deref(),
-            );
-        }
-
-        if let Ok(ref mut call_res) = res
-            && let Some(notice) = self.pending_update_notice_for_tool(tool)
-        {
-            call_res.content.push(ContentBlock::text(notice));
-        }
-
-        res
-    }
-
-    pub(super) fn sanitize_untrusted(&self, source_kind: &str, text: &str) -> String {
-        fence_untrusted_text(source_kind, text, self.security.fence_mode)
-    }
-
-    pub(super) fn scrub_message(&self, mut msg: MessageRecord) -> MessageRecord {
-        if self.security.scrub_inbound {
-            msg.content = self.sanitize_untrusted("message", &msg.content);
-            msg.sender_name = msg
-                .sender_name
-                .map(|s| self.sanitize_untrusted("sender_name", &s));
-            msg.chat_name = msg
-                .chat_name
-                .map(|s| self.sanitize_untrusted("chat_name", &s));
-        }
-        msg
-    }
-
-    pub(super) async fn locked_chats_unlocked(&self) -> bool {
-        self.gateway
-            .locked_chats_status()
-            .await
-            .map(|s| s.unlocked)
-            .unwrap_or(false)
-    }
-
-    pub(super) fn ensure_chat_visible(
-        &self,
-        chat_jid: &str,
-        include_locked: bool,
-    ) -> Result<(), McpError> {
-        if !include_locked && self.store.is_chat_locked(chat_jid).unwrap_or(false) {
-            return Err(to_mcp_err(AppError::NotFound(format!(
-                "chat '{chat_jid}' not found"
-            ))));
-        }
-        Ok(())
-    }
-
-    pub(super) async fn check_chat_visible(&self, chat_jid: &str) -> Result<(), McpError> {
-        let include_locked = self.locked_chats_unlocked().await;
-        self.ensure_chat_visible(chat_jid, include_locked)
-    }
-
-    pub(super) async fn check_status_write_recipients(
-        &self,
-        recipients: &[String],
-    ) -> Result<(), McpError> {
-        self.security
-            .check_write_allowed(None)
-            .map_err(to_mcp_err)?;
-        let restricted =
-            self.security.allowed_recipients.is_some() || self.security.allowed_chats.is_some();
-        if restricted {
-            if recipients.is_empty() {
-                return Err(to_mcp_err(AppError::Validation(
-                    "status broadcast to all contacts is blocked when --allow-recipients or --allow-chats is configured; specify explicit allowed recipients".to_string(),
-                )));
-            }
-            let include_locked = self.locked_chats_unlocked().await;
-            for recipient in recipients {
-                self.check_write(recipient)?;
-                self.ensure_chat_visible(recipient, include_locked)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn scrub_chat(&self, mut chat: ChatSummary) -> ChatSummary {
-        if self.security.scrub_inbound {
-            chat.name = chat.name.map(|s| self.sanitize_untrusted("chat_name", &s));
-            chat.last_message = chat
-                .last_message
-                .map(|s| self.sanitize_untrusted("chat_preview", &s));
-        }
-        chat
     }
 }
 

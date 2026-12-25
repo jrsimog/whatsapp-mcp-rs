@@ -8,15 +8,19 @@ mod media_ops;
 mod ops_chats_social;
 mod ops_groups_contacts;
 mod ops_messaging;
+mod ops_v5;
+mod retry_backend;
 mod supervisor;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::watch;
+use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::{Client, Jid};
 
 use crate::config::AppConfig;
@@ -31,6 +35,67 @@ use crate::storage::sqlite::SqliteMessageStore;
 
 pub use extractor::{ExtractedEvent, ExtractedMessageFields, extract_message_payload};
 
+pub(super) const MAX_ACTIVE_CALLS: usize = 128;
+
+/// Bounded FIFO registry mapping active call IDs to `(peer, creator)` JIDs.
+#[derive(Debug, Default)]
+pub(super) struct ActiveCallRegistry {
+    order: VecDeque<String>,
+    entries: HashMap<String, (Jid, Jid)>,
+    capacity: usize,
+}
+
+impl ActiveCallRegistry {
+    pub(super) fn new() -> Self {
+        Self::with_capacity(MAX_ACTIVE_CALLS)
+    }
+
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::with_capacity(capacity),
+            entries: HashMap::with_capacity(capacity),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(super) fn insert(&mut self, call_id: &str, peer: Jid, creator: Jid) {
+        if self.entries.contains_key(call_id) {
+            self.order.retain(|id| id != call_id);
+        } else {
+            while self.entries.len() >= self.capacity {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(call_id.to_string());
+        self.entries.insert(call_id.to_string(), (peer, creator));
+    }
+
+    pub(super) fn get(&self, call_id: &str) -> Option<(Jid, Jid)> {
+        self.entries.get(call_id).cloned()
+    }
+
+    pub(super) fn remove(&mut self, call_id: &str) -> Option<(Jid, Jid)> {
+        let removed = self.entries.remove(call_id);
+        if removed.is_some() {
+            self.order.retain(|id| id != call_id);
+        }
+        removed
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Native `whatsapp-rust 0.9` adapter implementing `WhatsAppGateway` plus resilient background supervision.
 pub struct NativeWhatsAppAdapter {
     pub(super) config: AppConfig,
@@ -43,6 +108,8 @@ pub struct NativeWhatsAppAdapter {
     pub(super) updater: StagedUpdater,
     pub(super) shutdown_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
     pub(super) webhooks: Arc<RwLock<Option<WebhookDispatcher>>>,
+    pub(super) security_policy: Arc<RwLock<Option<crate::domain::security::SecurityPolicy>>>,
+    pub(super) active_calls: Arc<RwLock<ActiveCallRegistry>>,
 }
 
 impl NativeWhatsAppAdapter {
@@ -53,7 +120,7 @@ impl NativeWhatsAppAdapter {
     ) -> AppResult<Self> {
         let version_source = match config.wa_version.as_deref() {
             Some(raw) => {
-                let _ = WaVersion::parse(raw)?;
+                WaVersion::parse(raw)?;
                 VersionSource::EnvOverride(raw.trim().to_string())
             }
             None => VersionSource::AutoSwJs,
@@ -72,13 +139,35 @@ impl NativeWhatsAppAdapter {
             updater,
             shutdown_tx: Arc::new(RwLock::new(None)),
             webhooks: Arc::new(RwLock::new(None)),
+            security_policy: Arc::new(RwLock::new(None)),
+            active_calls: Arc::new(RwLock::new(ActiveCallRegistry::new())),
         })
+    }
+
+    pub(super) fn download_limits(&self) -> DownloadLimits {
+        match self.config.max_media_mb.filter(|&mb| mb > 0) {
+            Some(mb) => {
+                let plain = mb.saturating_mul(1024 * 1024);
+                let wire = plain.saturating_add(1024 * 1024);
+                DownloadLimits::new(wire, plain)
+            }
+            None => DownloadLimits::default(),
+        }
     }
 
     pub fn attach_webhook_dispatcher(&self, dispatcher: WebhookDispatcher) {
         match self.webhooks.write() {
             Ok(mut guard) => *guard = Some(dispatcher),
             Err(poisoned) => *poisoned.into_inner() = Some(dispatcher),
+        }
+    }
+
+    /// Attaches the shared daemon [`crate::domain::security::SecurityPolicy`] so inbound
+    /// automations such as `--auto-reject-calls` honor `--read-only`, kill-switch, and allowlists.
+    pub fn attach_security_policy(&self, policy: crate::domain::security::SecurityPolicy) {
+        match self.security_policy.write() {
+            Ok(mut guard) => *guard = Some(policy),
+            Err(poisoned) => *poisoned.into_inner() = Some(policy),
         }
     }
 
@@ -99,6 +188,13 @@ impl NativeWhatsAppAdapter {
 
     pub fn health_tracker(&self) -> &ProtocolHealth {
         &self.health
+    }
+
+    pub(super) fn clear_active_calls(&self) {
+        match self.active_calls.write() {
+            Ok(mut guard) => guard.clear(),
+            Err(poisoned) => poisoned.into_inner().clear(),
+        }
     }
 
     pub(super) fn set_client(&self, client: Option<Arc<Client>>) {

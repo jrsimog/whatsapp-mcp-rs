@@ -20,6 +20,11 @@ RUN cargo build --release --locked \
 
 FROM debian:bookworm-slim
 
+LABEL org.opencontainers.image.source="https://github.com/jrsimog/whatsapp-mcp-rs"
+LABEL org.opencontainers.image.description="Native Rust WhatsApp daemon and MCP server with WAL+FTS5 search, 14 security layers, and 87 tools."
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL io.modelcontextprotocol.server.name="io.github.jrsimog/whatsapp-mcp-rs"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     ffmpeg \
@@ -38,8 +43,9 @@ VOLUME ["/data"]
 
 ENV WA_MCP_STORE_DIR=/data
 # Bind all interfaces inside the container namespace; keep host exposure loopback-only
-# via `-p 127.0.0.1:18785:18785`, dynamic host port `-p 127.0.0.1:0:18785`, or `--network host`
-# (which automatically falls back to a free ephemeral port and writes `/data/.api_url`).
+# via `-p 127.0.0.1:18785:18785` or dynamic host port `-p 127.0.0.1:0:18785`.
+# When running with `--network host`, explicitly override
+# `-e WA_MCP_API_BIND=127.0.0.1:18785 -e WA_ALLOW_REMOTE=false` to stay loopback-only on the host namespace.
 ENV WA_MCP_API_BIND=0.0.0.0:18785
 ENV WA_ALLOW_REMOTE=true
 ENV WA_QR_MODE=terminal

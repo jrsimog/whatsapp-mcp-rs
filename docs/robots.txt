@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://jrsimog.github.io/whatsapp-mcp-rs/sitemap.xml

@@ -12,7 +12,8 @@ use crate::domain::models::{
 
 use super::check_write_global;
 use crate::daemon::http_api::{
-    ApiError, ApiState, audit_http_mutation, check_api_chat_visible, check_api_read, verify_bearer,
+    ApiError, ApiState, audit_http_mutation, check_api_chat_visible, check_api_read,
+    check_api_write, is_chat_visible_and_allowed, verify_bearer,
 };
 
 #[derive(Deserialize)]
@@ -85,7 +86,8 @@ pub(super) async fn handle_save_contact(
     verify_bearer(&state, &headers)?;
     let target = p.jid.clone();
     let res: Result<_, ApiError> = async {
-        check_write_global(&state)?;
+        check_api_write(&state, &p.jid)?;
+        check_api_chat_visible(&state, &p.jid)?;
         Ok(state
             .gateway
             .save_contact(&p.jid, p.full_name.as_deref(), p.first_name.as_deref())
@@ -105,7 +107,8 @@ pub(super) async fn handle_remove_contact(
     verify_bearer(&state, &headers)?;
     let target = p.jid.clone();
     let res: Result<_, ApiError> = async {
-        check_write_global(&state)?;
+        check_api_write(&state, &p.jid)?;
+        check_api_chat_visible(&state, &p.jid)?;
         Ok(state.gateway.remove_contact(&p.jid).await?)
     }
     .await;
@@ -125,7 +128,9 @@ pub(super) async fn handle_list_blocked(
     headers: HeaderMap,
 ) -> Result<Json<Vec<BlockedContactInfo>>, ApiError> {
     verify_bearer(&state, &headers)?;
-    Ok(Json(state.gateway.list_blocked_contacts().await?))
+    let mut blocked = state.gateway.list_blocked_contacts().await?;
+    blocked.retain(|entry| is_chat_visible_and_allowed(&state, &entry.jid));
+    Ok(Json(blocked))
 }
 
 pub(super) async fn handle_block_contact(
@@ -137,7 +142,8 @@ pub(super) async fn handle_block_contact(
     verify_bearer(&state, &headers)?;
     let target = p.jid.clone();
     let res: Result<_, ApiError> = async {
-        check_write_global(&state)?;
+        check_api_write(&state, &p.jid)?;
+        check_api_chat_visible(&state, &p.jid)?;
         Ok(state.gateway.set_contact_blocked(&p.jid, p.blocked).await?)
     }
     .await;
@@ -192,7 +198,9 @@ pub(super) async fn handle_list_newsletters(
     headers: HeaderMap,
 ) -> Result<Json<Vec<NewsletterSummary>>, ApiError> {
     verify_bearer(&state, &headers)?;
-    Ok(Json(state.gateway.list_newsletters().await?))
+    let mut out = state.gateway.list_newsletters().await?;
+    out.retain(|n| is_chat_visible_and_allowed(&state, &n.jid));
+    Ok(Json(out))
 }
 
 pub(super) async fn handle_manage_newsletter(
@@ -204,7 +212,8 @@ pub(super) async fn handle_manage_newsletter(
     verify_bearer(&state, &headers)?;
     let target = p.newsletter_jid.clone();
     let res: Result<_, ApiError> = async {
-        check_write_global(&state)?;
+        check_api_write(&state, &p.newsletter_jid)?;
+        check_api_chat_visible(&state, &p.newsletter_jid)?;
         Ok(state
             .gateway
             .manage_newsletter(&p.newsletter_jid, &p.action)
@@ -228,6 +237,8 @@ pub(super) async fn handle_business_catalog(
     Json(p): Json<BusinessListPayload>,
 ) -> Result<Json<BusinessPayload>, ApiError> {
     verify_bearer(&state, &headers)?;
+    check_api_read(&state, &p.jid)?;
+    check_api_chat_visible(&state, &p.jid)?;
     Ok(Json(
         state
             .gateway
@@ -242,6 +253,8 @@ pub(super) async fn handle_business_collections(
     Json(p): Json<BusinessListPayload>,
 ) -> Result<Json<BusinessPayload>, ApiError> {
     verify_bearer(&state, &headers)?;
+    check_api_read(&state, &p.jid)?;
+    check_api_chat_visible(&state, &p.jid)?;
     Ok(Json(
         state
             .gateway
@@ -256,6 +269,8 @@ pub(super) async fn handle_business_order(
     Json(p): Json<BusinessOrderPayload>,
 ) -> Result<Json<BusinessPayload>, ApiError> {
     verify_bearer(&state, &headers)?;
+    check_api_read(&state, &p.jid)?;
+    check_api_chat_visible(&state, &p.jid)?;
     Ok(Json(
         state
             .gateway

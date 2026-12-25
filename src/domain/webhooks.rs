@@ -1,12 +1,15 @@
 //! HMAC-SHA256 signed outbound webhook dispatcher with strict SSRF protection.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Url;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 use sha2::Sha256;
 use tokio::sync::mpsc;
@@ -23,7 +26,7 @@ const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const WEBHOOK_BACKOFF_MS: &[u64] = &[200, 600, 1800];
 
 /// Configuration for outbound WhatsApp event webhooks.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebhookConfig {
     pub url: String,
     pub secret: Option<String>,
@@ -32,6 +35,18 @@ pub struct WebhookConfig {
     pub include_content: bool,
     /// Only enabled for local integration tests; production strictly blocks private/loopback IPs.
     pub allow_private_ips: bool,
+}
+
+impl fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookConfig")
+            .field("url", &self.url)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("events", &self.events)
+            .field("include_content", &self.include_content)
+            .field("allow_private_ips", &self.allow_private_ips)
+            .finish()
+    }
 }
 
 impl WebhookConfig {
@@ -77,6 +92,7 @@ fn parse_webhook_events(raw: Option<&str>) -> HashSet<String> {
 }
 
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -84,22 +100,51 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || ip.is_unspecified()
         || ip.is_multicast()
-        // CGNAT 100.64.0.0/10
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 240
 }
 
 fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
+    if let Some(v4) = ip.to_ipv4() {
         return is_blocked_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        if is_blocked_ipv4(v4) {
+            return true;
+        }
+    }
+    let is_nat64_well_known = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0;
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    if is_nat64_well_known || is_nat64_local {
+        let embedded = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        return is_nat64_local || is_blocked_ipv4(embedded);
+    }
+    if segs[0] == 0x2002 {
+        let embedded = Ipv4Addr::from((u32::from(segs[1]) << 16) | u32::from(segs[2]));
+        return is_blocked_ipv4(embedded);
+    }
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_doc_9637 = segs[0] == 0x3fff && (segs[1] & 0xf000) == 0;
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
-        // Unique Local Addresses fc00::/7
-        || (seg0 & 0xfe00) == 0xfc00
-        // Link-local fe80::/10
-        || (seg0 & 0xffc0) == 0xfe80
+        || is_teredo
+        || is_doc
+        || is_doc_9637
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
 }
 
 fn is_blocked_ip(ip: IpAddr) -> bool {
@@ -140,10 +185,14 @@ pub fn validate_webhook_url(raw_url: &str, allow_private_ips: bool) -> AppResult
     let host = parsed
         .host_str()
         .ok_or_else(|| AppError::Validation("webhook URL must contain a host".to_string()))?;
-    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
 
     if !allow_private_ips {
-        if host_lower == "localhost"
+        if host_lower.is_empty()
+            || host_lower == "localhost"
             || host_lower.ends_with(".localhost")
             || host_lower.ends_with(".local")
             || host_lower.ends_with(".internal")
@@ -167,6 +216,11 @@ pub fn validate_webhook_url(raw_url: &str, allow_private_ips: bool) -> AppResult
 
 /// Computes `sha256=<64-hex>` HMAC-SHA256 over `"{timestamp}." || body`.
 pub fn sign_webhook_payload(secret: &str, timestamp: i64, body: &[u8]) -> AppResult<String> {
+    if secret.trim().is_empty() {
+        return Err(AppError::Validation(
+            "webhook secret must not be empty".to_string(),
+        ));
+    }
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
         .map_err(|e| AppError::Validation(format!("invalid webhook secret: {e}")))?;
     mac.update(timestamp.to_string().as_bytes());
@@ -187,6 +241,24 @@ pub fn verify_webhook_signature(
         Ok(expected) => constant_time_eq(&expected, supplied_header.trim()),
         Err(_) => false,
     }
+}
+
+/// Replay-resistant constant-time verification of `X-WA-Signature-256` enforcing `|now_unix - timestamp| <= max_skew_secs`.
+pub fn verify_webhook_signature_with_tolerance(
+    secret: &str,
+    timestamp: i64,
+    now_unix: i64,
+    max_skew_secs: i64,
+    body: &[u8],
+    supplied_header: &str,
+) -> bool {
+    let Ok(max_skew) = u64::try_from(max_skew_secs) else {
+        return false;
+    };
+    if now_unix.abs_diff(timestamp) > max_skew {
+        return false;
+    }
+    verify_webhook_signature(secret, timestamp, body, supplied_header)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -215,14 +287,59 @@ pub struct WebhookDispatcher {
     tx: mpsc::Sender<WebhookEnvelope>,
 }
 
+struct SsrfSafeResolver;
+
+impl Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().trim_end_matches('.').to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("webhook DNS lookup returned no addresses for '{host}'"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_blocked_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("SSRF guard blocked resolved IP '{}'", addr.ip()),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
 impl WebhookDispatcher {
     /// Validates `config` and spawns a single background delivery task.
     pub fn spawn(config: WebhookConfig) -> AppResult<Self> {
+        if config
+            .secret
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(AppError::Validation(
+                "webhook secret must not be empty".to_string(),
+            ));
+        }
         let parsed_url = validate_webhook_url(&config.url, config.allow_private_ips)?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(WEBHOOK_TIMEOUT)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("whatsapp-mcp-rs/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("whatsapp-mcp-rs/{}", env!("CARGO_PKG_VERSION")));
+        if !config.allow_private_ips {
+            builder = builder.dns_resolver(Arc::new(SsrfSafeResolver));
+        }
+        let client = builder
             .build()
             .map_err(|e| AppError::Gateway(format!("failed building webhook client: {e}")))?;
 
@@ -265,60 +382,6 @@ async fn deliver_with_retries(
     config: &WebhookConfig,
     envelope: &WebhookEnvelope,
 ) {
-    // Re-resolve DNS just before sending, validate EVERY resolved address, and pin reqwest
-    // to the verified SocketAddr so a TTL-0 DNS rebinding attack cannot bypass the SSRF guard.
-    let pinned_client = if !config.allow_private_ips
-        && let Some(host) = url.host_str()
-    {
-        let port = url.port_or_known_default().unwrap_or(443);
-        let mut chosen_addr: Option<std::net::SocketAddr> = None;
-        match tokio::net::lookup_host((host, port)).await {
-            Ok(addrs) => {
-                for addr in addrs {
-                    if is_blocked_ip(addr.ip()) {
-                        warn!(
-                            host = %host,
-                            resolved_ip = %addr.ip(),
-                            "SSRF guard blocked webhook delivery to private resolved IP"
-                        );
-                        return;
-                    }
-                    if chosen_addr.is_none() {
-                        chosen_addr = Some(addr);
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(host = %host, "webhook DNS lookup failed: {err}");
-                return;
-            }
-        }
-        let Some(validated_addr) = chosen_addr else {
-            warn!(host = %host, "webhook DNS lookup returned no addresses");
-            return;
-        };
-        if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
-            match reqwest::Client::builder()
-                .timeout(WEBHOOK_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(format!("whatsapp-mcp-rs/{}", env!("CARGO_PKG_VERSION")))
-                .resolve(host, validated_addr)
-                .build()
-            {
-                Ok(c) => Some(c),
-                Err(err) => {
-                    warn!(host = %host, "failed building DNS-pinned webhook client: {err}");
-                    return;
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let active_client = pinned_client.as_ref().unwrap_or(client);
-
     let body = match serde_json::to_vec(envelope) {
         Ok(b) => b,
         Err(err) => {
@@ -333,7 +396,7 @@ async fn deliver_with_retries(
     };
 
     for (attempt, backoff_ms) in WEBHOOK_BACKOFF_MS.iter().enumerate() {
-        let mut req = active_client
+        let mut req = client
             .post(url.clone())
             .header("Content-Type", "application/json")
             .header("X-WA-Event", &envelope.event)
@@ -364,15 +427,18 @@ async fn deliver_with_retries(
                 );
             }
             Err(err) => {
+                let sanitized = err.without_url();
                 warn!(
                     attempt = attempt + 1,
                     event = %envelope.event,
-                    "webhook delivery error: {err}"
+                    "webhook delivery error: {sanitized}"
                 );
             }
         }
 
-        tokio::time::sleep(Duration::from_millis(*backoff_ms)).await;
+        if attempt + 1 < WEBHOOK_BACKOFF_MS.len() {
+            tokio::time::sleep(Duration::from_millis(*backoff_ms)).await;
+        }
     }
 }
 
@@ -403,18 +469,71 @@ mod tests {
     fn hmac_signature_signs_verifies_and_rejects_tampering() {
         let body = br#"{"event":"message"}"#;
         let ts = 1_765_000_000i64;
-        let sig = sign_webhook_payload("super-secret", ts, body).unwrap();
+        let secret = uuid::Uuid::new_v4().to_string();
+        let wrong_secret = uuid::Uuid::new_v4().to_string();
+        let sig = sign_webhook_payload(&secret, ts, body).unwrap();
         assert!(sig.starts_with("sha256="));
         assert_eq!(sig.len(), 7 + 64);
-        assert!(verify_webhook_signature("super-secret", ts, body, &sig));
-        assert!(!verify_webhook_signature("wrong-secret", ts, body, &sig));
-        assert!(!verify_webhook_signature(
-            "super-secret",
-            ts + 1,
+        assert!(verify_webhook_signature(&secret, ts, body, &sig));
+        assert!(!verify_webhook_signature(&wrong_secret, ts, body, &sig));
+        assert!(!verify_webhook_signature(&secret, ts + 1, body, &sig));
+        assert!(!verify_webhook_signature(&secret, ts, b"{}", &sig));
+    }
+
+    #[test]
+    fn tolerance_verification_enforces_skew_and_resists_i64_extremes() {
+        let body = br#"{"event":"call"}"#;
+        let now = 1_765_000_000i64;
+        let secret = uuid::Uuid::new_v4().to_string();
+        let sig_now = sign_webhook_payload(&secret, now, body).unwrap();
+        assert!(verify_webhook_signature_with_tolerance(
+            &secret,
+            now,
+            now + 300,
+            300,
             body,
-            &sig
+            &sig_now
         ));
-        assert!(!verify_webhook_signature("super-secret", ts, b"{}", &sig));
+        assert!(!verify_webhook_signature_with_tolerance(
+            &secret,
+            now,
+            now + 301,
+            300,
+            body,
+            &sig_now
+        ));
+        assert!(!verify_webhook_signature_with_tolerance(
+            &secret, now, now, -1, body, &sig_now
+        ));
+
+        let sig_min = sign_webhook_payload(&secret, i64::MIN, body).unwrap();
+        assert!(!verify_webhook_signature_with_tolerance(
+            &secret,
+            i64::MIN,
+            0,
+            300,
+            body,
+            &sig_min
+        ));
+        assert!(!verify_webhook_signature_with_tolerance(
+            &secret,
+            i64::MIN,
+            i64::MAX,
+            300,
+            body,
+            &sig_min
+        ));
+
+        let wrap_target = now.wrapping_sub(i64::MIN);
+        let sig_wrap = sign_webhook_payload(&secret, wrap_target, body).unwrap();
+        assert!(!verify_webhook_signature_with_tolerance(
+            &secret,
+            wrap_target,
+            now,
+            300,
+            body,
+            &sig_wrap
+        ));
     }
 
     #[tokio::test]
