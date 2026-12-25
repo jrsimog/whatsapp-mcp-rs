@@ -4,8 +4,11 @@
 mod chats;
 mod contacts_lid;
 mod extras;
+mod intelligence;
 mod messages;
+mod outbox;
 mod schema;
+pub mod search;
 mod session_inspector;
 mod types;
 
@@ -18,6 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::domain::security::{enforce_private_dir, enforce_private_file};
 use crate::error::{AppError, AppResult};
 
+pub use outbox::EnqueueScheduledMessage;
 pub use types::{
     ChatStatePatch, StoredEvent, StoredPoll, StoredPollVote, UpsertChat, UpsertContact,
     UpsertMessage, VaultChatRow, VaultContactRow, VaultLidRow, VaultMessageRow, VaultPayload,

@@ -1,10 +1,40 @@
 [package]
 name = "whatsapp-mcp-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
-description = "High-performance native Rust WhatsApp daemon and MCP server built on whatsapp-rust and rmcp"
+description = "High-performance native Rust WhatsApp daemon and MCP server with WAL+FTS5 search, layered security, and multimodal media inspection"
 license = "MIT"
+readme = "README.md"
+homepage = "https://jrsimog.github.io/whatsapp-mcp-rs/"
+repository = "https://github.com/jrsimog/whatsapp-mcp-rs"
+documentation = "https://jrsimog.github.io/whatsapp-mcp-rs/"
+keywords = ["mcp", "whatsapp", "model-context-protocol", "ai-agent", "sqlite"]
+categories = ["command-line-utilities", "network-programming", "authentication"]
+exclude = [
+    ".ast-grep/",
+    ".coderabbit.yaml",
+    ".config/",
+    ".github/",
+    ".pactox.toml",
+    ".tool-versions",
+    "Dockerfile",
+    "greptile.json",
+    "install.sh",
+    "lefthook.yml",
+    "mcp.lock.json",
+    "packaging/",
+    "server.json",
+    "sgconfig.yml",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [lib]
 name = "whatsapp_mcp_rs"
@@ -15,7 +45,8 @@ name = "whatsapp-mcp-rs"
 path = "src/main.rs"
 
 [dependencies]
-whatsapp-rust = "0.9"
+whatsapp-rust = { version = "0.9", features = ["voip-control"] }
+ring = "0.17"
 rmcp = { version = "3.12", features = [
     "server",
     "macros",
@@ -42,6 +73,7 @@ uuid = { version = "1", features = ["v4"] }
 hmac = "0.13"
 sha2 = "0.11"
 base64 = "0.22"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
 tempfile = "3"

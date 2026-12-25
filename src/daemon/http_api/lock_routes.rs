@@ -109,7 +109,12 @@ pub(super) async fn handle_unlock_page(
         )
             .into_response();
     }
-    (headers, Html(render_unlock_page_html(lang))).into_response()
+    let initial_ttl_secs = state.chat_lock.pending_ttl_secs();
+    (
+        headers,
+        Html(render_unlock_page_html(lang, initial_ttl_secs)),
+    )
+        .into_response()
 }
 
 pub(super) async fn handle_unlock_submit(
@@ -126,8 +131,7 @@ pub(super) async fn handle_unlock_submit(
             headers,
             Json(serde_json::json!({
                 "ok": false,
-                "expired": true,
-                "error": "invalid or expired unlock token"
+                "error": "invalid unlock token"
             })),
         )
             .into_response();
@@ -136,8 +140,8 @@ pub(super) async fn handle_unlock_submit(
         && !(MIN_UNLOCK_TTL_SECS..=MAX_UNLOCK_TTL_SECS).contains(&ttl)
     {
         let err_msg = match lang {
-            UiLang::Es => "La duración debe estar entre 3 y 15 minutos.",
-            UiLang::En => "Duration must be between 3 and 15 minutes.",
+            UiLang::Es => "La duración debe estar entre 3 minutos y 24 horas.",
+            UiLang::En => "Duration must be between 3 minutes and 24 hours.",
         };
         return (
             StatusCode::BAD_REQUEST,

@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage:
 #   ./packaging/deb/build-deb.sh <version> <deb_arch> <binary_path> [out_dir]
 # Example:
-#   ./packaging/deb/build-deb.sh 0.4.0 amd64 target/release/whatsapp-mcp-rs dist
+#   ./packaging/deb/build-deb.sh 0.5.0 amd64 target/release/whatsapp-mcp-rs dist
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
     echo "usage: $0 <version> <deb_arch: amd64|arm64> <binary_path> [out_dir]" >&2
@@ -21,7 +21,7 @@ OUT_DIR="${4:-dist}"
 case "$VERSION" in
     [0-9]*) ;;
     *)
-        echo "error: invalid Debian version '$VERSION' (must start with a digit, e.g. 0.4.0)" >&2
+        echo "error: invalid Debian version '$VERSION' (must start with a digit, e.g. 0.5.0)" >&2
         exit 1
         ;;
 esac
@@ -154,6 +154,7 @@ Commands:
   set-lock-code          Configure local PBKDF2 secret code for restricted chats
   unlock [args]          Unlock restricted chats via hidden terminal prompt
   lock                   Immediately re-lock restricted chats
+  vault <export|merge>   Export or merge SHA-256 / AES-256-GCM portable .wmv vaults
   mcp [args]             Run stdio MCP server against the configured store
   daemon [args]          Run raw `whatsapp-mcp-rs daemon` with custom arguments
   version                Print binary version
@@ -239,6 +240,10 @@ case "$cmd" in
     lock)
         exec "$BIN" lock --store-dir "$STORE_DIR" "${URL_ARGS[@]}" "$@"
         ;;
+    vault)
+        ensure_store_dir
+        exec "$BIN" vault "$@"
+        ;;
     mcp)
         exec "$BIN" mcp --store-dir "$STORE_DIR" "$@"
         ;;
@@ -268,15 +273,24 @@ _whatsapp_mcp_rs() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "daemon mcp health stats browsers set-lock-code unlock lock doctor help --help --version" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "daemon mcp health stats browsers set-lock-code unlock lock doctor vault help --help --version" -- "${cur}") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
         daemon)
-            COMPREPLY=( $(compgen -W "--store-dir --api-bind --strict-port --api-token --wa-version --pair-phone --device-name --device-tag --device-platform --qr-mode --browser --browser-bin --read-only --allow-recipients --allow-chats --send-dirs --confirm-send --no-scrub --max-sends-per-minute --toolsets --enable-http-mcp --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--store-dir --api-bind --strict-port --allow-remote --allowed-hosts --api-token --read-only-api-token --wa-version --pair-phone --device-name --device-tag --device-platform --qr-mode --browser --browser-bin --read-only --allow-recipients --allow-chats --send-dirs --max-media-mb --media-retention-days --confirm-send --no-scrub --untrusted-fence --max-sends-per-minute --max-sends-per-day --kill-switch --send-jitter-ms --dedup-window-secs --auto-reject-calls --online-presence --toolsets --enable-http-mcp --webhook-url --webhook-secret --webhook-events --webhook-include-content --help" -- "${cur}") )
             ;;
         mcp)
-            COMPREPLY=( $(compgen -W "--store-dir --api-url --api-token --read-only --allow-recipients --allow-chats --send-dirs --confirm-send --no-scrub --max-sends-per-minute --toolsets --help" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "--store-dir --api-url --api-token --read-only --allow-recipients --allow-chats --send-dirs --max-media-mb --confirm-send --no-scrub --untrusted-fence --max-sends-per-minute --max-sends-per-day --kill-switch --send-jitter-ms --dedup-window-secs --toolsets --help" -- "${cur}") )
+            ;;
+        vault)
+            if [[ ${COMP_CWORD} -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "export merge --help" -- "${cur}") )
+            elif [[ "${COMP_WORDS[2]}" == "export" ]]; then
+                COMPREPLY=( $(compgen -W "--store-dir --output --passphrase --encrypt --help" -- "${cur}") )
+            elif [[ "${COMP_WORDS[2]}" == "merge" ]]; then
+                COMPREPLY=( $(compgen -W "--store-dir --input --passphrase --help" -- "${cur}") )
+            fi
             ;;
         health|doctor|lock)
             COMPREPLY=( $(compgen -W "--store-dir --api-url --api-token --help" -- "${cur}") )
@@ -304,7 +318,7 @@ _whatsapp_mcp() {
     local cur
     cur="${COMP_WORDS[COMP_CWORD]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "qr login run pair on start off stop restart status logs health stats doctor browsers set-lock-code unlock lock mcp daemon version help" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "qr login run pair on start off stop restart status logs health stats doctor browsers set-lock-code unlock lock vault mcp daemon version help" -- "${cur}") )
     fi
 }
 complete -F _whatsapp_mcp whatsapp-mcp
@@ -326,6 +340,7 @@ _whatsapp_mcp_rs() {
         'unlock:Unlock restricted chats via hidden terminal prompt'
         'lock:Immediately re-lock restricted chats'
         'doctor:Run local security, SQLite, LID, and connectivity self-check'
+        'vault:Export or merge portable SHA-256 / AES-256-GCM .wmv vaults'
         'help:Print help information'
     )
     _arguments -C \
@@ -368,6 +383,7 @@ _whatsapp_mcp() {
         'set-lock-code:Configure local PBKDF2 secret code'
         'unlock:Unlock restricted chats from terminal'
         'lock:Re-lock restricted chats immediately'
+        'vault:Export or merge portable SHA-256 / AES-256-GCM .wmv vaults'
         'mcp:Run MCP stdio server'
         'daemon:Run raw whatsapp-mcp-rs daemon'
         'version:Print binary version'
@@ -391,6 +407,7 @@ complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "set-lock-code" -d "Co
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "unlock" -d "Unlock restricted chats from terminal"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "lock" -d "Immediately re-lock restricted chats"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "doctor" -d "Run security and SQLite self-check"
+complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "vault" -d "Export or merge portable .wmv vaults"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "help" -d "Print help"
 EOF
 chmod 0644 "${STAGE}/usr/share/fish/vendor_completions.d/${PKG_NAME}.fish"
@@ -411,6 +428,7 @@ complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "browsers" -d "Detect ins
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "set-lock-code" -d "Configure local PBKDF2 secret code"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "unlock" -d "Unlock restricted chats"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "lock" -d "Re-lock restricted chats"
+complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "vault" -d "Export or merge portable .wmv vaults"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "mcp" -d "Run MCP stdio server"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "daemon" -d "Run raw daemon"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "version" -d "Print version"
@@ -501,11 +519,12 @@ Depends: libc6 (>= 2.35), libgcc-s1, ca-certificates
 Recommends: xdg-utils
 Suggests: ffmpeg
 Description: Native Rust WhatsApp daemon and Model Context Protocol (MCP) server
- Single-binary WhatsApp multi-device daemon and MCP server with SQLite WAL
- plus FTS5 full-text search, LID contact resolution, layered security
- controls, invisible PBKDF2-protected locked chats, and live telemetry.
- Includes global whatsapp-mcp and whatsapp-mcp-rs commands, systemd user
- unit, and native bash, zsh, and fish completions.
+ Single-binary WhatsApp multi-device daemon and MCP server with 87 bilingual
+ tools, SQLite WAL plus FTS5 full-text search, LID contact resolution, 14
+ defense-in-depth security controls, AES-256-GCM encrypted vaults, invisible
+ PBKDF2-protected locked chats, and live telemetry. Includes global
+ whatsapp-mcp and whatsapp-mcp-rs commands, systemd user unit, and native bash,
+ zsh, and fish completions.
 EOF
 chmod 0644 "${STAGE}/DEBIAN/control"
 

@@ -13,11 +13,11 @@ pub struct UsageStatsArgs {
 pub struct DiscoverToolsArgs {
     /// Natural-language intent or keyword describing the WhatsApp task (English or Spanish).
     pub query: String,
-    /// Optional toolset filter (`core`, `messaging`, `media`, `admin`, `groups`, `contacts`, `business`).
+    /// Optional toolset filter (`core`, `messaging`, `media`, `admin`, `groups`, `contacts`, `business`, `automation`).
     pub toolset: Option<String>,
     /// Include tools from disabled toolsets so the caller knows how to enable them (default true).
     pub include_disabled: Option<bool>,
-    /// Maximum ranked tools to return (default 8, max 68).
+    /// Maximum ranked tools to return (default 8, max 87).
     pub limit: Option<usize>,
 }
 
@@ -29,51 +29,59 @@ pub struct SearchContactsArgs {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ListMessagesArgs {
-    /// Optional ISO-8601 timestamp; return messages strictly after this instant.
+    /// ISO-8601 lower bound.
     pub after: Option<String>,
-    /// Optional ISO-8601 timestamp; return messages strictly before this instant.
+    /// ISO-8601 upper bound.
     pub before: Option<String>,
-    /// Optional phone number to filter messages by sender.
+    /// Sender phone, JID, or name.
     pub sender_phone_number: Option<String>,
-    /// Optional chat JID to filter messages by chat.
+    /// Chat JID, phone, or name.
     pub chat_jid: Option<String>,
-    /// Optional full-text search query powered by SQLite FTS5.
+    /// FTS5 text/filename query (prefixes, `"phrases"`, `OR`, `-exclude`).
     pub query: Option<String>,
-    /// Maximum number of messages to return (default 20, max 200).
+    /// Media filter (`any`, `text`, `image`, `video`, `audio`, `sticker`, `pdf`, `excel`, `word`, `md`).
+    pub media_type: Option<String>,
+    /// Outbound (`true`) or inbound (`false`).
+    pub from_me: Option<bool>,
+    /// `"recent"` (default) or `"relevance"` (BM25).
+    pub sort_by: Option<String>,
+    /// Max chars per body snippet (min 40).
+    pub max_content_chars: Option<usize>,
+    /// Max results (default 20, max 200).
     pub limit: Option<usize>,
-    /// Zero-based page number for pagination (default 0).
+    /// Zero-based page.
     pub page: Option<usize>,
-    /// Whether to include neighboring context messages around matches (default false).
+    /// Include neighboring messages.
     pub include_context: Option<bool>,
-    /// Number of messages before each match when include_context is true (default 1).
+    /// Neighbors before match.
     pub context_before: Option<usize>,
-    /// Number of messages after each match when include_context is true (default 1).
+    /// Neighbors after match.
     pub context_after: Option<usize>,
-    /// Return only starred messages (default false).
+    /// Starred only.
     pub starred_only: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ListChatsArgs {
-    /// Optional filter by chat name or JID.
+    /// Filter by chat name or JID.
     pub query: Option<String>,
-    /// Maximum number of chats to return (default 20, max 200).
+    /// Max chats to return (default 20, max 200).
     pub limit: Option<usize>,
-    /// Zero-based page number (default 0).
+    /// Zero-based page index (default 0).
     pub page: Option<usize>,
-    /// Whether to include the latest message in each chat (default true).
+    /// Include latest message preview (default true).
     pub include_last_message: Option<bool>,
     /// Sort order: "last_active" (default) or "name".
     pub sort_by: Option<String>,
-    /// Whether to include broadcast/status feeds (`status@broadcast`) (default false).
+    /// Include broadcast/status feeds (default false).
     pub include_broadcasts: Option<bool>,
-    /// Return only chats with unread messages or marked as unread (default false).
+    /// Return only unread chats (default false).
     pub unread_only: Option<bool>,
-    /// Whether to include archived chats (default true).
+    /// Include archived chats (default true).
     pub include_archived: Option<bool>,
     /// Return only archived chats (default false).
     pub archived_only: Option<bool>,
-    /// Return only locked/hidden chats (requires an active unlock session; default false).
+    /// Return only locked chats when unlocked (default false).
     pub locked_only: Option<bool>,
 }
 
@@ -119,11 +127,11 @@ pub struct GetMessageContextArgs {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct UnlockLockedChatsArgs {
-    /// Duration in seconds to keep locked chats unlocked in memory (min 180 = 3 min, default 360 = 6 min, max 900 = 15 min).
+    /// Seconds to keep locked chats unlocked in memory (180..=86400, default 360).
     pub ttl_seconds: Option<u64>,
-    /// Seconds to wait for the user to enter their secret code in the local browser window (default 60, max 180).
+    /// Seconds to wait for browser code entry (default 60, max 180).
     pub wait_seconds: Option<u64>,
-    /// Automatically open the local browser unlock window (default true).
+    /// Open the local browser unlock window automatically (default true).
     pub open_browser: Option<bool>,
 }
 
@@ -445,6 +453,10 @@ pub struct SendFileArgs {
     pub caption: Option<String>,
     /// Optional message ID to quote/reply to within the target chat.
     pub reply_to_message_id: Option<String>,
+    /// Send uncompressed as an original document attachment.
+    pub as_document: Option<bool>,
+    /// Wrap image or video as view-once ephemeral media.
+    pub view_once: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -453,6 +465,10 @@ pub struct SendAudioMessageArgs {
     pub recipient: String,
     /// Absolute path to audio file (converted to Ogg Opus voice note if needed).
     pub media_path: String,
+    /// Optional message ID to quote within the target chat.
+    pub reply_to_message_id: Option<String>,
+    /// Wrap voice note as view-once ephemeral audio.
+    pub view_once: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -505,17 +521,17 @@ pub struct DownloadMediaArgs {
     pub message_id: String,
     /// Chat JID containing the message.
     pub chat_jid: String,
-    /// If true and media is audio or video, attempt local Whisper CLI transcription (protected by two-layer anti-injection defense).
+    /// Transcribe audio/video locally via Whisper CLI inside anti-injection fencing.
     pub transcribe: Option<bool>,
-    /// If true, return inline MCP image content for images/stickers, rendered PDF pages (up to 3), or video keyframes (up to 3).
+    /// Return inline MCP image blocks for images, stickers, PDF pages (<=3), or video keyframes (<=3).
     pub inline_image: Option<bool>,
-    /// If true and media is PDF, extract text locally (up to 10 pages, 64 KiB cap) wrapped in two-layer anti-injection defense.
+    /// Extract document/PDF text locally (64 KiB cap) inside anti-injection fencing.
     pub extract_text: Option<bool>,
-    /// If true and media is audio or video (<= 5 MB), also return inline MCP audio content so multimodal AI models can verify spoken words directly.
+    /// Return inline MCP audio block for audio/video <= 5 MB.
     pub inline_audio: Option<bool>,
-    /// Maximum PDF pages to extract/render (default 10 for text, 3 for page renders; capped).
+    /// Max PDF pages to extract/render (default 10 text / 3 render).
     pub max_pages: Option<u32>,
-    /// Maximum video keyframes to extract when `inline_image` is true (default 3, max 5).
+    /// Max video keyframes when `inline_image` is true (default 3, max 5).
     pub max_frames: Option<u32>,
 }
 
@@ -597,14 +613,192 @@ pub struct FetchHistoryArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CheckUpdateArgs {
-    /// When true (default), runs the check and download in the background and returns the current status immediately without blocking. Set false to wait for the check/stage result.
+    /// Run release check and staging asynchronously (default true); set false to await completion.
     pub background: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ApplyUpdateArgs {
-    /// Must be explicitly set to true ONLY after the user confirms they want to restart and apply the staged update. When false, the currently running version stays untouched.
+    /// Set true only after explicit user confirmation to swap the staged binary and restart.
     pub confirm_restart: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ListUnansweredChatsArgs {
+    /// Minimum minutes since the latest inbound message (default 0).
+    pub min_wait_minutes: Option<i64>,
+    /// Return only 1:1 direct chats (default false).
+    pub direct_only: Option<bool>,
+    /// Include archived chats (default false).
+    pub include_archived: Option<bool>,
+    /// Max conversations to return (default 20, max 200).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ChatAnalyticsArgs {
+    /// Chat JID or phone number to analyze.
+    pub chat_jid: String,
+    /// Optional lookback window in days (omit for all history).
+    pub days: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExportChatArgs {
+    /// Chat JID or phone number to export.
+    pub chat_jid: String,
+    /// Output format: `"markdown"` (default), `"jsonl"`, or `"txt"`.
+    pub format: Option<String>,
+    /// Optional ISO-8601 start timestamp.
+    pub after: Option<String>,
+    /// Optional ISO-8601 end timestamp.
+    pub before: Option<String>,
+    /// Max messages to include (default 200, max 5000).
+    pub max_messages: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SendStickerArgs {
+    /// Recipient phone number or JID.
+    pub recipient: String,
+    /// Absolute path to a local `.webp` sticker file (<= 1 MiB).
+    pub media_path: String,
+    /// Optional local audio clip path (<= 1 MiB) for an audio sticker.
+    pub audio_path: Option<String>,
+    /// Optional message ID to quote within the target chat.
+    pub reply_to_message_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RejectCallArgs {
+    /// Incoming call ID from `list_calls` or live webhook.
+    pub call_id: String,
+    /// Caller phone number or JID.
+    pub caller_jid: String,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct CreateCallLinkArgs {
+    /// Call link type: `"voice"` (default) or `"video"`.
+    pub media: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ManageLabelArgs {
+    /// Action: `"create"`, `"update"`, or `"delete"`.
+    pub action: String,
+    /// Label ID (required for update/delete; auto-assigned on create when omitted).
+    pub label_id: Option<String>,
+    /// Label display name (required for create/update).
+    pub name: Option<String>,
+    /// Optional WhatsApp label color index.
+    pub color: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetChatLabelsArgs {
+    /// Target chat JID or phone number.
+    pub chat_jid: String,
+    /// Action: `"add"` or `"remove"`.
+    pub action: String,
+    /// One or more Business label IDs.
+    pub label_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UpdateGroupSettingsArgs {
+    /// Target WhatsApp group JID (`...@g.us`).
+    pub group_jid: String,
+    /// When true, only admins can post messages.
+    pub announce_only: Option<bool>,
+    /// When true, only admins can edit group info.
+    pub locked_info: Option<bool>,
+    /// Disappearing messages timer in seconds (`0` disables; e.g. `86400`, `604800`, `7776000`).
+    pub ephemeral_seconds: Option<u32>,
+    /// Require admin approval for new members.
+    pub membership_approval: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct HandleGroupRequestsArgs {
+    /// Target WhatsApp group JID (`...@g.us`).
+    pub group_jid: String,
+    /// Action: `"approve"` or `"reject"`.
+    pub action: String,
+    /// Requester phone numbers or JIDs.
+    pub participants: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct JoinGroupInviteArgs {
+    /// WhatsApp group invite code or `chat.whatsapp.com/...` URL.
+    pub invite: String,
+    /// Inspect group metadata without joining (default false).
+    pub preview_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ManageCommunityArgs {
+    /// Action: `"create"`, `"create_subgroup"`, `"link_subgroups"`, `"unlink_subgroups"`, or `"deactivate"`.
+    pub action: String,
+    /// Community parent JID (`...@g.us`, required except for `create`).
+    pub community_jid: Option<String>,
+    /// Community or subgroup name (for `create` / `create_subgroup`).
+    pub name: Option<String>,
+    /// Optional community description (for `create`).
+    pub description: Option<String>,
+    /// Group JIDs to link or unlink.
+    pub subgroup_jids: Option<Vec<String>>,
+    /// Initial participant JIDs when creating a subgroup.
+    pub participants: Option<Vec<String>>,
+    /// Remove orphan members when unlinking subgroups (default false).
+    pub remove_orphan_members: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct NewsletterMessagesArgs {
+    /// WhatsApp Channel / Newsletter JID (`...@newsletter`).
+    pub newsletter_jid: String,
+    /// Number of recent posts to fetch (1-50, default 20).
+    pub count: Option<u32>,
+    /// Optional `server_id` pagination cursor to fetch older posts.
+    pub before_server_id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ScheduleMessageArgs {
+    /// Recipient phone number or JID.
+    pub recipient: String,
+    /// Message text to deliver at `send_at`.
+    pub message: String,
+    /// ISO-8601 future timestamp (provide either `send_at` or `delay_seconds`).
+    pub send_at: Option<String>,
+    /// Seconds from now before delivery (provide either `delay_seconds` or `send_at`).
+    pub delay_seconds: Option<u64>,
+    /// Optional message ID to quote within the target chat.
+    pub reply_to_message_id: Option<String>,
+    /// Optional mentioned JIDs (`@user`).
+    pub mentions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ListScheduledMessagesArgs {
+    /// Optional status filter: `"pending"`, `"sending"`, `"sent"`, `"cancelled"`, `"failed"`, or `"all"`.
+    pub status: Option<String>,
+    /// Max rows to return (default 25, max 200).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CancelScheduledMessageArgs {
+    /// Scheduled message UUID to cancel.
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OutboundKillSwitchArgs {
+    /// `true` pauses all outbound WhatsApp writes immediately; `false` resumes normal delivery.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Serialize)]

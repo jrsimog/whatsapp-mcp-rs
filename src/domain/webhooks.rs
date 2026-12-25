@@ -189,6 +189,24 @@ pub fn verify_webhook_signature(
     }
 }
 
+/// Replay-resistant constant-time verification of `X-WA-Signature-256` enforcing `|now_unix - timestamp| <= max_skew_secs`.
+pub fn verify_webhook_signature_with_tolerance(
+    secret: &str,
+    timestamp: i64,
+    now_unix: i64,
+    max_skew_secs: i64,
+    body: &[u8],
+    supplied_header: &str,
+) -> bool {
+    let Ok(max_skew) = u64::try_from(max_skew_secs) else {
+        return false;
+    };
+    if now_unix.abs_diff(timestamp) > max_skew {
+        return false;
+    }
+    verify_webhook_signature(secret, timestamp, body, supplied_header)
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -415,6 +433,66 @@ mod tests {
             &sig
         ));
         assert!(!verify_webhook_signature("super-secret", ts, b"{}", &sig));
+    }
+
+    #[test]
+    fn tolerance_verification_enforces_skew_and_resists_i64_extremes() {
+        let body = br#"{"event":"call"}"#;
+        let now = 1_765_000_000i64;
+        let sig_now = sign_webhook_payload("super-secret", now, body).unwrap();
+        assert!(verify_webhook_signature_with_tolerance(
+            "super-secret",
+            now,
+            now + 300,
+            300,
+            body,
+            &sig_now
+        ));
+        assert!(!verify_webhook_signature_with_tolerance(
+            "super-secret",
+            now,
+            now + 301,
+            300,
+            body,
+            &sig_now
+        ));
+        assert!(!verify_webhook_signature_with_tolerance(
+            "super-secret",
+            now,
+            now,
+            -1,
+            body,
+            &sig_now
+        ));
+
+        let sig_min = sign_webhook_payload("super-secret", i64::MIN, body).unwrap();
+        assert!(!verify_webhook_signature_with_tolerance(
+            "super-secret",
+            i64::MIN,
+            0,
+            300,
+            body,
+            &sig_min
+        ));
+        assert!(!verify_webhook_signature_with_tolerance(
+            "super-secret",
+            i64::MIN,
+            i64::MAX,
+            300,
+            body,
+            &sig_min
+        ));
+
+        let wrap_target = now.wrapping_sub(i64::MIN);
+        let sig_wrap = sign_webhook_payload("super-secret", wrap_target, body).unwrap();
+        assert!(!verify_webhook_signature_with_tolerance(
+            "super-secret",
+            wrap_target,
+            now,
+            300,
+            body,
+            &sig_wrap
+        ));
     }
 
     #[tokio::test]

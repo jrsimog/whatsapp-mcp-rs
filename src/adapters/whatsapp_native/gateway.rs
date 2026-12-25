@@ -2,9 +2,11 @@ use async_trait::async_trait;
 
 use super::NativeWhatsAppAdapter;
 use crate::domain::models::{
-    ActionResult, BlockedContactInfo, BusinessPayload, DownloadResult, GroupDetails, GroupInfo,
-    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary,
-    NumberCheckResult, PollResults, ProfilePictureInfo, RelinkStatus, SendResult,
+    ActionResult, BlockedContactInfo, BusinessPayload, CallLinkInfo, ChatLabelsSnapshot,
+    CommunitySummary, DownloadResult, GroupDetails, GroupInfo, GroupInviteOutcome,
+    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterMessageSummary,
+    NewsletterSummary, NumberCheckResult, PollResults, ProfilePictureInfo, RelinkStatus,
+    SendResult,
 };
 use crate::domain::telemetry::UsageSummary;
 use crate::domain::updater::{UpdateApplyResult, UpdateStatus};
@@ -59,8 +61,50 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
             .await
     }
 
+    async fn send_file_with_options(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        caption: Option<&str>,
+        reply_to_message_id: Option<&str>,
+        as_document: bool,
+        view_once: bool,
+    ) -> AppResult<SendResult> {
+        self.impl_send_file_with_options(
+            recipient,
+            media_path,
+            caption,
+            reply_to_message_id,
+            as_document,
+            view_once,
+        )
+        .await
+    }
+
     async fn send_audio(&self, recipient: &str, media_path: &str) -> AppResult<SendResult> {
         self.impl_send_audio(recipient, media_path).await
+    }
+
+    async fn send_audio_with_options(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        reply_to_message_id: Option<&str>,
+        view_once: bool,
+    ) -> AppResult<SendResult> {
+        self.impl_send_audio_with_options(recipient, media_path, reply_to_message_id, view_once)
+            .await
+    }
+
+    async fn send_sticker(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        audio_path: Option<&str>,
+        reply_to_message_id: Option<&str>,
+    ) -> AppResult<SendResult> {
+        self.impl_send_sticker(recipient, media_path, audio_path, reply_to_message_id)
+            .await
     }
 
     async fn send_poll(
@@ -472,5 +516,109 @@ impl WhatsAppGateway for NativeWhatsAppAdapter {
 
     async fn apply_update(&self, confirm_restart: bool) -> AppResult<UpdateApplyResult> {
         self.impl_apply_update(confirm_restart).await
+    }
+
+    async fn reject_call(&self, call_id: &str, caller_jid: &str) -> AppResult<ActionResult> {
+        self.impl_reject_call(call_id, caller_jid).await
+    }
+
+    async fn create_call_link(&self, media: &str) -> AppResult<CallLinkInfo> {
+        self.impl_create_call_link(media).await
+    }
+
+    async fn list_labels(&self) -> AppResult<ChatLabelsSnapshot> {
+        self.impl_list_labels().await
+    }
+
+    async fn manage_label(
+        &self,
+        action: &str,
+        label_id: Option<&str>,
+        name: Option<&str>,
+        color: Option<i32>,
+    ) -> AppResult<ActionResult> {
+        self.impl_manage_label(action, label_id, name, color).await
+    }
+
+    async fn set_chat_labels(
+        &self,
+        chat_jid: &str,
+        action: &str,
+        label_ids: &[String],
+    ) -> AppResult<ActionResult> {
+        self.impl_set_chat_labels(chat_jid, action, label_ids).await
+    }
+
+    async fn update_group_settings(
+        &self,
+        group_jid: &str,
+        announce_only: Option<bool>,
+        locked_info: Option<bool>,
+        ephemeral_seconds: Option<u32>,
+        membership_approval: Option<bool>,
+    ) -> AppResult<ActionResult> {
+        self.impl_update_group_settings(
+            group_jid,
+            announce_only,
+            locked_info,
+            ephemeral_seconds,
+            membership_approval,
+        )
+        .await
+    }
+
+    async fn handle_group_membership_requests(
+        &self,
+        group_jid: &str,
+        action: &str,
+        participants: &[String],
+    ) -> AppResult<ActionResult> {
+        self.impl_handle_group_membership_requests(group_jid, action, participants)
+            .await
+    }
+
+    async fn join_group_by_invite(
+        &self,
+        invite: &str,
+        preview_only: bool,
+    ) -> AppResult<GroupInviteOutcome> {
+        self.impl_join_group_by_invite(invite, preview_only).await
+    }
+
+    async fn list_communities(&self) -> AppResult<Vec<CommunitySummary>> {
+        self.impl_list_communities().await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn manage_community(
+        &self,
+        action: &str,
+        community_jid: Option<&str>,
+        name: Option<&str>,
+        description: Option<&str>,
+        subgroup_jids: &[String],
+        participants: &[String],
+        remove_orphan_members: bool,
+    ) -> AppResult<ActionResult> {
+        self.impl_manage_community(
+            action,
+            community_jid,
+            name,
+            description,
+            subgroup_jids,
+            participants,
+            remove_orphan_members,
+        )
+        .await
+    }
+
+    async fn get_newsletter_messages(
+        &self,
+        newsletter_jid: &str,
+        count: u32,
+        before_server_id: Option<u64>,
+    ) -> AppResult<Vec<NewsletterMessageSummary>> {
+        self.impl_get_newsletter_messages(newsletter_jid, count, before_server_id)
+            .await
     }
 }

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "whatsapp-mcp-rs"
+version = "0.5.0"
+description = "Zero-dependency PyPI wrapper for the official whatsapp-mcp-rs native Rust WhatsApp daemon and MCP server."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  { name = "José Ramón Simó", email = "jrsimog@users.noreply.github.com" },
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Rust",
+  "Topic :: Communications :: Chat",
+  "Topic :: Security",
+]
+keywords = [
+  "mcp",
+  "model-context-protocol",
+  "whatsapp",
+  "ai-agent",
+  "sqlite",
+  "fts5",
+  "security",
+]
+dependencies = []
+
+[project.scripts]
+whatsapp-mcp-rs = "whatsapp_mcp_rs.cli:main"
+
+[project.urls]
+Homepage = "https://jrsimog.github.io/whatsapp-mcp-rs/"
+Repository = "https://github.com/jrsimog/whatsapp-mcp-rs"
+Issues = "https://github.com/jrsimog/whatsapp-mcp-rs/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/whatsapp_mcp_rs"]

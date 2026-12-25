@@ -40,6 +40,10 @@ pub struct SendPayload {
     pub mentions: Option<Vec<String>>,
     #[serde(default)]
     pub typing_seconds: u8,
+    #[serde(default)]
+    pub as_document: bool,
+    #[serde(default)]
+    pub view_once: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +73,10 @@ fn default_window_hours() -> u64 {
 pub struct SendAudioPayload {
     pub recipient: String,
     pub media_path: String,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub view_once: bool,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,9 +1,11 @@
 use async_trait::async_trait;
 
 use crate::domain::models::{
-    ActionResult, BlockedContactInfo, BusinessPayload, DownloadResult, GroupDetails, GroupInfo,
-    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary,
-    NumberCheckResult, PollResults, ProfilePictureInfo, RelinkStatus, SendResult,
+    ActionResult, BlockedContactInfo, BusinessPayload, CallLinkInfo, ChatLabelsSnapshot,
+    CommunitySummary, DownloadResult, GroupDetails, GroupInfo, GroupInviteOutcome,
+    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterMessageSummary,
+    NewsletterSummary, NumberCheckResult, OutboundSafetyStatus, PollResults, ProfilePictureInfo,
+    RelinkStatus, SendResult,
 };
 use crate::domain::telemetry::UsageSummary;
 use crate::domain::updater::{UpdateApplyResult, UpdateStatus};
@@ -42,7 +44,42 @@ pub trait WhatsAppGateway: Send + Sync {
         self.send_file(recipient, media_path, caption).await
     }
 
+    async fn send_file_with_options(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        caption: Option<&str>,
+        reply_to_message_id: Option<&str>,
+        _as_document: bool,
+        _view_once: bool,
+    ) -> AppResult<SendResult> {
+        self.send_file_with_reply(recipient, media_path, caption, reply_to_message_id)
+            .await
+    }
+
     async fn send_audio(&self, recipient: &str, media_path: &str) -> AppResult<SendResult>;
+
+    async fn send_audio_with_options(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        _reply_to_message_id: Option<&str>,
+        _view_once: bool,
+    ) -> AppResult<SendResult> {
+        self.send_audio(recipient, media_path).await
+    }
+
+    async fn send_sticker(
+        &self,
+        _recipient: &str,
+        _media_path: &str,
+        _audio_path: Option<&str>,
+        _reply_to_message_id: Option<&str>,
+    ) -> AppResult<SendResult> {
+        Err(AppError::Gateway(
+            "send_sticker is not supported by this gateway".to_string(),
+        ))
+    }
 
     async fn send_poll(
         &self,
@@ -500,6 +537,120 @@ pub trait WhatsAppGateway: Send + Sync {
     async fn apply_update(&self, _confirm_restart: bool) -> AppResult<UpdateApplyResult> {
         Err(AppError::Gateway(
             "apply_update is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn reject_call(&self, _call_id: &str, _caller_jid: &str) -> AppResult<ActionResult> {
+        Err(AppError::Gateway(
+            "reject_call is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn create_call_link(&self, _media: &str) -> AppResult<CallLinkInfo> {
+        Err(AppError::Gateway(
+            "create_call_link is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn list_labels(&self) -> AppResult<ChatLabelsSnapshot> {
+        Err(AppError::Gateway(
+            "list_labels is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn manage_label(
+        &self,
+        _action: &str,
+        _label_id: Option<&str>,
+        _name: Option<&str>,
+        _color: Option<i32>,
+    ) -> AppResult<ActionResult> {
+        Err(AppError::Gateway(
+            "manage_label is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn set_chat_labels(
+        &self,
+        _chat_jid: &str,
+        _action: &str,
+        _label_ids: &[String],
+    ) -> AppResult<ActionResult> {
+        Err(AppError::Gateway(
+            "set_chat_labels is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn update_group_settings(
+        &self,
+        _group_jid: &str,
+        _announce_only: Option<bool>,
+        _locked_info: Option<bool>,
+        _ephemeral_seconds: Option<u32>,
+        _membership_approval: Option<bool>,
+    ) -> AppResult<ActionResult> {
+        Err(AppError::Gateway(
+            "update_group_settings is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn handle_group_membership_requests(
+        &self,
+        _group_jid: &str,
+        _action: &str,
+        _participants: &[String],
+    ) -> AppResult<ActionResult> {
+        Err(AppError::Gateway(
+            "handle_group_membership_requests is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn join_group_by_invite(
+        &self,
+        _invite: &str,
+        _preview_only: bool,
+    ) -> AppResult<GroupInviteOutcome> {
+        Err(AppError::Gateway(
+            "join_group_by_invite is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn list_communities(&self) -> AppResult<Vec<CommunitySummary>> {
+        Err(AppError::Gateway(
+            "list_communities is not supported by this gateway".to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn manage_community(
+        &self,
+        _action: &str,
+        _community_jid: Option<&str>,
+        _name: Option<&str>,
+        _description: Option<&str>,
+        _subgroup_jids: &[String],
+        _participants: &[String],
+        _remove_orphan_members: bool,
+    ) -> AppResult<ActionResult> {
+        Err(AppError::Gateway(
+            "manage_community is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn get_newsletter_messages(
+        &self,
+        _newsletter_jid: &str,
+        _count: u32,
+        _before_server_id: Option<u64>,
+    ) -> AppResult<Vec<NewsletterMessageSummary>> {
+        Err(AppError::Gateway(
+            "get_newsletter_messages is not supported by this gateway".to_string(),
+        ))
+    }
+
+    async fn set_outbound_kill_switch(&self, _enabled: bool) -> AppResult<OutboundSafetyStatus> {
+        Err(AppError::Gateway(
+            "set_outbound_kill_switch is not supported by this gateway".to_string(),
         ))
     }
 }

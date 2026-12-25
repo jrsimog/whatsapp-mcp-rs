@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>whatsapp-mcp-rs · Native Rust WhatsApp Daemon &amp; MCP Server</title>
+  <meta name="description" content="High-performance native Rust WhatsApp daemon and MCP 2026-07-28 server with 6.1 MB RAM, 5.70 ms cold start, SQLite WAL+FTS5 search, 14 defense-in-depth security layers, 87 tools, and 100/100 pactox contract audit.">
+  <link rel="canonical" href="https://jrsimog.github.io/whatsapp-mcp-rs/">
+  <link rel="icon" type="image/png" href="./assets/logo.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="./">
+        <img src="./assets/logo.png" alt="" width="32" height="32">
+        <span>whatsapp-mcp-rs</span>
+        <span class="version-pill">v0.5.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#install">Install</a>
+        <a href="#security">Security</a>
+        <a href="#tools">87 Tools</a>
+        <a href="#profiles">Profiles</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="https://github.com/jrsimog/whatsapp-mcp-rs">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero" style="border-block-start:0">
+      <div class="eyebrow">Pure Rust 2024 · Zero Unsafe Code · MCP 2026-07-28</div>
+      <h1>WhatsApp for AI Agents, <span>Engineered Without Compromise.</span></h1>
+      <p class="hero-lead">
+        A single native Rust binary pairing directly over Signal &amp; Noise E2EE with <strong>6.1 MB</strong> of private RAM,
+        <strong>5.70 ms</strong> MCP startup, local SQLite WAL + FTS5 search, transparent <code>LID &lt;-&gt; PN</code> unification,
+        pure-Rust VoIP call control, durable scheduled outbox, 14 active defense-in-depth security controls, and continuous
+        <a href="https://github.com/jrsimog/pactox">pactox</a> MCP contract auditing.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#install">Quick Start in 30 Seconds</a>
+        <a class="btn btn-secondary" href="https://github.com/jrsimog/whatsapp-mcp-rs">View Source on GitHub</a>
+        <a class="btn btn-secondary" href="./llms.txt">Agent Guide (llms.txt)</a>
+        <a class="badge-link" href="https://github.com/jrsimog/pactox"><img src="./assets/pactox-badge.svg" alt="Audited by pactox" width="80" height="20"></a>
+      </div>
+
+      <div class="metrics-grid" aria-label="Verified runtime metrics">
+        <div class="metric-card">
+          <div class="metric-value">6.1 MB</div>
+          <div class="metric-label">Private resident RAM (daemon)</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">5.70 ms</div>
+          <div class="metric-label">MCP stdio cold start &amp; handshake</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">87 Tools</div>
+          <div class="metric-label">8 modular toolsets + EN/ES discovery</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">100 / 100</div>
+          <div class="metric-label">MCP contract grade (<a href="https://github.com/jrsimog/pactox">pactox</a>)</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" aria-labelledby="install-heading">
+      <div class="section-header">
+        <h2 id="install-heading">Install From Your Preferred Registry</h2>
+        <p>Every channel verifies SHA-256 checksums over HTTPS or builds deterministically with <code>#![forbid(unsafe_code)]</code>.</p>
+      </div>
+
+      <div class="tabs">
+        <div class="tablist scroller" role="tablist" focusgroup="tablist nomemory" aria-label="Installation channels">
+          <button type="button" role="tab" id="tab-npx" aria-selected="true" focusgroupstart>npx (npm)</button>
+          <button type="button" role="tab" id="tab-uvx" aria-selected="false">uvx (PyPI)</button>
+          <button type="button" role="tab" id="tab-cargo" aria-selected="false">Cargo / binstall</button>
+          <button type="button" role="tab" id="tab-docker" aria-selected="false">Docker (GHCR)</button>
+          <button type="button" role="tab" id="tab-shell" aria-selected="false">Shell Installer</button>
+          <button type="button" role="tab" id="tab-mcp" aria-selected="false">MCP Config JSON</button>
+        </div>
+
+        <div class="tabpanel-stack">
+          <div role="tabpanel" aria-labelledby="tab-npx" tabindex="0">
+            <div class="panel-inner">
+              <p class="panel-caption">Zero-dependency Node.js launcher verifying <code>SHA256SUMS.txt</code> with constant-time comparison:</p>
+              <div class="copyable">
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="cmd-npx" aria-label="Copy npx install commands">
+                    <span class="icon" aria-hidden="true"></span>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre><code id="cmd-npx">npx -y whatsapp-mcp-rs daemon --store-dir ~/.config/whatsapp-mcp-rs/store
+npx -y whatsapp-mcp-rs mcp --store-dir ~/.config/whatsapp-mcp-rs/store</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-uvx" hidden="until-found">
+            <div class="panel-inner">
+              <p class="panel-caption">Zero-dependency Python stdlib launcher for <code>uvx</code>, <code>pipx</code>, and Python environments:</p>
+              <div class="copyable">
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="cmd-uvx" aria-label="Copy uvx install commands">
+                    <span class="icon" aria-hidden="true"></span>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre><code id="cmd-uvx">uvx whatsapp-mcp-rs daemon --store-dir ~/.config/whatsapp-mcp-rs/store
+uvx whatsapp-mcp-rs mcp --store-dir ~/.config/whatsapp-mcp-rs/store</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-cargo" hidden="until-found">
+            <div class="panel-inner">
+              <p class="panel-caption">Prebuilt instant binary via <code>cargo-binstall</code> or compiled from source via <code>crates.io</code>:</p>
+              <div class="copyable">
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="cmd-cargo" aria-label="Copy cargo install commands">
+                    <span class="icon" aria-hidden="true"></span>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre><code id="cmd-cargo">cargo binstall whatsapp-mcp-rs
+# Or compile from crates.io (Rust 1.95+)
+cargo install whatsapp-mcp-rs --locked</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-docker" hidden="until-found">
+            <div class="panel-inner">
+              <p class="panel-caption">Non-root multi-arch OCI container (<code>ffmpeg</code> &amp; <code>poppler-utils</code> preinstalled) published to GitHub Container Registry:</p>
+              <div class="copyable">
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="cmd-docker" aria-label="Copy Docker command">
+                    <span class="icon" aria-hidden="true"></span>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre><code id="cmd-docker">docker run -d --name whatsapp-daemon \
+  -p 127.0.0.1:18785:18785 \
+  -v whatsapp_store:/data \
+  ghcr.io/jrsimog/whatsapp-mcp-rs:0.5.0 daemon --store-dir /data</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-shell" hidden="until-found">
+            <div class="panel-inner">
+              <p class="panel-caption">Direct checksum-verified static release installer for Linux and macOS:</p>
+              <div class="copyable">
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="cmd-shell" aria-label="Copy shell installer command">
+                    <span class="icon" aria-hidden="true"></span>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre><code id="cmd-shell">curl -fsSL https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/install.sh | bash
+whatsapp-mcp-rs doctor</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div role="tabpanel" aria-labelledby="tab-mcp" hidden="until-found">
+            <div class="panel-inner">
+              <p class="panel-caption">Drop-in <code>mcpServers</code> snippet for Claude Desktop, Cursor, VS Code, Gemini CLI, or Windsurf:</p>
+              <div class="copyable">
+                <span class="copy">
+                  <button type="button" class="copy-button" command="--copy" commandfor="cmd-mcp-json" aria-label="Copy MCP client JSON configuration">
+                    <span class="icon" aria-hidden="true"></span>
+                  </button>
+                  <span class="tip" role="status"></span>
+                </span>
+                <pre><code id="cmd-mcp-json">{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "whatsapp-mcp-rs",
+        "mcp",
+        "--store-dir",
+        "/Users/you/.config/whatsapp-mcp-rs/store",
+        "--confirm-send"
+      ]
+    }
+  }
+}</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="security" aria-labelledby="security-heading">
+      <div class="section-header">
+        <h2 id="security-heading">14 Active Security, Anti-Ban &amp; Contract Defenses</h2>
+        <p>Built from day one around adversarial inbound messages, account longevity, zero-oracle privacy, and deterministic <a href="https://github.com/jrsimog/pactox">pactox</a> contract gates.</p>
+      </div>
+
+      <div class="cards-grid">
+        <article class="card">
+          <h3><span class="tag">Anti-Injection</span> Random-Nonce Fencing</h3>
+          <p>Strips invisible Unicode tag-block/BiDi spoofing and isolates untrusted chats, PDFs, and Whisper transcripts inside unforgeable per-call nonces.</p>
+        </article>
+        <article class="card">
+          <h3><span class="tag">Exfiltration Guard</span> Reply-Quote Isolation</h3>
+          <p>Validates every <code>reply_to_message_id</code> against target chat and <code>LID &lt;-&gt; PN</code> aliases, blocking cross-chat quote leaks.</p>
+        </article>
+        <article class="card">
+          <h3><span class="tag">Anti-Ban</span> Kill-Switch &amp; Circuit Breaker</h3>
+          <p>Runtime outbound kill-switch, per-minute and 24-hour caps with transient-error slot refunds, 3-strike 60s circuit breaker, and human jitter.</p>
+        </article>
+        <article class="card">
+          <h3><span class="tag">Zero-Oracle</span> Restricted Chat Locker</h3>
+          <p>PBKDF2-HMAC-SHA512 (600k rounds) secret code entered only in an out-of-band local browser window; locked chats never leak to AI prompts.</p>
+        </article>
+        <article class="card">
+          <h3><span class="tag">Scoped Auth</span> Dual Bearer Tokens</h3>
+          <p>Connect secondary or remote agents via <code>--read-only-api-token</code>, stripping mutating MCP routes while your primary client keeps full control.</p>
+        </article>
+        <article class="card">
+          <h3><span class="tag">Encrypted Vaults</span> AES-256-GCM Schema v2</h3>
+          <p>Export portable <code>.wmv</code> backups encrypted at rest with PBKDF2-HMAC-SHA256 + AES-256-GCM while keeping idempotent v1 merge support.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="tools" aria-labelledby="tools-heading">
+      <div class="section-header">
+        <h2 id="tools-heading">Complete WhatsApp Surface &amp; MCP 2026-07-28 Primitives</h2>
+        <p>Every capability runs natively in Rust with zero headless browsers, zero C audio codecs, and instant bilingual tool discovery.</p>
+      </div>
+
+      <div class="cards-grid">
+        <article class="card">
+          <h3>Triage, Analytics &amp; Export</h3>
+          <p><code>list_unanswered_chats</code> ranked by wait time, <code>get_chat_analytics</code> reply-latency and peak-hour telemetry, fuzzy accent-insensitive contact lookup, and <code>export_chat</code> in Markdown, JSONL, or TXT.</p>
+        </article>
+        <article class="card">
+          <h3>Durable SQLite Scheduled Outbox</h3>
+          <p><code>schedule_message</code>, <code>list_scheduled_messages</code>, and <code>cancel_scheduled_message</code> backed by atomic WAL transactions, crash recovery, and live kill-switch awareness.</p>
+        </article>
+        <article class="card">
+          <h3>Multimodal Media, Audio Stickers &amp; View-Once</h3>
+          <p>Inspect images, PDF pages, video keyframes, and Whisper transcripts inline; send static, animated, or native audio <code>.webp</code> stickers, uncompressed <code>as_document</code> files, and ephemeral <code>view_once</code> media.</p>
+        </article>
+        <article class="card">
+          <h3>Pure-Rust VoIP Call Control</h3>
+          <p>Reject incoming calls via <code>reject_call</code> or automatic <code>--auto-reject-calls</code>, emit signed call webhooks, and generate official voice or video links with <code>create_call_link</code>.</p>
+        </article>
+        <article class="card">
+          <h3>Communities, Governance &amp; Channels</h3>
+          <p>Manage Communities and subgroups, configure group announcement/ephemeral/approval rules, approve join requests, preview invite links, and read Channel posts safely.</p>
+        </article>
+        <article class="card">
+          <h3>Business Catalogs &amp; Chat Labels</h3>
+          <p>Inspect Business product catalogs, collections, and orders, and organize conversations with synced custom Business labels (<code>list_labels</code>, <code>manage_label</code>, <code>set_chat_labels</code>).</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="profiles" aria-labelledby="profiles-heading">
+      <div class="section-header">
+        <h2 id="profiles-heading">Token-Conscious Toolset Profiles</h2>
+        <p>Keep LLM context lean on every turn and discover specialized toolsets on demand in English or Spanish via <code>discover_tools</code>.</p>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="profiles-caption" class="table-wrapper">
+        <table>
+          <caption id="profiles-caption">Modular MCP toolset profiles and context token budgets</caption>
+          <thead>
+            <tr>
+              <th scope="col">Profile</th>
+              <th scope="col">Tools</th>
+              <th scope="col">Context Budget</th>
+              <th scope="col">CLI Flag</th>
+              <th scope="col">Primary Scope</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">lean</th>
+              <td>14</td>
+              <td>~2,100 tokens</td>
+              <td><code>--toolsets lean</code></td>
+              <td>Daily search, read, reply, voice notes, media inspection, and bilingual discovery</td>
+            </tr>
+            <tr>
+              <th scope="row">default</th>
+              <td>52</td>
+              <td>&lt; 9,500 tokens</td>
+              <td><code>--toolsets default</code></td>
+              <td>Core + messaging + media + admin, unanswered triage, analytics, export, stickers, call reject</td>
+            </tr>
+            <tr>
+              <th scope="row">+automation</th>
+              <td>+4</td>
+              <td>+~580 tokens</td>
+              <td><code>--toolsets default,automation</code></td>
+              <td>Durable SQLite scheduled outbox and runtime outbound kill-switch</td>
+            </tr>
+            <tr>
+              <th scope="row">+groups</th>
+              <td>+14</td>
+              <td>+~2,150 tokens</td>
+              <td><code>--toolsets default,groups</code></td>
+              <td>Group governance, join requests, invite links, Communities, and VoIP call links</td>
+            </tr>
+            <tr>
+              <th scope="row">+business</th>
+              <td>+6</td>
+              <td>+~860 tokens</td>
+              <td><code>--toolsets default,business</code></td>
+              <td>Business catalogs, collections, orders, and custom chat labels</td>
+            </tr>
+            <tr>
+              <th scope="row">all</th>
+              <td>86 / 87</td>
+              <td>Full catalog</td>
+              <td><code>--toolsets all</code></td>
+              <td>Every WhatsApp toolset (+ two-step <code>confirm_send</code> when <code>--confirm-send</code> is active)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="badge" aria-labelledby="badge-heading">
+      <div class="section-header">
+        <h2 id="badge-heading">Add the README Badge</h2>
+        <p>Building an agent workflow powered by <code>whatsapp-mcp-rs</code>? Reference the self-hosted SVG badge below.</p>
+      </div>
+
+      <div class="badge-box">
+        <div class="badge-preview">
+          <img src="./assets/badge.svg" alt="WhatsApp MCP: Native Rust v0.5.0" width="214" height="20">
+          <a class="badge-link" href="https://github.com/jrsimog/pactox"><img src="./assets/pactox-badge.svg" alt="MCP Contract Audited by pactox" width="80" height="20"></a>
+        </div>
+        <div class="copyable">
+          <span class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-badge" aria-label="Copy WhatsApp MCP Rust README badge">
+              <span class="icon" aria-hidden="true"></span>
+            </button>
+            <span class="tip" role="status"></span>
+          </span>
+          <pre><code id="cmd-badge">[![WhatsApp MCP Native Rust](https://jrsimog.github.io/whatsapp-mcp-rs/assets/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs)</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>MIT License · Built in pure Rust 2024 by <a href="https://github.com/jrsimog">jrsimog</a></div>
+      <div>
+        <a href="https://github.com/jrsimog/whatsapp-mcp-rs">Repository</a> ·
+        <a href="./llms.txt">llms.txt</a> ·
+        <a href="https://github.com/jrsimog/whatsapp-mcp-rs/security/advisories/new">Security</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

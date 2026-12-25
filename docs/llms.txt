@@ -1,0 +1,52 @@
+# whatsapp-mcp-rs
+
+> High-performance native Rust WhatsApp daemon and Model Context Protocol (MCP `2026-07-28`) server backed by pure-Rust Signal/Noise E2EE, SQLite WAL + FTS5 accent-folded search, transparent `LID <-> PN` conversation unification, multimodal media inspection, 14 defense-in-depth security layers, and continuous `100/100 (Grade A)` MCP contract auditing via `pactox`.
+
+- Version: `0.5.0`
+- License: MIT
+- Repository: https://github.com/jrsimog/whatsapp-mcp-rs
+- Documentation: https://jrsimog.github.io/whatsapp-mcp-rs/
+- MCP Registry Name: `io.github.jrsimog/whatsapp-mcp-rs`
+
+## Quick Installation
+
+- npm (`npx`): `npx -y whatsapp-mcp-rs mcp` (and `npx -y whatsapp-mcp-rs daemon`)
+- PyPI (`uvx`): `uvx whatsapp-mcp-rs mcp` (and `uvx whatsapp-mcp-rs daemon`)
+- Rust (`cargo` / `binstall`): `cargo binstall whatsapp-mcp-rs` or `cargo install whatsapp-mcp-rs`
+- Shell installer: `curl -fsSL https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/install.sh | bash`
+- Container (`GHCR`): `docker run --rm -i ghcr.io/jrsimog/whatsapp-mcp-rs:0.5.0 mcp`
+
+## Measured Runtime Footprint
+
+- Private resident RAM (`Private_Dirty`): `~6.1 MB`
+- MCP stdio cold start (`initialize` + `tools/list`): `~5.70 ms`
+- Local SQLite WAL + FTS5 query latency: sub-millisecond across tens of thousands of messages
+- Unsafe code: `0` (`#![forbid(unsafe_code)]`)
+
+## Toolsets (87 Bilingual EN/ES Tools)
+
+- `lean` (`14` tools, `~2,100` tokens/turn): daily read/send essentials + `discover_tools`
+- `default` (`52` tools, `< 9,500` tokens/turn): `core` + `messaging` + `media` + `admin` (unanswered triage, per-chat analytics, chat export, static/animated/audio `.webp` stickers, VoIP call rejection, multimodal media inspection, staged auto-updater)
+- `groups` (`14` opt-in tools): group metadata, governance (`announce_only`, `locked_info`, `ephemeral_seconds`, `membership_approval`), join requests, invite preview/join, Communities & subgroups, and official voice/video call links
+- `contacts` (`10` opt-in tools): address book, `IsOnWhatsApp` batch checks, blocklist, profile pictures, status/push-name, and WhatsApp Channels / Newsletters (`list_newsletters`, `manage_newsletter`, `get_newsletter_messages`)
+- `business` (`6` opt-in tools): Business catalogs, collections, orders, and custom Business chat labels (`list_labels`, `manage_label`, `set_chat_labels`)
+- `automation` (`4` opt-in tools): durable SQLite scheduled outbox (`schedule_message`, `list_scheduled_messages`, `cancel_scheduled_message`) and runtime `set_outbound_kill_switch`
+- `all` (`87` tools with `--confirm-send`, `86` without): enables every toolset
+
+## MCP `2026-07-28` Primitives
+
+- Resources: `whatsapp://health`, `whatsapp://chats/recent`, `whatsapp://chats/unread`, `whatsapp://outbox/scheduled` (with live `resources/subscribe` notifications)
+- Resource Templates: `whatsapp://chat/{jid}/messages`, `whatsapp://chat/{jid}/analytics`
+- Argument Completions: `completion/complete` for `jid`, `chat_jid`, `group_jid`, and `tone`
+- Prompts: `unread_digest`, `chat_summary`, `draft_reply`, `awaiting_replies`, `group_briefing`
+
+## Defense-in-Depth Security Highlights
+
+- Random-nonce untrusted content fencing (`--untrusted-fence compat|strict`), ANSI/Unicode-smuggling/homoglyph/Base64/hidden-CSS/remote-image-beacon defanging, attachment `filename` fencing, and anti-zip-bomb pure-Rust document extraction (`.pdf`, `.md`, `.txt`, `.json`, `.yaml`, `.toml`, `.docx`, `.odt`, `.rtf`, `.doc`, `.xlsx`, `.ods`, `.csv`, `.tsv`, `.xls`, `.pptx`, `.odp`, `.epub`, `.pub`)
+- Cross-chat reply-quote isolation (`cross_chat_quote_blocked`) preventing cross-conversation quote exfiltration
+- Zero-oracle restricted chat locker (`PBKDF2-HMAC-SHA512` 600,000 rounds + out-of-band `/unlock` browser window)
+- Runtime outbound kill-switch (`--kill-switch` / `set_outbound_kill_switch`), per-minute & 24h daily anti-ban send caps with transient-error slot refunds, 3-strike circuit breaker, and human-pacing jitter (`--send-jitter-ms`)
+- Scoped secondary read-only bearer token (`--read-only-api-token`) for `/api/*` and Streamable HTTP `/mcp`
+- Human-readable `--confirm-send` two-step drafts enriched with resolved contact/group names
+- Portable `.wmv` vaults with `SHA-256`, `HMAC-SHA256`, and `PBKDF2` + `AES-256-GCM` Schema `v2` authenticated encryption (`vault export --encrypt`)
+- Continuous MCP contract, multi-LLM JSON Schema compatibility, token-budget (`< 9,500` tokens/turn), and tool-poisoning SARIF auditing via `pactox` (https://github.com/jrsimog/pactox) against `mcp.lock.json` and `.pactox.toml`

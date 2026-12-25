@@ -1,6 +1,6 @@
 # Performance, Memory, and Telemetry Study
 
-Empirical baseline (`v0.3.0` / `v0.4.0` live 55,789-message corpus on Linux `x86_64`) paired with the automated Criterion microbenchmark, stress-test, and tool-selection evaluation suite on `main`.
+Empirical baseline (`v0.3.0` / `v0.4.0` live 55,789-message corpus on Linux `x86_64`) paired with the automated Criterion microbenchmark, stress-test, packaging-verifier, and 76-case bilingual tool-selection evaluation suite in `v0.5.0`.
 
 ## 1. Test Environment and Build Configuration (Empirical Baseline)
 
@@ -41,9 +41,9 @@ All live read benchmarks ran against an active multi-year SQLite store (`message
 
 ## 4. Measured Resource Consumption (`v0.3.0` / `v0.4.0` Baseline)
 
-| Artifact / Process Metric | v0.2.0 Baseline | v0.3.0 Release | Notes |
+| Artifact / Process Metric | v0.2.0 Baseline | v0.3.0 / v0.4.0 Release | Notes |
 | :--- | ---: | ---: | :--- |
-| Compiled release binary size | 46 MB | **25 MB** | 45.7% reduction via thin LTO + symbol stripping (`28 MB` on `v0.4.0`) |
+| Compiled release binary size | 46 MB | **25 to 28 MB** | ~40-45% reduction via thin LTO + symbol stripping |
 | Daemon `Private_Dirty` RAM | 5.18 MB | **6.12 to 6.38 MB** | Includes embedded `/mcp` HTTP transport, telemetry, and `AuditLogger` |
 | Daemon `PSS` / `RSS` | 28.6 MB / 31.2 MB | **23.0 MB / 25.6 MB** | `Pss_File` mmap reduced from 23.4 MB to 16.9 MB |
 | Daemon `systemd` cgroup `MemoryCurrent` | 6.16 MB | **8.93 MB** | `MemoryPeak`: 9.20 MB (`Swap`: **0 KB**) |
@@ -76,7 +76,7 @@ Measured live over 55,789 messages (`stdio` client round-trip, `include_context=
 1. **73% to 80% Token Reduction per Search:** Setting `include_context = false` by default, omitting `null` fields and internal CDN pointers (`direct_path`, `media_url`), and serializing compact JSON reduced typical 20-message `list_messages` payloads from **~41.5 KB (~10,400 tokens)** to **5.3 to 11.2 KB (~1,330 to 2,790 tokens)**.
 2. **Identity Completeness:** Bidirectional LID synchronization resolved **2,629 `@lid` mappings** automatically (up from `0` in `v0.2.0`) and filtered `status@broadcast` noise cleanly from `list_chats`.
 
-## 6. Automated Microbenchmark, Concurrency, and Eval Suite (`main`)
+## 6. Automated Microbenchmark, Concurrency, and Eval Suite (`v0.5.0`)
 
 ### Criterion Hot-Path Benchmarks (`benches/core_benchmarks.rs`)
 
@@ -94,10 +94,10 @@ Configured via `criterion = "0.5"` (`harness = false`) and executed in CI by `.g
 
 To keep read concurrency unblocked during bursts, `SqliteMessageStore` runs a dedicated writer alongside **2 to 6** `SQLITE_OPEN_READ_ONLY` WAL reader connections (`PRAGMA query_only = ON`, `PRAGMA temp_store = MEMORY`, idle-first `try_lock`) plus `read_async`/`write_async` blocking offload.
 
-The **10 tests** in `tests/stress_tests.rs` verify:
+The stress tests in `tests/stress_tests.rs` verify:
 - Concurrent PN/LID upserts alongside parallel FTS5 queries.
 - 20,000-message FTS5 query latency and locked-chat isolation.
-- Contended `OutboundRateLimiter`, in-flight locking, and `OutboundMutationGuard` deduplication.
+- Contended `OutboundRateLimiter`, `OutboundSafetyController` budgets, in-flight locking, and `OutboundMutationGuard` deduplication.
 - `SessionFileLock` mutual exclusion and release.
 - Concurrent HTTP `/api/health` reads and `/api/send` in-flight dedup.
 - `session.db` health diagnostics (`wa_app_version`, stuck `pending_e2ee_retries`).
@@ -108,35 +108,38 @@ The **10 tests** in `tests/stress_tests.rs` verify:
 | Profile (`--toolsets`) | Active Tools | Design Goal |
 | :--- | :---: | :--- |
 | **`lean`** (`compact`) | **14** | Lowest prompt schema footprint while keeping `discover_tools` enabled to look up any disabled tool on demand |
-| **`core`** | **17** | Strictly read-only search, diagnostics, calls, statuses, poll tallies, and locked-chat session control |
-| **`default`** (`core,messaging,media,admin`) | **47** (`48` with `--confirm-send`) | Full daily WhatsApp control without `groups`, `contacts`, or `business` schemas |
-| **`all`** | **67** (`68` with `--confirm-send`) | All 7 toolsets active |
+| **`core`** | **19** | Strictly read-only search, fuzzy contacts, unanswered triage, chat analytics, diagnostics, calls, statuses, poll tallies, and locked-chat session control |
+| **`default`** (`core,messaging,media,admin`) | **52** (`53` with `--confirm-send`) | Full daily WhatsApp control within the `< 9,500` token contract budget without `groups`, `contacts`, `business`, or `automation` schemas |
+| **`all`** | **86** (`87` with `--confirm-send`) | All 8 toolsets active |
 
-`tests/tool_selection_eval_tests.rs` validates two invariants on every CI run:
-1. Exact **1:1 catalog parity** between `TOOL_CATALOG` in `src/mcp/server/discovery.rs` and all **68** registered tools in `WhatsAppMcpServer::list_registered_tools()`.
-2. Bilingual English/Spanish ranking quality across **56 labeled queries** (`evals/tool_selection_eval.json`), asserting **>= 85% Top-1 accuracy** and **>= 96% Top-3 recall**.
+`tests/tool_selection_eval_tests.rs` and [`pactox`](https://github.com/jrsimog/pactox) (`.github/workflows/mcp-contract.yml`) validate three contract invariants on every CI run:
+1. Exact **1:1 catalog parity** between `TOOL_CATALOG` in `src/mcp/server/discovery.rs` and all **87** registered tools in `WhatsAppMcpServer::list_registered_tools()`.
+2. Bilingual English/Spanish ranking quality across **76 labeled queries** (`evals/tool_selection_eval.json`), asserting **>= 85% Top-1 accuracy** and **>= 96% Top-3 recall**.
+3. Deterministic live `stdio` contract audit via `pactox` against [`mcp.lock.json`](../mcp.lock.json) and [`.pactox.toml`](../.pactox.toml), sustaining **Score `100/100 (Grade A)`** at **`~9,447` tokens/turn** (under the `max_total = 9500` gate) with `0` schema compatibility or tool-poisoning findings.
 
 ## 7. Reproducibility and Ongoing Telemetry
 
-Run the full verification, stress, eval, and benchmark suites locally:
+Run the full verification, packaging, stress, eval, and benchmark suites locally:
 
 ```bash
-# 1. Full test suite (130 tests across unit + 7 integration test targets; or `cargo nextest run --profile ci --locked`)
-cargo test
+# 1. Full Rust test suite (or `cargo nextest run --profile ci --locked`)
+cargo test --locked
 
-# 2. Targeted synthetic performance, FTS5, CLI E2E, and stress checks
-cargo test --test storage_tests
-cargo test --test stress_tests
-cargo test --test cli_e2e_tests
-cargo test --test tool_selection_eval_tests
+# 2. Packaging wrapper test suites (npm & PyPI SHA-256 installer tests)
+(cd packaging/npm && npm test)
+(cd packaging/pypi && python3 -m unittest discover -s tests -p "test_*.py")
 
-# 3. Criterion hot-path microbenchmarks
+# 3. Deterministic MCP contract, multi-LLM schema, and token budget audit (pactox)
+cargo build --release --locked
+npx -y pactox check --stdio "./target/release/whatsapp-mcp-rs mcp" --config .pactox.toml
+
+# 4. Criterion hot-path microbenchmarks
 cargo bench --bench core_benchmarks
 
-# 4. Live Linux resource + store + security diagnostic check
+# 5. Live Linux resource + store + security diagnostic check
 whatsapp-mcp-rs doctor --store-dir ~/.config/whatsapp-mcp-rs/store
 
-# 5. Live consumption and per-tool latency/token table
+# 6. Live consumption and per-tool latency/token table
 whatsapp-mcp-rs stats --store-dir ~/.config/whatsapp-mcp-rs/store --window-hours 24
 ```
 
@@ -151,4 +154,4 @@ cat /proc/$(systemctl --user show whatsapp-mcp-rs.service -p MainPID --value)/sm
 
 - **FTS5 Chronological Sorting:** Ordering full-text matches by `m.timestamp DESC` requires SQLite to build a transient B-tree over matched rowids (`USE TEMP B-TREE FOR ORDER BY`). Narrowing queries with `chat_jid`, `after`, or specific multi-word terms avoids large sorts.
 - **OS-Specific Telemetry Granularity:** `/proc/self/*` `Private_Dirty`, `PSS`, `Threads`, and CPU tick collection is native to Linux (`#[cfg(target_os = "linux")]`). Non-Linux targets report disk metrics and `tool_usage` timings with `None` for kernel memory fields.
-- **External Media Binaries:** Core messaging and encrypted CDN downloads have zero runtime binary dependencies; PDF text extraction and page rendering invoke `pdftotext` and `pdftoppm` (`poppler-utils`), audio transcoding and video keyframe/metadata extraction invoke `ffmpeg` and `ffprobe`, and voice-note transcription invokes local `whisper` / `whisper-cli` / `faster-whisper` only when requested (`inline_image: true`, `extract_text: true`, or `transcribe: true`). Both `ffmpeg` and `poppler-utils` are bundled in the official Docker image.
+- **External Media Binaries:** Core messaging, stickers, view-once wrappers, scheduled outbox delivery, VoIP call rejection, encrypted vaults, CDN downloads, pure-Rust rich document extraction (`.md`, `.docx`/`.odt`/`.rtf`/`.doc`, `.xlsx`/`.ods`/`.csv`/`.tsv`/`.xls`, `.pptx`/`.odp`, `.epub`, `.pub`, `.txt`/`.json`/`.yaml`/`.toml`), and PDF structural metadata/stream fallback have zero runtime binary dependencies; full PDF layout text extraction and page rendering optionally invoke `pdftotext` and `pdftoppm` (`poppler-utils`), audio transcoding and video keyframe/metadata extraction invoke `ffmpeg` and `ffprobe`, and voice-note transcription invokes local `whisper` only when requested. Both `ffmpeg` and `poppler-utils` are bundled in the official Docker image.

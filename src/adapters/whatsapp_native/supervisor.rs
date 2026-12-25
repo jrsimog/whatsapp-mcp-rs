@@ -15,6 +15,7 @@ use whatsapp_rust::wacore::store::DevicePropsOverride;
 
 use super::NativeWhatsAppAdapter;
 use super::events::{ProtocolEventContext, handle_protocol_event};
+use super::retry_backend::SelfChatRetryBackend;
 use crate::domain::protocol::{BackoffPolicy, DevicePlatform, WaVersion};
 use crate::domain::security::{SessionFileLock, enforce_private_file};
 use crate::error::{AppError, AppResult};
@@ -132,15 +133,31 @@ impl NativeWhatsAppAdapter {
         relink_rx: &mut watch::Receiver<u64>,
     ) -> AppResult<bool> {
         crate::domain::security::enforce_private_dir(&self.config.store_dir)?;
+        if self.config.media_retention_days > 0 {
+            let media_dir = self.config.media_dir();
+            let retention_days = self.config.media_retention_days;
+            if let Ok(Ok(pruned)) = tokio::task::spawn_blocking(move || {
+                crate::domain::security::prune_expired_media_files(&media_dir, retention_days)
+            })
+            .await
+                && pruned > 0
+            {
+                info!(
+                    pruned,
+                    retention_days, "pruned expired downloaded media files"
+                );
+            }
+        }
         let session_path = self.config.session_db_path();
         let session_path_str = session_path
             .to_str()
             .ok_or_else(|| AppError::Validation("invalid UTF-8 session db path".to_string()))?;
 
-        let backend = SqliteStore::open(session_path_str)
+        let raw_backend = SqliteStore::open(session_path_str)
             .await
             .map_err(|e| AppError::Storage(format!("failed opening session store: {e}")))?;
         let _ = enforce_private_file(&session_path);
+        let backend = SelfChatRetryBackend::new(raw_backend).await;
         match self.store.sync_lid_mappings_from_session_db(&session_path) {
             Ok(n) if n > 0 => info!(count = n, "synchronized LID mappings from session.db"),
             Err(err) => warn!("failed initial LID sync from session.db: {err}"),
@@ -193,6 +210,8 @@ impl NativeWhatsAppAdapter {
             browser_base_url: self.config.local_browser_base_url(),
             session_db_path: self.config.session_db_path(),
             stealth_presence: self.config.stealth_presence,
+            auto_reject_calls: self.config.auto_reject_calls,
+            active_calls: self.active_calls.clone(),
             qr_visible: AtomicBool::new(false),
             webhooks,
         });

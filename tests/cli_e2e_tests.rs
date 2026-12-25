@@ -88,6 +88,7 @@ fn cli_vault_export_and_merge_roundtrip_and_tamper_rejection() {
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         })
         .expect("seed source message");
     drop(src_store);

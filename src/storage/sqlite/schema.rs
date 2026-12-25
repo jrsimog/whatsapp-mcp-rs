@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::SqliteMessageStore;
 use crate::error::AppResult;
@@ -52,6 +52,7 @@ impl SqliteMessageStore {
                 file_sha256 BLOB,
                 file_enc_sha256 BLOB,
                 file_length INTEGER,
+                sticker_audio_json TEXT,
                 PRIMARY KEY (id, chat_jid)
             );
 
@@ -129,6 +130,22 @@ impl SqliteMessageStore {
                 timestamp INTEGER NOT NULL,
                 PRIMARY KEY (message_id, chat_jid)
             );
+
+            CREATE TABLE IF NOT EXISTS scheduled_messages (
+                id TEXT PRIMARY KEY,
+                recipient TEXT NOT NULL,
+                recipient_name TEXT,
+                message TEXT NOT NULL,
+                reply_to_message_id TEXT,
+                mentions_json TEXT NOT NULL DEFAULT '[]',
+                send_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                sent_message_id TEXT,
+                last_error TEXT,
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -140,6 +157,7 @@ impl SqliteMessageStore {
             CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON messages(sender, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_media_ts ON messages(media_type, timestamp DESC) WHERE media_type IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_chats_last_time ON chats(last_message_time DESC);
             CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
             CREATE INDEX IF NOT EXISTS idx_lid_pn ON lid_mappings(pn_jid);
@@ -147,28 +165,80 @@ impl SqliteMessageStore {
             CREATE INDEX IF NOT EXISTS idx_tool_usage_ts ON tool_usage(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_tool_usage_tool ON tool_usage(tool);
             CREATE INDEX IF NOT EXISTS idx_calls_ts ON calls(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_scheduled_status_due ON scheduled_messages(status, send_at ASC);
+            "#,
+        )?;
 
+        Self::ensure_messages_fts(conn)?;
+        Ok(())
+    }
+
+    fn ensure_messages_fts(conn: &Connection) -> AppResult<()> {
+        let existing_ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let needs_migration = existing_ddl
+            .as_deref()
+            .is_some_and(|ddl| !ddl.to_ascii_lowercase().contains("filename"));
+        let was_missing = existing_ddl.is_none();
+
+        if needs_migration {
+            conn.execute_batch(
+                r#"
+                DROP TRIGGER IF EXISTS messages_ai;
+                DROP TRIGGER IF EXISTS messages_ad;
+                DROP TRIGGER IF EXISTS messages_au;
+                DROP TABLE IF EXISTS messages_fts;
+                "#,
+            )?;
+        }
+
+        conn.execute_batch(
+            r#"
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 content,
+                filename,
                 content='messages',
                 content_rowid='rowid',
                 tokenize='unicode61 remove_diacritics 2'
             );
 
             CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+                INSERT INTO messages_fts(rowid, content, filename)
+                VALUES (new.rowid, new.content, new.filename);
             END;
 
             CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+                INSERT INTO messages_fts(messages_fts, rowid, content, filename)
+                VALUES ('delete', old.rowid, old.content, old.filename);
             END;
 
             CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
-                INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+                INSERT INTO messages_fts(messages_fts, rowid, content, filename)
+                VALUES ('delete', old.rowid, old.content, old.filename);
+                INSERT INTO messages_fts(rowid, content, filename)
+                VALUES (new.rowid, new.content, new.filename);
             END;
             "#,
         )?;
+
+        if needs_migration || was_missing {
+            let has_rows: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM messages LIMIT 1)", [], |row| {
+                    row.get(0)
+                })?;
+            if has_rows {
+                conn.execute(
+                    "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')",
+                    [],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -239,6 +309,10 @@ impl SqliteMessageStore {
             (
                 "is_starred",
                 "ALTER TABLE messages ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "sticker_audio_json",
+                "ALTER TABLE messages ADD COLUMN sticker_audio_json TEXT",
             ),
         ];
 

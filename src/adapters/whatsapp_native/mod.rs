@@ -8,15 +8,19 @@ mod media_ops;
 mod ops_chats_social;
 mod ops_groups_contacts;
 mod ops_messaging;
+mod ops_v5;
+mod retry_backend;
 mod supervisor;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::watch;
+use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::{Client, Jid};
 
 use crate::config::AppConfig;
@@ -43,6 +47,7 @@ pub struct NativeWhatsAppAdapter {
     pub(super) updater: StagedUpdater,
     pub(super) shutdown_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
     pub(super) webhooks: Arc<RwLock<Option<WebhookDispatcher>>>,
+    pub(super) active_calls: Arc<RwLock<HashMap<String, (Jid, Jid)>>>,
 }
 
 impl NativeWhatsAppAdapter {
@@ -72,7 +77,19 @@ impl NativeWhatsAppAdapter {
             updater,
             shutdown_tx: Arc::new(RwLock::new(None)),
             webhooks: Arc::new(RwLock::new(None)),
+            active_calls: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    pub(super) fn download_limits(&self) -> DownloadLimits {
+        match self.config.max_media_mb.filter(|&mb| mb > 0) {
+            Some(mb) => {
+                let plain = mb.saturating_mul(1024 * 1024);
+                let wire = plain.saturating_add(1024 * 1024);
+                DownloadLimits::new(wire, plain)
+            }
+            None => DownloadLimits::default(),
+        }
     }
 
     pub fn attach_webhook_dispatcher(&self, dispatcher: WebhookDispatcher) {

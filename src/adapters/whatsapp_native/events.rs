@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeZone, Utc};
 use tracing::{error, info, warn};
@@ -39,8 +40,28 @@ pub(super) struct ProtocolEventContext {
     pub(super) browser_base_url: String,
     pub(super) session_db_path: PathBuf,
     pub(super) stealth_presence: bool,
+    pub(super) auto_reject_calls: bool,
+    pub(super) active_calls: Arc<RwLock<HashMap<String, (Jid, Jid)>>>,
     pub(super) qr_visible: AtomicBool,
     pub(super) webhooks: Option<WebhookDispatcher>,
+}
+
+fn cache_active_call(
+    slot: &RwLock<HashMap<String, (Jid, Jid)>>,
+    call_id: &str,
+    peer: Jid,
+    creator: Jid,
+) {
+    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(call_id.to_string(), (peer, creator));
+}
+
+fn clear_active_call(slot: &RwLock<HashMap<String, (Jid, Jid)>>, call_id: &str) {
+    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+    guard.remove(call_id);
 }
 
 fn emit_connection_webhook(webhooks: Option<&WebhookDispatcher>, state: &str, detail: &str) {
@@ -617,6 +638,22 @@ pub(super) async fn handle_protocol_event(
                     group_jid,
                     ..
                 } => {
+                    cache_active_call(
+                        &ctx.active_calls,
+                        call_id,
+                        call.from.clone(),
+                        call_creator.clone(),
+                    );
+                    let mut status = "incoming".to_string();
+                    if ctx.auto_reject_calls {
+                        match client.voip().reject(call).await {
+                            Ok(()) => {
+                                clear_active_call(&ctx.active_calls, call_id);
+                                status = "auto_rejected".to_string();
+                            }
+                            Err(err) => warn!(%err, %call_id, "auto-reject incoming call failed"),
+                        }
+                    }
                     let _ = store.upsert_call(&CallRecord {
                         call_id: call_id.clone(),
                         caller_jid: call_creator.to_string(),
@@ -624,9 +661,21 @@ pub(super) async fn handle_protocol_event(
                         group_jid: group_jid.as_ref().map(ToString::to_string),
                         is_video: *is_video,
                         is_group: group_jid.is_some(),
-                        status: "incoming".to_string(),
+                        status: status.clone(),
                         timestamp: ts,
                     });
+                    if let Some(ref wh) = ctx.webhooks {
+                        wh.emit(
+                            "call",
+                            serde_json::json!({
+                                "call_id": call_id,
+                                "caller_jid": call_creator.to_string(),
+                                "is_video": *is_video,
+                                "is_group": group_jid.is_some(),
+                                "status": status,
+                            }),
+                        );
+                    }
                 }
                 CallAction::OfferNotice {
                     call_id,
@@ -634,6 +683,22 @@ pub(super) async fn handle_protocol_event(
                     is_video,
                     is_group,
                 } => {
+                    cache_active_call(
+                        &ctx.active_calls,
+                        call_id,
+                        call.from.clone(),
+                        call_creator.clone(),
+                    );
+                    let mut status = "incoming".to_string();
+                    if ctx.auto_reject_calls {
+                        match client.voip().reject(call).await {
+                            Ok(()) => {
+                                clear_active_call(&ctx.active_calls, call_id);
+                                status = "auto_rejected".to_string();
+                            }
+                            Err(err) => warn!(%err, %call_id, "auto-reject call notice failed"),
+                        }
+                    }
                     let _ = store.upsert_call(&CallRecord {
                         call_id: call_id.clone(),
                         caller_jid: call_creator.to_string(),
@@ -641,9 +706,21 @@ pub(super) async fn handle_protocol_event(
                         group_jid: None,
                         is_video: *is_video,
                         is_group: *is_group,
-                        status: "incoming".to_string(),
+                        status: status.clone(),
                         timestamp: ts,
                     });
+                    if let Some(ref wh) = ctx.webhooks {
+                        wh.emit(
+                            "call",
+                            serde_json::json!({
+                                "call_id": call_id,
+                                "caller_jid": call_creator.to_string(),
+                                "is_video": *is_video,
+                                "is_group": *is_group,
+                                "status": status,
+                            }),
+                        );
+                    }
                 }
                 CallAction::Terminate {
                     call_id,
@@ -651,6 +728,7 @@ pub(super) async fn handle_protocol_event(
                     reason,
                     ..
                 } => {
+                    clear_active_call(&ctx.active_calls, call_id);
                     let status = match reason.as_deref() {
                         Some("accepted_elsewhere") => "accepted_elsewhere",
                         Some("rejected_elsewhere") => "rejected_elsewhere",
@@ -673,6 +751,7 @@ pub(super) async fn handle_protocol_event(
         }
         Event::MissedCall(missed) => {
             health.record_event("missed_call");
+            clear_active_call(&ctx.active_calls, &missed.call_id);
             let _ = store.upsert_call(&CallRecord {
                 call_id: missed.call_id.clone(),
                 caller_jid: missed.from.to_string(),
@@ -686,6 +765,7 @@ pub(super) async fn handle_protocol_event(
         }
         Event::CallEndedElsewhere(ended) => {
             health.record_event("call_ended_elsewhere");
+            clear_active_call(&ctx.active_calls, &ended.call_id);
             let _ = store.upsert_call(&CallRecord {
                 call_id: ended.call_id.clone(),
                 caller_jid: ended.from.to_string(),
@@ -825,6 +905,7 @@ fn upsert_from_fields(
         file_sha256: fields.file_sha256,
         file_enc_sha256: fields.file_enc_sha256,
         file_length: fields.file_length,
+        sticker_audio: fields.sticker_audio,
     }
 }
 

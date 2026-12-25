@@ -5,7 +5,7 @@ use rusqlite::{Connection, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::jid::normalize_recipient;
-use crate::domain::models::{ChatSummary, MessageRecord, ReactionRecord};
+use crate::domain::models::{ChatSummary, MessageRecord, ReactionRecord, StickerAudioMeta};
 use crate::error::AppResult;
 
 /// Stored poll creation metadata (including 32-byte message secret for voting and vote decryption).
@@ -94,6 +94,7 @@ pub struct UpsertMessage {
     pub file_sha256: Option<Vec<u8>>,
     pub file_enc_sha256: Option<Vec<u8>>,
     pub file_length: Option<u64>,
+    pub sticker_audio: Option<Box<StickerAudioMeta>>,
 }
 
 /// Serializable chat row for portable `vault export` / `vault merge`.
@@ -206,7 +207,8 @@ SELECT
     m.media_key,
     m.file_sha256,
     m.file_enc_sha256,
-    m.file_length
+    m.file_length,
+    m.sticker_audio_json
 FROM messages m
 LEFT JOIN lid_mappings lm_sender ON m.sender = lm_sender.lid
 LEFT JOIN lid_mappings lm_chat ON m.chat_jid = lm_chat.lid
@@ -374,25 +376,6 @@ pub(super) fn attach_reactions(conn: &Connection, records: &mut [MessageRecord])
     Ok(())
 }
 
-/// Safely quotes search tokens for SQLite FTS5 (`"term1" "term2"`).
-/// Returns `None` if the query has no alphanumeric characters (fallback to `LIKE`).
-pub(super) fn build_fts_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split_whitespace()
-        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
-        .map(|t| {
-            let escaped = t.replace('"', "\"\"");
-            format!("\"{escaped}\"")
-        })
-        .collect();
-
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" "))
-    }
-}
-
 pub(super) fn ts_to_utc(secs: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(secs, 0).single().unwrap_or_else(Utc::now)
 }
@@ -405,6 +388,13 @@ pub(super) fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRecord> 
     let is_forwarded: i64 = row.get(14)?;
     let is_starred: i64 = row.get(15)?;
     let file_length: Option<i64> = row.get(21)?;
+    let sticker_audio_raw: Option<String> = row.get(22)?;
+    let sticker_audio = sticker_audio_raw
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str::<StickerAudioMeta>(s).ok())
+        .map(Box::new);
+    let has_sticker_audio = sticker_audio.is_some();
 
     Ok(MessageRecord {
         id: row.get(0)?,
@@ -423,6 +413,7 @@ pub(super) fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRecord> 
         is_deleted: is_deleted != 0,
         is_forwarded: is_forwarded != 0,
         is_starred: is_starred != 0,
+        has_sticker_audio,
         reactions: Vec::new(),
         direct_path: row.get(16)?,
         media_url: row.get(17)?,
@@ -430,6 +421,7 @@ pub(super) fn map_message_row(row: &Row<'_>) -> rusqlite::Result<MessageRecord> 
         file_sha256: row.get(19)?,
         file_enc_sha256: row.get(20)?,
         file_length: file_length.and_then(|v| u64::try_from(v).ok()),
+        sticker_audio,
     })
 }
 

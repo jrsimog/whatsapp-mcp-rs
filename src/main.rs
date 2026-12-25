@@ -15,6 +15,7 @@ use whatsapp_mcp_rs::config::{
     AppConfig, DEFAULT_API_BIND, DEFAULT_API_URL, QrMode, ToolsetsFilter,
 };
 use whatsapp_mcp_rs::daemon::http_api::build_router_full_with_chat_lock;
+use whatsapp_mcp_rs::daemon::scheduler::spawn_scheduled_outbox_worker;
 use whatsapp_mcp_rs::domain::browser::{BrowserChoice, DEFAULT_BROWSER, detect_installed_browsers};
 use whatsapp_mcp_rs::domain::chat_lock::{
     CHAT_LOCK_META_KEY, DEFAULT_UNLOCK_TTL_SECS, StoredSecretCode,
@@ -28,7 +29,7 @@ use whatsapp_mcp_rs::domain::security::{
     write_active_api_url,
 };
 use whatsapp_mcp_rs::domain::telemetry::{AuditLogger, UsageSummary};
-use whatsapp_mcp_rs::domain::vault::{export_vault, merge_vault};
+use whatsapp_mcp_rs::domain::vault::{export_vault_with_options, merge_vault};
 use whatsapp_mcp_rs::domain::webhooks::{WebhookConfig, WebhookDispatcher};
 use whatsapp_mcp_rs::mcp::server::WhatsAppMcpServer;
 use whatsapp_mcp_rs::ports::gateway::WhatsAppGateway;
@@ -59,6 +60,9 @@ struct DaemonCliArgs {
     /// Optional bearer token protecting `/api/*` and `/mcp` (defaults to `store/.api_token`).
     #[arg(long, env = "WA_MCP_API_TOKEN")]
     api_token: Option<String>,
+    /// Optional secondary bearer token granting hard read-only access to `/api/*` and `/mcp`.
+    #[arg(long, env = "WA_MCP_READ_ONLY_API_TOKEN")]
+    read_only_api_token: Option<String>,
     /// Optional WhatsApp Web version override (`MAJOR.MINOR.PATCH`).
     #[arg(long, env = "WA_VERSION")]
     wa_version: Option<String>,
@@ -104,13 +108,31 @@ struct DaemonCliArgs {
     /// Anti-ban rate limit for outbound sends per minute (`0` disables limit; default 30).
     #[arg(long, env = "WA_MAX_SENDS_PER_MINUTE", default_value_t = 30)]
     max_sends_per_minute: u32,
+    /// Optional 24-hour anti-ban ceiling on outbound sends (`0` disables daily limit).
+    #[arg(long, env = "WA_MAX_SENDS_PER_DAY", default_value_t = 0)]
+    max_sends_per_day: u32,
+    /// Engage the runtime outbound send kill-switch on startup (`true` pauses all writes).
+    #[arg(long, env = "WA_KILL_SWITCH", default_value_t = false)]
+    kill_switch: bool,
+    /// Optional randomized human-pacing jitter before outbound sends in milliseconds (`0` disables).
+    #[arg(long, env = "WA_SEND_JITTER_MS", default_value_t = 0)]
+    send_jitter_ms: u64,
+    /// Maximum inbound/outbound media attachment size in MiB (`0` disables cap; default 64).
+    #[arg(long, env = "WA_MAX_MEDIA_MB", default_value_t = 64)]
+    max_media_mb: u64,
+    /// Automatic local media retention window in days (`0` keeps downloaded media indefinitely).
+    #[arg(long, env = "WA_MEDIA_RETENTION_DAYS", default_value_t = 0)]
+    media_retention_days: u32,
+    /// Automatically reject incoming WhatsApp voice/video calls over pure-Rust VoIP signaling.
+    #[arg(long, env = "WA_AUTO_REJECT_CALLS", default_value_t = false)]
+    auto_reject_calls: bool,
     /// Cooldown window in seconds blocking consecutive duplicate sends to the same chat (`0` disables; default 30).
     #[arg(long, env = "WA_DEDUP_WINDOW_SECS", default_value_t = 30)]
     dedup_window_secs: u64,
     /// Advertise online presence on connect instead of stealth `unavailable` presence.
     #[arg(long, env = "WA_ONLINE_PRESENCE", default_value_t = false)]
     online_presence: bool,
-    /// Comma-separated MCP toolsets for `/mcp` (`default`, `lean`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business`).
+    /// Comma-separated MCP toolsets for `/mcp` (`default`, `lean`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business,automation`).
     #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "default")]
     toolsets: String,
     /// Expose Streamable HTTP MCP endpoint on `/mcp` protected by Bearer auth.
@@ -175,10 +197,22 @@ enum Command {
         /// Anti-ban rate limit for outbound sends per minute (`0` disables limit; default 30).
         #[arg(long, env = "WA_MAX_SENDS_PER_MINUTE", default_value_t = 30)]
         max_sends_per_minute: u32,
+        /// Optional 24-hour anti-ban ceiling on outbound sends (`0` disables daily limit).
+        #[arg(long, env = "WA_MAX_SENDS_PER_DAY", default_value_t = 0)]
+        max_sends_per_day: u32,
+        /// Engage the runtime outbound send kill-switch on startup (`true` pauses all writes).
+        #[arg(long, env = "WA_KILL_SWITCH", default_value_t = false)]
+        kill_switch: bool,
+        /// Optional randomized human-pacing jitter before outbound sends in milliseconds (`0` disables).
+        #[arg(long, env = "WA_SEND_JITTER_MS", default_value_t = 0)]
+        send_jitter_ms: u64,
+        /// Maximum outbound media attachment size in MiB (`0` disables cap; default 64).
+        #[arg(long, env = "WA_MAX_MEDIA_MB", default_value_t = 64)]
+        max_media_mb: u64,
         /// Cooldown window in seconds blocking consecutive duplicate sends to the same chat (`0` disables; default 30).
         #[arg(long, env = "WA_DEDUP_WINDOW_SECS", default_value_t = 30)]
         dedup_window_secs: u64,
-        /// Comma-separated MCP toolsets (`default`, `lean`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business`).
+        /// Comma-separated MCP toolsets (`default`, `lean`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business,automation`).
         #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "default")]
         toolsets: String,
         /// Prompt-injection fencing mode for inbound text (`compat`, `strict`, or `off`).
@@ -234,7 +268,7 @@ enum Command {
         /// Optional bearer token (defaults to reading `store/.api_token` if present).
         #[arg(long, env = "WA_MCP_API_TOKEN")]
         api_token: Option<String>,
-        /// Unlock duration in seconds (min 180 = 3 min, default 360 = 6 min, max 900 = 15 min).
+        /// Unlock duration in seconds (min 180 = 3 min, default 360 = 6 min, max 86400 = 24 h).
         #[arg(long, default_value_t = DEFAULT_UNLOCK_TTL_SECS)]
         ttl_seconds: u64,
     },
@@ -262,7 +296,7 @@ enum Command {
         #[arg(long, env = "WA_MCP_API_TOKEN")]
         api_token: Option<String>,
     },
-    /// Portable, SHA-256 / HMAC-SHA256 verified vault export and idempotent merge utilities.
+    /// Portable SHA-256 / HMAC-SHA256 / AES-256-GCM vault export and idempotent merge utilities.
     Vault {
         #[command(subcommand)]
         action: VaultCommand,
@@ -279,9 +313,12 @@ enum VaultCommand {
         /// Output file path for the portable vault bundle (written with `0600` permissions).
         #[arg(long)]
         output: PathBuf,
-        /// Optional passphrase for HMAC-SHA256 tamper authentication (prefer env `WA_VAULT_PASSPHRASE`).
+        /// Optional passphrase for HMAC-SHA256 tamper authentication or AES-256-GCM encryption (prefer env `WA_VAULT_PASSPHRASE`).
         #[arg(long, env = "WA_VAULT_PASSPHRASE")]
         passphrase: Option<String>,
+        /// Encrypt the vault payload at rest using PBKDF2-HMAC-SHA256 (600,000 rounds) + AES-256-GCM (requires passphrase).
+        #[arg(long, env = "WA_VAULT_ENCRYPT", default_value_t = false)]
+        encrypt: bool,
     },
     /// Verify and idempotently merge a `.wmv` vault bundle into the local `messages.db`.
     Merge {
@@ -291,7 +328,7 @@ enum VaultCommand {
         /// Input path to a `.wmv` vault bundle produced by `vault export`.
         #[arg(long)]
         input: PathBuf,
-        /// Optional passphrase matching an HMAC-SHA256 authenticated bundle (prefer env `WA_VAULT_PASSPHRASE`).
+        /// Optional passphrase matching an AES-256-GCM encrypted (v2) or HMAC-SHA256 authenticated (v1) bundle (prefer env `WA_VAULT_PASSPHRASE`).
         #[arg(long, env = "WA_VAULT_PASSPHRASE")]
         passphrase: Option<String>,
     },
@@ -309,6 +346,7 @@ async fn main() -> anyhow::Result<()> {
                 api_bind,
                 strict_port,
                 api_token,
+                read_only_api_token,
                 wa_version,
                 pair_phone,
                 device_name,
@@ -324,6 +362,12 @@ async fn main() -> anyhow::Result<()> {
                 confirm_send,
                 no_scrub,
                 max_sends_per_minute,
+                max_sends_per_day,
+                kill_switch,
+                send_jitter_ms,
+                max_media_mb,
+                media_retention_days,
+                auto_reject_calls,
                 dedup_window_secs,
                 online_presence,
                 toolsets,
@@ -336,11 +380,16 @@ async fn main() -> anyhow::Result<()> {
                 webhook_events,
                 webhook_include_content,
             } = *args;
+            let read_only_api_token = resolve_read_only_api_token(
+                read_only_api_token,
+                std::env::var("WA_MCP_READ_ONLY_TOKEN").ok(),
+            );
             run_daemon(DaemonOptions {
                 store_dir,
                 api_bind,
                 strict_port,
                 api_token,
+                read_only_api_token,
                 wa_version,
                 pair_phone,
                 device_name,
@@ -363,6 +412,12 @@ async fn main() -> anyhow::Result<()> {
                 webhook_events,
                 webhook_include_content,
                 max_sends_per_minute: (max_sends_per_minute > 0).then_some(max_sends_per_minute),
+                max_sends_per_day: (max_sends_per_day > 0).then_some(max_sends_per_day),
+                kill_switch,
+                send_jitter_ms: (send_jitter_ms > 0).then_some(send_jitter_ms),
+                max_media_mb: (max_media_mb > 0).then_some(max_media_mb),
+                media_retention_days,
+                auto_reject_calls,
                 dedup_window_secs: (dedup_window_secs > 0).then_some(dedup_window_secs),
                 stealth_presence: !online_presence,
                 toolsets,
@@ -381,6 +436,10 @@ async fn main() -> anyhow::Result<()> {
             confirm_send,
             no_scrub,
             max_sends_per_minute,
+            max_sends_per_day,
+            kill_switch,
+            send_jitter_ms,
+            max_media_mb,
             dedup_window_secs,
             toolsets,
             untrusted_fence,
@@ -397,6 +456,10 @@ async fn main() -> anyhow::Result<()> {
                 scrub_inbound: !no_scrub,
                 untrusted_fence,
                 max_sends_per_minute: (max_sends_per_minute > 0).then_some(max_sends_per_minute),
+                max_sends_per_day: (max_sends_per_day > 0).then_some(max_sends_per_day),
+                kill_switch,
+                send_jitter_ms: (send_jitter_ms > 0).then_some(send_jitter_ms),
+                max_media_mb: (max_media_mb > 0).then_some(max_media_mb),
                 dedup_window_secs: (dedup_window_secs > 0).then_some(dedup_window_secs),
                 toolsets,
             })
@@ -444,6 +507,7 @@ struct DaemonOptions {
     api_bind: String,
     strict_port: bool,
     api_token: Option<String>,
+    read_only_api_token: Option<String>,
     wa_version: Option<String>,
     pair_phone: Option<String>,
     device_name: Option<String>,
@@ -466,6 +530,12 @@ struct DaemonOptions {
     webhook_events: Option<String>,
     webhook_include_content: bool,
     max_sends_per_minute: Option<u32>,
+    max_sends_per_day: Option<u32>,
+    kill_switch: bool,
+    send_jitter_ms: Option<u64>,
+    max_media_mb: Option<u64>,
+    media_retention_days: u32,
+    auto_reject_calls: bool,
     dedup_window_secs: Option<u64>,
     stealth_presence: bool,
     toolsets: String,
@@ -484,6 +554,10 @@ struct McpOptions {
     scrub_inbound: bool,
     untrusted_fence: String,
     max_sends_per_minute: Option<u32>,
+    max_sends_per_day: Option<u32>,
+    kill_switch: bool,
+    send_jitter_ms: Option<u64>,
+    max_media_mb: Option<u64>,
     dedup_window_secs: Option<u64>,
     toolsets: String,
 }
@@ -510,6 +584,11 @@ fn build_security_policy(
     untrusted_fence: &str,
     allowed_hosts: AllowedHostsPolicy,
     max_sends_per_minute: Option<u32>,
+    max_sends_per_day: Option<u32>,
+    kill_switch: bool,
+    send_jitter_ms: Option<u64>,
+    max_media_mb: Option<u64>,
+    read_only_api_token: Option<&str>,
     dedup_window_secs: Option<u64>,
 ) -> anyhow::Result<SecurityPolicy> {
     let fence_mode = if !scrub_inbound {
@@ -528,6 +607,11 @@ fn build_security_policy(
         .with_fence_mode(fence_mode)
         .with_allowed_hosts(allowed_hosts)
         .with_max_sends_per_minute(max_sends_per_minute)
+        .with_max_sends_per_day(max_sends_per_day)
+        .with_send_jitter_ms(send_jitter_ms)
+        .with_kill_switch(kill_switch)
+        .with_max_media_mb(max_media_mb)
+        .with_read_only_api_token(read_only_api_token)
         .with_dedup_window_secs(dedup_window_secs);
     Ok(policy)
 }
@@ -588,6 +672,11 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         &opts.untrusted_fence,
         allowed_hosts,
         opts.max_sends_per_minute,
+        opts.max_sends_per_day,
+        opts.kill_switch,
+        opts.send_jitter_ms,
+        opts.max_media_mb,
+        opts.read_only_api_token.as_deref(),
         opts.dedup_window_secs,
     )?;
 
@@ -606,6 +695,7 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         api_url: format!("http://{bound_addr}"),
         strict_port: opts.strict_port,
         api_token: Some(token.clone()),
+        read_only_api_token: opts.read_only_api_token.clone(),
         wa_version: opts.wa_version,
         pair_phone: opts.pair_phone,
         device_name: resolved_device_name,
@@ -620,6 +710,12 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         confirm_send: opts.confirm_send,
         scrub_inbound: security.scrub_inbound,
         max_sends_per_minute: opts.max_sends_per_minute,
+        max_sends_per_day: opts.max_sends_per_day,
+        kill_switch: opts.kill_switch,
+        send_jitter_ms: opts.send_jitter_ms,
+        max_media_mb: opts.max_media_mb,
+        media_retention_days: opts.media_retention_days,
+        auto_reject_calls: opts.auto_reject_calls,
         dedup_window_secs: opts.dedup_window_secs,
         stealth_presence: opts.stealth_presence,
         toolsets: opts.toolsets,
@@ -667,6 +763,8 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
         info!(webhook_url = %wh_url, include_content = opts.webhook_include_content, "signed outbound webhook dispatcher enabled");
     }
 
+    let scheduler_store = store.clone();
+    let scheduler_security = security.clone();
     let router = build_router_full_with_chat_lock(
         adapter.clone(),
         pairing,
@@ -690,6 +788,15 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     adapter.attach_shutdown_tx(shutdown_tx.clone());
+
+    let scheduler_handle = spawn_scheduled_outbox_worker(
+        scheduler_store,
+        adapter.clone(),
+        scheduler_security,
+        adapter.chat_lock(),
+        std::time::Duration::from_secs(2),
+        shutdown_tx.subscribe(),
+    );
 
     let disable_update_check = std::env::var("WA_NO_UPDATE_CHECK")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -726,6 +833,7 @@ async fn run_daemon(opts: DaemonOptions) -> anyhow::Result<()> {
 
     let serve_result = server.await;
     let _ = shutdown_tx.send(true);
+    let _ = scheduler_handle.await;
     let _ = supervisor_handle.await;
     remove_active_api_url_if_matches(&opts.store_dir, &actual_url);
 
@@ -749,6 +857,11 @@ async fn run_mcp(opts: McpOptions) -> anyhow::Result<()> {
         &opts.untrusted_fence,
         AllowedHostsPolicy::default(),
         opts.max_sends_per_minute,
+        opts.max_sends_per_day,
+        opts.kill_switch,
+        opts.send_jitter_ms,
+        opts.max_media_mb,
+        None,
         opts.dedup_window_secs,
     )?;
 
@@ -1202,10 +1315,11 @@ fn run_vault(action: VaultCommand) -> anyhow::Result<()> {
             store_dir,
             output,
             passphrase,
+            encrypt,
         } => {
             let store = SqliteMessageStore::open(&store_dir.join("messages.db"))
                 .context("failed opening SQLite message store")?;
-            let report = export_vault(&store, &output, passphrase.as_deref())
+            let report = export_vault_with_options(&store, &output, passphrase.as_deref(), encrypt)
                 .context("vault export failed")?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
@@ -1245,5 +1359,70 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn resolve_read_only_api_token(
+    primary: Option<String>,
+    legacy_env: Option<String>,
+) -> Option<String> {
+    primary
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| legacy_env.filter(|s| !s.trim().is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_binds_canonical_read_only_api_token_and_vault_encrypt_env_vars() {
+        let cmd = Cli::command();
+        let daemon = cmd
+            .find_subcommand("daemon")
+            .expect("daemon subcommand must exist");
+        let ro_arg = daemon
+            .get_arguments()
+            .find(|a| a.get_id() == "read_only_api_token")
+            .expect("read_only_api_token argument must exist");
+        assert_eq!(
+            ro_arg.get_env().and_then(|v| v.to_str()),
+            Some("WA_MCP_READ_ONLY_API_TOKEN")
+        );
+
+        let vault = cmd
+            .find_subcommand("vault")
+            .expect("vault subcommand must exist");
+        let export = vault
+            .find_subcommand("export")
+            .expect("vault export subcommand must exist");
+        let enc_arg = export
+            .get_arguments()
+            .find(|a| a.get_id() == "encrypt")
+            .expect("encrypt argument must exist");
+        assert_eq!(
+            enc_arg.get_env().and_then(|v| v.to_str()),
+            Some("WA_VAULT_ENCRYPT")
+        );
+    }
+
+    #[test]
+    fn resolve_read_only_api_token_prefers_canonical_and_falls_back_to_legacy() {
+        assert_eq!(
+            resolve_read_only_api_token(
+                Some("primary-ro-token".to_string()),
+                Some("legacy".to_string())
+            ),
+            Some("primary-ro-token".to_string())
+        );
+        assert_eq!(
+            resolve_read_only_api_token(None, Some("legacy-ro-token".to_string())),
+            Some("legacy-ro-token".to_string())
+        );
+        assert_eq!(
+            resolve_read_only_api_token(Some("   ".to_string()), Some("   ".to_string())),
+            None
+        );
     }
 }

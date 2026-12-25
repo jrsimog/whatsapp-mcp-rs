@@ -12,7 +12,7 @@ use super::payloads::{
 };
 use super::{
     ApiError, ApiState, audit_http_mutation, check_api_chat_visible, check_api_read,
-    check_api_write, resolve_candidates, verify_bearer,
+    check_api_write, resolve_candidates, verify_bearer, verify_reply_quote_on_api,
 };
 use crate::error::AppError;
 
@@ -21,7 +21,10 @@ pub(super) async fn handle_health(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     verify_bearer(&state, &headers)?;
-    let health = state.gateway.health().await?;
+    let mut health = state.gateway.health().await?;
+    if health.outbound_safety.is_none() {
+        health.outbound_safety = Some(state.security.outbound_safety_status());
+    }
     Ok(Json(health))
 }
 
@@ -137,7 +140,11 @@ pub(super) async fn handle_send(
     let res: Result<_, ApiError> = async {
         check_api_write(&state, &payload.recipient)?;
         check_api_chat_visible(&state, &payload.recipient)?;
-        state.security.check_outbound_rate_limit()?;
+        verify_reply_quote_on_api(
+            &state,
+            &payload.recipient,
+            payload.reply_to_message_id.as_deref(),
+        )?;
 
         let media_path = payload
             .media_path
@@ -154,23 +161,46 @@ pub(super) async fn handle_send(
             (Some(path), caption) => {
                 let canon = state.security.check_send_file_allowed(path)?;
                 let safe = canon.to_string_lossy().to_string();
-                let dedup_key = format!("{}|{}", safe, caption.unwrap_or(""));
+                let dedup_key = format!(
+                    "{}|{}|{}|{}",
+                    safe,
+                    caption.unwrap_or(""),
+                    payload.as_document,
+                    payload.view_once
+                );
                 let in_flight = state.security.begin_outbound_mutation(
                     tool_name,
                     &payload.recipient,
                     &dedup_key,
                 )?;
-                let out = state
+                let permit = state.security.reserve_outbound_send()?;
+                if let Some(jitter) = state.security.compute_send_jitter() {
+                    tokio::time::sleep(jitter).await;
+                }
+                match state
                     .gateway
-                    .send_file_with_reply(
+                    .send_file_with_options(
                         &payload.recipient,
                         &safe,
                         caption,
                         payload.reply_to_message_id.as_deref(),
+                        payload.as_document,
+                        payload.view_once,
                     )
-                    .await?;
-                in_flight.mark_committed();
-                Ok(out)
+                    .await
+                {
+                    Ok(out) => {
+                        permit.mark_succeeded();
+                        in_flight.mark_committed();
+                        Ok(out)
+                    }
+                    Err(err) => {
+                        if matches!(err, AppError::Gateway(_) | AppError::Protocol(_)) {
+                            permit.mark_gateway_failure();
+                        }
+                        Err(err.into())
+                    }
+                }
             }
             (None, Some(text)) => {
                 let mentions = payload.mentions.unwrap_or_default();
@@ -178,7 +208,11 @@ pub(super) async fn handle_send(
                     state
                         .security
                         .begin_outbound_mutation(tool_name, &payload.recipient, text)?;
-                let out = state
+                let permit = state.security.reserve_outbound_send()?;
+                if let Some(jitter) = state.security.compute_send_jitter() {
+                    tokio::time::sleep(jitter).await;
+                }
+                match state
                     .gateway
                     .send_text(
                         &payload.recipient,
@@ -187,9 +221,20 @@ pub(super) async fn handle_send(
                         &mentions,
                         payload.typing_seconds,
                     )
-                    .await?;
-                in_flight.mark_committed();
-                Ok(out)
+                    .await
+                {
+                    Ok(out) => {
+                        permit.mark_succeeded();
+                        in_flight.mark_committed();
+                        Ok(out)
+                    }
+                    Err(err) => {
+                        if matches!(err, AppError::Gateway(_) | AppError::Protocol(_)) {
+                            permit.mark_gateway_failure();
+                        }
+                        Err(err.into())
+                    }
+                }
             }
             (None, None) => Err(AppError::Validation(
                 "either 'message' or 'media_path' must be provided".to_string(),
@@ -214,12 +259,40 @@ pub(super) async fn handle_send_audio(
     let res: Result<_, ApiError> = async {
         check_api_write(&state, &payload.recipient)?;
         check_api_chat_visible(&state, &payload.recipient)?;
-        state.security.check_outbound_rate_limit()?;
+        verify_reply_quote_on_api(
+            &state,
+            &payload.recipient,
+            payload.reply_to_message_id.as_deref(),
+        )?;
         let canon = state
             .security
             .check_send_file_allowed(&payload.media_path)?;
         let safe = canon.to_string_lossy().to_string();
-        Ok(state.gateway.send_audio(&payload.recipient, &safe).await?)
+        let permit = state.security.reserve_outbound_send()?;
+        if let Some(jitter) = state.security.compute_send_jitter() {
+            tokio::time::sleep(jitter).await;
+        }
+        match state
+            .gateway
+            .send_audio_with_options(
+                &payload.recipient,
+                &safe,
+                payload.reply_to_message_id.as_deref(),
+                payload.view_once,
+            )
+            .await
+        {
+            Ok(out) => {
+                permit.mark_succeeded();
+                Ok(out)
+            }
+            Err(err) => {
+                if matches!(err, AppError::Gateway(_) | AppError::Protocol(_)) {
+                    permit.mark_gateway_failure();
+                }
+                Err(err.into())
+            }
+        }
     }
     .await;
     audit_http_mutation(

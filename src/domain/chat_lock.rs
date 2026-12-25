@@ -19,10 +19,8 @@ pub const CHAT_LOCK_META_KEY: &str = "chat_lock_secret_code";
 pub const DEFAULT_UNLOCK_TTL_SECS: u64 = 360;
 /// Minimum allowed unlock TTL in seconds (3 minutes).
 pub const MIN_UNLOCK_TTL_SECS: u64 = 180;
-/// Maximum allowed unlock TTL in seconds (15 minutes).
-pub const MAX_UNLOCK_TTL_SECS: u64 = 900;
-/// Browser one-time unlock token lifetime in seconds (3 minutes).
-pub const BROWSER_TOKEN_TTL_SECS: u64 = 180;
+/// Maximum allowed unlock TTL in seconds (24 hours).
+pub const MAX_UNLOCK_TTL_SECS: u64 = 86_400;
 /// Brute-force lockout threshold and cooldown.
 const MAX_FAILED_ATTEMPTS: u32 = 5;
 const LOCKOUT_COOLDOWN_SECS: u64 = 60;
@@ -216,7 +214,7 @@ fn pbkdf2_hmac_sha384(password: &[u8], salt: &[u8], iterations: u32, dk_len: usi
 #[derive(Debug, Default)]
 struct ChatLockState {
     unlocked_until: Option<Instant>,
-    pending_token: Option<(String, Instant)>,
+    pending_token: Option<String>,
     pending_ttl_secs: u64,
     failed_attempts: u32,
     lockout_until: Option<Instant>,
@@ -262,24 +260,37 @@ impl ChatLockHub {
         }
     }
 
-    /// Creates a one-time browser unlock token valid for 3 minutes.
+    /// Issues or reuses the active single-use browser unlock token until consumed by unlock or cleared by `lock`.
     pub fn begin_browser_unlock(&self, ttl_secs: u64) -> String {
         let clamped_ttl = ttl_secs.clamp(MIN_UNLOCK_TTL_SECS, MAX_UNLOCK_TTL_SECS);
-        let token = Uuid::new_v4().to_string();
-        let expires = Instant::now() + Duration::from_secs(BROWSER_TOKEN_TTL_SECS);
         let mut guard = self.state.write().expect("chat lock hub poisoned");
-        guard.pending_token = Some((token.clone(), expires));
         guard.pending_ttl_secs = clamped_ttl;
+        if let Some(ref existing) = guard.pending_token {
+            return existing.clone();
+        }
+        let token = Uuid::new_v4().to_string();
+        guard.pending_token = Some(token.clone());
         token
+    }
+
+    /// Returns the pending browser unlock duration in seconds clamped to allowed bounds.
+    pub fn pending_ttl_secs(&self) -> u64 {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let raw = if guard.pending_ttl_secs > 0 {
+            guard.pending_ttl_secs
+        } else {
+            DEFAULT_UNLOCK_TTL_SECS
+        };
+        raw.clamp(MIN_UNLOCK_TTL_SECS, MAX_UNLOCK_TTL_SECS)
     }
 
     /// Validates a browser unlock token in constant time without consuming it yet.
     pub fn validate_browser_token(&self, token: &str) -> bool {
         let guard = self.state.read().expect("chat lock hub poisoned");
-        let Some((ref expected, expires)) = guard.pending_token else {
+        let Some(ref expected) = guard.pending_token else {
             return false;
         };
-        Instant::now() < expires && !token.is_empty() && constant_time_eq(expected, token)
+        !token.is_empty() && constant_time_eq(expected, token)
     }
 
     /// Returns remaining lockout cooldown seconds if currently in brute-force lockout.
@@ -389,6 +400,7 @@ impl ChatLockHub {
         let mut guard = self.state.write().expect("chat lock hub poisoned");
         guard.unlocked_until = None;
         guard.pending_token = None;
+        guard.pending_ttl_secs = 0;
         drop(guard);
         self.tx.send_replace(false);
     }
@@ -484,5 +496,28 @@ mod tests {
             .unwrap_err();
         assert!(lockout.to_string().contains("too many failed"));
         assert!(!hub_unconfigured.is_unlocked());
+    }
+
+    #[test]
+    fn hub_supports_up_to_24h_ttl_and_reuses_pending_browser_token_until_consumed() {
+        let stored = StoredSecretCode::create_local("clave-24h").unwrap();
+        let hub = ChatLockHub::new();
+
+        let tok_first = hub.begin_browser_unlock(360);
+        let tok_second = hub.begin_browser_unlock(86_400);
+        assert_eq!(tok_first, tok_second);
+        assert!(hub.validate_browser_token(&tok_first));
+
+        let granted = hub
+            .verify_and_unlock("clave-24h", &stored, Some(120_000))
+            .unwrap();
+        assert_eq!(granted, MAX_UNLOCK_TTL_SECS);
+        assert_eq!(MAX_UNLOCK_TTL_SECS, 86_400);
+        assert!(!hub.validate_browser_token(&tok_first));
+
+        hub.lock();
+        let tok_after_relock = hub.begin_browser_unlock(360);
+        assert_ne!(tok_first, tok_after_relock);
+        assert!(hub.validate_browser_token(&tok_after_relock));
     }
 }

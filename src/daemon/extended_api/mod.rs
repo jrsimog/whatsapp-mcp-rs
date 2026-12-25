@@ -3,6 +3,7 @@
 mod chats_messages;
 mod contacts_business;
 mod social_groups;
+mod v5_routes;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -78,6 +79,34 @@ pub fn mount_extended_routes(router: Router<ApiState>) -> Router<ApiState> {
         // Rich messaging: locations & contact cards
         .route("/api/send-location", post(handle_send_location))
         .route("/api/send-contact", post(handle_send_contact))
+        .route(
+            "/api/security/kill-switch",
+            post(v5_routes::handle_kill_switch),
+        )
+        .route("/api/send-sticker", post(v5_routes::handle_send_sticker))
+        .route("/api/call/reject", post(v5_routes::handle_reject_call))
+        .route("/api/call/link", post(v5_routes::handle_create_call_link))
+        .route("/api/labels", get(v5_routes::handle_list_labels))
+        .route("/api/label/manage", post(v5_routes::handle_manage_label))
+        .route("/api/chat/labels", post(v5_routes::handle_set_chat_labels))
+        .route(
+            "/api/group/settings",
+            post(v5_routes::handle_group_settings),
+        )
+        .route(
+            "/api/group/requests/handle",
+            post(v5_routes::handle_group_requests_action),
+        )
+        .route("/api/group/join", post(v5_routes::handle_join_group))
+        .route("/api/communities", get(v5_routes::handle_list_communities))
+        .route(
+            "/api/community/manage",
+            post(v5_routes::handle_manage_community),
+        )
+        .route(
+            "/api/newsletter/messages",
+            post(v5_routes::handle_newsletter_messages),
+        )
 }
 
 pub(super) fn check_write_global(state: &ApiState) -> Result<(), ApiError> {
