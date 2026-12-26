@@ -3,15 +3,21 @@ use std::time::Duration;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::domain::doc_extract::{
+    MAX_EXTRACTED_TEXT_BYTES, detect_rich_doc_format, extract_rich_document,
+    pdf_audit::audit_pdf_bytes,
+};
 use crate::domain::models::UntrustedContentReport;
-use crate::domain::security::{enforce_private_dir, protect_untrusted_content};
+use crate::domain::security::{
+    enforce_private_dir, protect_untrusted_content, protect_untrusted_document_with_signals,
+};
 use crate::error::{AppError, AppResult};
 
-const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024;
 const MAX_INLINE_MEDIA_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_PDF_TEXT_PAGES: u32 = 10;
 const MAX_PDF_RENDER_PAGES: u32 = 3;
@@ -121,13 +127,42 @@ pub async fn inspect_local_media(
     let security = match kind {
         "pdf" => {
             let max_pages = opts.max_pages.unwrap_or(MAX_PDF_TEXT_PAGES).clamp(1, 25);
-            let mut raw_text = String::new();
+            let pdf_audit = match read_bounded_bytes(&canon, 16 * 1024 * 1024).await {
+                Ok((pdf_bytes, _)) => {
+                    tokio::task::spawn_blocking(move || audit_pdf_bytes(&pdf_bytes))
+                        .await
+                        .unwrap_or_default()
+                }
+                Err(_) => Default::default(),
+            };
+
+            let mut combined_text = String::new();
             if opts.extract_text {
                 match extract_pdf_text(&canon, max_pages).await {
-                    Ok(txt) => raw_text = txt,
-                    Err(err) => {
-                        extraction_note = Some(format!("pdf text extraction unavailable: {err}"));
+                    Ok(txt) if !txt.is_empty() => combined_text = txt,
+                    Ok(_) => {
+                        if !pdf_audit.fallback_stream_text.is_empty() {
+                            combined_text = pdf_audit.fallback_stream_text.clone();
+                        }
                     }
+                    Err(err) => {
+                        if !pdf_audit.fallback_stream_text.is_empty() {
+                            combined_text = pdf_audit.fallback_stream_text.clone();
+                            append_note(
+                                &mut extraction_note,
+                                "pdftotext unavailable; used pure-Rust PDF stream fallback",
+                            );
+                        } else {
+                            extraction_note =
+                                Some(format!("pdf text extraction unavailable: {err}"));
+                        }
+                    }
+                }
+                if !pdf_audit.audit_appendix.is_empty() {
+                    if !combined_text.is_empty() {
+                        combined_text.push('\n');
+                    }
+                    combined_text.push_str(&pdf_audit.audit_appendix);
                 }
             }
 
@@ -149,7 +184,25 @@ pub async fn inspect_local_media(
                 }
             }
 
-            let protected = protect_untrusted_content("pdf", &raw_text, false);
+            let mut pdf_meta = pdf_audit.metadata_json;
+            let (protected, defanged, body_truncated) = protect_untrusted_document_with_signals(
+                "pdf",
+                &combined_text,
+                MAX_EXTRACTED_TEXT_BYTES,
+                false,
+                &pdf_audit.signals,
+            );
+            if let Some(obj) = pdf_meta.as_object_mut() {
+                obj.insert(
+                    "output_truncated".to_string(),
+                    serde_json::json!(body_truncated),
+                );
+                obj.insert(
+                    "remote_images_defanged".to_string(),
+                    serde_json::json!(defanged.remote_images_defanged),
+                );
+            }
+            metadata = Some(pdf_meta);
             if !protected.wrapped_text.is_empty() {
                 extracted_text = Some(protected.wrapped_text);
             }
@@ -247,8 +300,77 @@ pub async fn inspect_local_media(
                     Err(err) => append_note(&mut extraction_note, &err.to_string()),
                 }
             }
-            // Visual prompt-injection defense: images can embed adversarial text instructions.
             protect_untrusted_content("image", "", true).report
+        }
+        "markdown" | "text" | "word" | "spreadsheet" | "presentation" | "ebook" | "publisher" => {
+            if let Some(format) = detect_rich_doc_format(&mime, &canon)
+                && opts.extract_text
+            {
+                let max_read = format.max_read_bytes();
+                match read_bounded_bytes(&canon, max_read).await {
+                    Ok((raw_bytes, scan_truncated)) => {
+                        let extracted_res = tokio::task::spawn_blocking(move || {
+                            extract_rich_document(format, &raw_bytes, scan_truncated)
+                        })
+                        .await
+                        .map_err(|e| {
+                            AppError::Gateway(format!("document extraction worker failed: {e}"))
+                        })?;
+
+                        match extracted_res {
+                            Ok(res) => {
+                                if let Some(ref note) = res.doc.note {
+                                    append_note(&mut extraction_note, note);
+                                }
+                                let (protected, defanged, body_truncated) =
+                                    protect_untrusted_document_with_signals(
+                                        res.doc.source_kind,
+                                        &res.doc.raw_text,
+                                        MAX_EXTRACTED_TEXT_BYTES,
+                                        false,
+                                        &res.signals,
+                                    );
+                                let mut doc_meta = res.doc.metadata;
+                                if let Some(obj) = doc_meta.as_object_mut() {
+                                    obj.insert(
+                                        "output_truncated".to_string(),
+                                        serde_json::json!(body_truncated),
+                                    );
+                                    obj.insert(
+                                        "hidden_comments_surfaced".to_string(),
+                                        serde_json::json!(defanged.hidden_comments_surfaced),
+                                    );
+                                    obj.insert(
+                                        "remote_images_defanged".to_string(),
+                                        serde_json::json!(defanged.remote_images_defanged),
+                                    );
+                                }
+                                metadata = Some(doc_meta);
+                                if !protected.wrapped_text.is_empty() {
+                                    extracted_text = Some(protected.wrapped_text);
+                                }
+                                protected.report
+                            }
+                            Err(err) => {
+                                append_note(
+                                    &mut extraction_note,
+                                    &format!("document extraction rejected: {err}"),
+                                );
+                                protect_untrusted_content(kind, "", true).report
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        append_note(
+                            &mut extraction_note,
+                            &format!("document read failed: {err}"),
+                        );
+                        protect_untrusted_content(kind, "", false).report
+                    }
+                }
+            } else {
+                protect_untrusted_content(kind, "", false).report
+            }
         }
         _ => {
             let protected = protect_untrusted_content("document", "", false);
@@ -284,48 +406,110 @@ fn append_note(slot: &mut Option<String>, msg: &str) {
 }
 
 fn infer_mime(path: &Path, hint: Option<&str>) -> String {
-    if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
-        return h.to_ascii_lowercase();
+    let ext_mime = mime_from_extension(path);
+    if let Some(raw_hint) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw_hint.to_ascii_lowercase();
+        let base = lower.split(';').next().unwrap_or(&lower).trim();
+        let is_generic = matches!(base, "application/octet-stream" | "binary/octet-stream");
+        let is_plain_over_structured = base == "text/plain"
+            && matches!(
+                ext_mime,
+                Some(
+                    "text/markdown"
+                        | "application/json"
+                        | "application/yaml"
+                        | "application/toml"
+                        | "text/csv"
+                        | "text/tab-separated-values"
+                        | "application/rtf"
+                )
+            );
+        if !is_generic && !is_plain_over_structured {
+            return lower;
+        }
     }
+    ext_mime.unwrap_or("application/octet-stream").to_string()
+}
+
+fn mime_from_extension(path: &Path) -> Option<&'static str> {
     match path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("pdf") => "application/pdf",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("mp4" | "m4v") => "video/mp4",
-        Some("mov") => "video/quicktime",
-        Some("webm") => "video/webm",
-        Some("ogg" | "opus") => "audio/ogg",
-        Some("mp3") => "audio/mpeg",
-        Some("m4a") => "audio/mp4",
-        Some("wav") => "audio/wav",
-        _ => "application/octet-stream",
+        Some("pdf") => Some("application/pdf"),
+        Some("md" | "markdown" | "mdx" | "mkd") => Some("text/markdown"),
+        Some("txt" | "log") => Some("text/plain"),
+        Some("json") => Some("application/json"),
+        Some("yaml" | "yml") => Some("application/yaml"),
+        Some("toml") => Some("application/toml"),
+        Some("csv") => Some("text/csv"),
+        Some("tsv") => Some("text/tab-separated-values"),
+        Some("rtf") => Some("application/rtf"),
+        Some("doc") => Some("application/msword"),
+        Some("docx") => {
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        }
+        Some("odt") => Some("application/vnd.oasis.opendocument.text"),
+        Some("xls") => Some("application/vnd.ms-excel"),
+        Some("xlsx") => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        Some("ods") => Some("application/vnd.oasis.opendocument.spreadsheet"),
+        Some("ppt") => Some("application/vnd.ms-powerpoint"),
+        Some("pptx") => {
+            Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        }
+        Some("odp") => Some("application/vnd.oasis.opendocument.presentation"),
+        Some("epub") => Some("application/epub+zip"),
+        Some("pub") => Some("application/x-mspublisher"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("png") => Some("image/png"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        Some("mp4" | "m4v") => Some("video/mp4"),
+        Some("mov") => Some("video/quicktime"),
+        Some("webm") => Some("video/webm"),
+        Some("ogg" | "opus") => Some("audio/ogg"),
+        Some("mp3") => Some("audio/mpeg"),
+        Some("m4a") => Some("audio/mp4"),
+        Some("wav") => Some("audio/wav"),
+        _ => None,
     }
-    .to_string()
 }
 
 fn classify_media_kind(mime: &str, path: &Path) -> &'static str {
-    if mime == "application/pdf"
+    let base_mime = mime.split(';').next().unwrap_or(mime).trim();
+    if base_mime == "application/pdf"
         || path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
     {
         "pdf"
-    } else if mime.starts_with("image/") {
+    } else if let Some(fmt) = detect_rich_doc_format(base_mime, path) {
+        fmt.media_kind()
+    } else if base_mime.starts_with("image/") {
         "image"
-    } else if mime.starts_with("video/") {
+    } else if base_mime.starts_with("video/") {
         "video"
-    } else if mime.starts_with("audio/") {
+    } else if base_mime.starts_with("audio/") {
         "audio"
     } else {
         "document"
+    }
+}
+
+async fn read_bounded_bytes(path: &Path, max_bytes: usize) -> AppResult<(Vec<u8>, bool)> {
+    let file = tokio::fs::File::open(path).await?;
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut reader = file.take(cap);
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    reader.read_to_end(&mut buf).await?;
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        Ok((buf, true))
+    } else {
+        Ok((buf, false))
     }
 }
 

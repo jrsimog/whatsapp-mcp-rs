@@ -36,6 +36,7 @@ pub enum Toolset {
     Groups,
     Contacts,
     Business,
+    Automation,
 }
 
 impl Toolset {
@@ -47,9 +48,10 @@ impl Toolset {
             "admin" | "message_admin" => Ok(Self::Admin),
             "groups" | "group" => Ok(Self::Groups),
             "contacts" | "profile" | "social" => Ok(Self::Contacts),
-            "business" | "catalog" => Ok(Self::Business),
+            "business" | "catalog" | "labels" => Ok(Self::Business),
+            "automation" | "scheduler" | "outbox" => Ok(Self::Automation),
             other => Err(AppError::Validation(format!(
-                "unsupported toolset '{other}': expected default, all, core, messaging, media, admin, groups, contacts, or business"
+                "unsupported toolset '{other}': expected default, lean, all, core, messaging, media, admin, groups, contacts, business, or automation"
             ))),
         }
     }
@@ -96,12 +98,13 @@ impl ToolsetsFilter {
         }
     }
 
-    /// Enables every toolset including opt-in `groups`, `contacts`, and `business`.
+    /// Enables every toolset including opt-in `groups`, `contacts`, `business`, and `automation`.
     pub fn all() -> Self {
         let mut enabled = Self::default_enabled().enabled;
         enabled.insert(Toolset::Groups);
         enabled.insert(Toolset::Contacts);
         enabled.insert(Toolset::Business);
+        enabled.insert(Toolset::Automation);
         Self {
             enabled,
             lean_preset: false,
@@ -170,6 +173,7 @@ pub struct AppConfig {
     pub api_url: String,
     pub strict_port: bool,
     pub api_token: Option<String>,
+    pub read_only_api_token: Option<String>,
     pub wa_version: Option<String>,
     pub pair_phone: Option<String>,
     pub device_name: String,
@@ -184,6 +188,12 @@ pub struct AppConfig {
     pub confirm_send: bool,
     pub scrub_inbound: bool,
     pub max_sends_per_minute: Option<u32>,
+    pub max_sends_per_day: Option<u32>,
+    pub kill_switch: bool,
+    pub send_jitter_ms: Option<u64>,
+    pub max_media_mb: Option<u64>,
+    pub media_retention_days: u32,
+    pub auto_reject_calls: bool,
     pub dedup_window_secs: Option<u64>,
     pub stealth_presence: bool,
     pub toolsets: String,
@@ -228,6 +238,7 @@ impl Default for AppConfig {
             api_url: DEFAULT_API_URL.to_string(),
             strict_port: false,
             api_token: None,
+            read_only_api_token: None,
             wa_version: None,
             pair_phone: None,
             device_name: crate::domain::protocol::resolve_device_name(
@@ -246,6 +257,12 @@ impl Default for AppConfig {
             confirm_send: false,
             scrub_inbound: true,
             max_sends_per_minute: None,
+            max_sends_per_day: None,
+            kill_switch: false,
+            send_jitter_ms: None,
+            max_media_mb: Some(crate::domain::security::DEFAULT_MAX_MEDIA_MB),
+            media_retention_days: 0,
+            auto_reject_calls: false,
             dedup_window_secs: None,
             stealth_presence: true,
             toolsets: "default".to_string(),

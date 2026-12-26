@@ -143,6 +143,33 @@ impl WhatsAppMcpServer {
                 }
             }
 
+            if want_inline_audio
+                && let Some(ref aud_path_str) = out.audio_file_path
+                && !blocks.iter().any(|b| b.as_audio().is_some())
+            {
+                let media_root = self.store_dir.join("media");
+                if media_root.exists()
+                    && let Ok(canon_aud) =
+                        crate::domain::media_inspector::validate_media_path_within(
+                            &media_root,
+                            std::path::Path::new(aud_path_str),
+                        )
+                    && let Ok(meta) = tokio::fs::metadata(&canon_aud).await
+                    && meta.len() <= MAX_INLINE_IMAGE_BYTES
+                    && let Ok(aud_bytes) = tokio::fs::read(&canon_aud).await
+                {
+                    let aud_mime = out
+                        .audio_mime_type
+                        .as_deref()
+                        .map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase())
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| "audio/ogg".to_string());
+                    blocks.push(ContentBlock::audio(B64.encode(aud_bytes), aud_mime));
+                    security_report
+                        .get_or_insert_with(|| protect_untrusted_content("audio", "", true).report);
+                }
+            }
+
             if let Some(report) = security_report
                 && let Some(obj) = payload.as_object_mut()
             {
@@ -261,16 +288,18 @@ impl WhatsAppMcpServer {
 
             if self.security.confirm_send {
                 let preview = format!("delete_message: {}", args.message_id);
-                let draft = self.pending_sends.stage(
-                    "delete_message",
-                    &norm,
-                    &preview,
-                    PendingSendAction::DeleteMessage {
-                        chat_jid: args.chat_jid,
-                        message_id: args.message_id,
-                        admin_sender_jid: args.admin_sender_jid,
-                    },
-                );
+                let draft = self
+                    .stage_draft(
+                        "delete_message",
+                        &norm,
+                        &preview,
+                        PendingSendAction::DeleteMessage {
+                            chat_jid: args.chat_jid,
+                            message_id: args.message_id,
+                            admin_sender_jid: args.admin_sender_jid,
+                        },
+                    )
+                    .await;
                 return json_ok(&draft);
             }
 
@@ -319,36 +348,33 @@ impl WhatsAppMcpServer {
 
             if self.security.confirm_send {
                 let preview = format!("forward {} -> {norm_target}", args.message_id);
-                let draft = self.pending_sends.stage(
-                    "forward_message",
-                    &norm_target,
-                    &preview,
-                    PendingSendAction::ForwardMessage {
-                        source_chat_jid: args.source_chat_jid,
-                        message_id: args.message_id,
-                        target_recipient: args.target_recipient,
-                    },
-                );
+                let draft = self
+                    .stage_draft(
+                        "forward_message",
+                        &norm_target,
+                        &preview,
+                        PendingSendAction::ForwardMessage {
+                            source_chat_jid: args.source_chat_jid,
+                            message_id: args.message_id,
+                            target_recipient: args.target_recipient,
+                        },
+                    )
+                    .await;
                 return json_ok(&draft);
             }
 
-            self.security
-                .check_outbound_rate_limit()
-                .map_err(to_mcp_err)?;
             let fwd_payload = format!("{}|{}", args.source_chat_jid, args.message_id);
             let in_flight = self
                 .security
                 .begin_outbound_mutation("forward_message", &args.target_recipient, &fwd_payload)
                 .map_err(to_mcp_err)?;
             let out = self
-                .gateway
-                .forward_message(
+                .dispatch_outbound(self.gateway.forward_message(
                     &args.source_chat_jid,
                     &args.message_id,
                     &args.target_recipient,
-                )
-                .await
-                .map_err(to_mcp_err)?;
+                ))
+                .await?;
             in_flight.mark_committed();
             json_ok(&out)
         }

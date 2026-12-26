@@ -1,16 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
 
 use super::SqliteMessageStore;
+use super::search::{
+    ResolvedSenderFilter, append_media_type_filter, build_fts_query, resolve_chat_filter_jids,
+    resolve_sender_filter, truncate_content_around_query,
+};
 use super::types::{
     BASE_MESSAGE_SELECT, MSG_NOT_LOCKED_PREDICATE, UpsertMessage, attach_reactions,
-    build_fts_query, collect_locked_chat_jids, expand_allowed_jids, expand_single_jid,
-    map_message_row, ts_to_utc,
+    collect_locked_chat_jids, expand_allowed_jids, expand_single_jid, map_message_row, ts_to_utc,
 };
 use crate::domain::jid::is_group_jid;
-use crate::domain::models::{MessageContext, MessageQuery, MessageRecord, ReactionRecord};
+use crate::domain::models::{
+    MessageContext, MessageQuery, MessageRecord, MessageSortBy, ReactionRecord,
+};
 use crate::error::{AppError, AppResult};
 
 impl SqliteMessageStore {
@@ -209,7 +214,8 @@ impl SqliteMessageStore {
                 media_key = NULL,
                 file_sha256 = NULL,
                 file_enc_sha256 = NULL,
-                file_length = NULL
+                file_length = NULL,
+                sticker_audio_json = NULL
             WHERE id = ? AND chat_jid IN ({chat_ph})
             "#
         );
@@ -284,9 +290,10 @@ impl SqliteMessageStore {
                     id, chat_jid, sender, content, timestamp, is_from_me,
                     media_type, filename, mime_type,
                     quoted_message_id, is_edited, is_deleted, is_forwarded,
-                    direct_path, media_url, media_key, file_sha256, file_enc_sha256, file_length
+                    direct_path, media_url, media_key, file_sha256, file_enc_sha256, file_length,
+                    sticker_audio_json
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                 ON CONFLICT(id, chat_jid) DO UPDATE SET
                     sender = excluded.sender,
                     content = CASE
@@ -308,7 +315,8 @@ impl SqliteMessageStore {
                     media_key = COALESCE(excluded.media_key, messages.media_key),
                     file_sha256 = COALESCE(excluded.file_sha256, messages.file_sha256),
                     file_enc_sha256 = COALESCE(excluded.file_enc_sha256, messages.file_enc_sha256),
-                    file_length = COALESCE(excluded.file_length, messages.file_length)
+                    file_length = COALESCE(excluded.file_length, messages.file_length),
+                    sticker_audio_json = COALESCE(excluded.sticker_audio_json, messages.sticker_audio_json)
                 "#,
             )?;
 
@@ -327,6 +335,10 @@ impl SqliteMessageStore {
                 chat_stmt.execute(params![msg.chat_jid, msg.chat_name, is_group, ts, now])?;
 
                 let file_len = msg.file_length.map(|v| v as i64);
+                let sticker_audio_json = msg
+                    .sticker_audio
+                    .as_ref()
+                    .and_then(|sa| serde_json::to_string(sa).ok());
                 msg_stmt.execute(params![
                     msg.id,
                     msg.chat_jid,
@@ -347,6 +359,7 @@ impl SqliteMessageStore {
                     msg.file_sha256,
                     msg.file_enc_sha256,
                     file_len,
+                    sticker_audio_json,
                 ])?;
 
                 if track_unread
@@ -372,43 +385,59 @@ impl SqliteMessageStore {
         Ok(())
     }
 
+    /// Queries and ranks stored messages using multi-column FTS5 (`content` + `filename`),
+    /// optional BM25 relevance scoring, one-call contact/group name resolution, media-type
+    /// filters, two-phase deferred hydration, and match-centered snippet truncation.
     pub fn list_messages(&self, query: &MessageQuery) -> AppResult<Vec<MessageRecord>> {
         let conn = self.read_conn()?;
         let limit = query.limit.clamp(1, 200) as i64;
         let offset = (query.page.saturating_mul(limit as usize)) as i64;
 
-        // Deferred join: filter + sort + paginate over `messages` (and FTS5 when present) first,
-        // then hydrate display names via the 9 LEFT JOINs only for the <= `limit` winning rowids.
-        let mut id_sql = String::from("SELECT m.rowid FROM messages m\n");
+        let mut id_sql = String::from("SELECT m.rowid, m.id, m.chat_jid FROM messages m\n");
         let mut wheres = Vec::new();
         let mut params_vec: Vec<Value> = Vec::new();
 
-        if !query.include_locked {
-            let locked_jids = collect_locked_chat_jids(&conn)?;
-            if !locked_jids.is_empty() {
-                let placeholders = vec!["?"; locked_jids.len()].join(", ");
-                wheres.push(format!("m.chat_jid NOT IN ({placeholders})"));
-                for jid in locked_jids {
-                    params_vec.push(Value::Text(jid));
-                }
+        let locked_vec = if query.include_locked {
+            Vec::new()
+        } else {
+            collect_locked_chat_jids(&conn)?
+        };
+        let locked_set: HashSet<String> = locked_vec.iter().cloned().collect();
+
+        if !locked_vec.is_empty() {
+            let placeholders = vec!["?"; locked_vec.len()].join(", ");
+            wheres.push(format!("m.chat_jid NOT IN ({placeholders})"));
+            for jid in locked_vec {
+                params_vec.push(Value::Text(jid));
             }
         }
         if query.starred_only {
             wheres.push("COALESCE(m.is_starred, 0) = 1".to_string());
         }
-
-        if let Some(ref allowed) = query.allowed_chats {
-            let expanded = expand_allowed_jids(&conn, allowed)?;
-            if expanded.is_empty() {
-                return Ok(Vec::new());
-            }
-            let placeholders = vec!["?"; expanded.len()].join(", ");
-            wheres.push(format!("m.chat_jid IN ({placeholders})"));
-            for jid in expanded {
-                params_vec.push(Value::Text(jid));
-            }
+        if let Some(from_me) = query.from_me {
+            wheres.push("m.is_from_me = ?".to_string());
+            params_vec.push(Value::Integer(i64::from(from_me)));
+        }
+        if let Some(ref media_kind) = query.media_type {
+            append_media_type_filter(media_kind, &mut wheres, &mut params_vec);
         }
 
+        let expanded_allowed = if let Some(ref allowed) = query.allowed_chats {
+            let exp = expand_allowed_jids(&conn, allowed)?;
+            if exp.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders = vec!["?"; exp.len()].join(", ");
+            wheres.push(format!("m.chat_jid IN ({placeholders})"));
+            for jid in &exp {
+                params_vec.push(Value::Text(jid.clone()));
+            }
+            Some(exp.into_iter().collect::<HashSet<String>>())
+        } else {
+            None
+        };
+
+        let mut has_fts_join = false;
         if let Some(ref text_query) = query.query {
             let trimmed = text_query.trim();
             if !trimmed.is_empty() {
@@ -416,9 +445,15 @@ impl SqliteMessageStore {
                     id_sql.push_str("JOIN messages_fts ON messages_fts.rowid = m.rowid\n");
                     wheres.push("messages_fts MATCH ?".to_string());
                     params_vec.push(Value::Text(fts_query));
+                    has_fts_join = true;
                 } else {
-                    wheres.push("LOWER(m.content) LIKE LOWER(?)".to_string());
-                    params_vec.push(Value::Text(format!("%{trimmed}%")));
+                    wheres.push(
+                        "(LOWER(m.content) LIKE LOWER(?) OR LOWER(COALESCE(m.filename, '')) LIKE LOWER(?))"
+                            .to_string(),
+                    );
+                    let pat = format!("%{trimmed}%");
+                    params_vec.push(Value::Text(pat.clone()));
+                    params_vec.push(Value::Text(pat));
                 }
             }
         }
@@ -434,11 +469,23 @@ impl SqliteMessageStore {
         if let Some(ref chat_jid) = query.chat_jid {
             let trimmed = chat_jid.trim();
             if !trimmed.is_empty() {
-                let chat_variants = expand_single_jid(&conn, trimmed)?;
+                let (chat_variants, matched_by_name) =
+                    resolve_chat_filter_jids(&conn, trimmed, query.include_locked, &locked_set)?;
+                if chat_variants.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if matched_by_name
+                    && let Some(ref allow_set) = expanded_allowed
+                    && !chat_variants.iter().any(|v| allow_set.contains(v))
+                {
+                    return Err(AppError::Validation(format!(
+                        "chat '{trimmed}' is not in the configured --allow-chats allowlist"
+                    )));
+                }
                 if chat_variants.len() == 1 {
                     wheres.push("m.chat_jid = ?".to_string());
                     params_vec.push(Value::Text(chat_variants[0].clone()));
-                } else if !chat_variants.is_empty() {
+                } else {
                     let placeholders = vec!["?"; chat_variants.len()].join(", ");
                     wheres.push(format!("m.chat_jid IN ({placeholders})"));
                     for v in chat_variants {
@@ -447,18 +494,32 @@ impl SqliteMessageStore {
                 }
             }
         }
-        if let Some(ref phone) = query.sender_phone_number {
-            let trimmed = phone.trim().trim_start_matches('+');
+        if let Some(ref sender_raw) = query.sender_phone_number {
+            let trimmed = sender_raw.trim();
             if !trimmed.is_empty() {
-                id_sql.push_str("LEFT JOIN lid_mappings lm_sender ON m.sender = lm_sender.lid\n");
-                wheres.push(
-                    "(m.sender = ? OR m.sender LIKE ? OR lm_sender.phone = ? OR lm_sender.pn_jid LIKE ?)"
-                        .to_string(),
-                );
-                params_vec.push(Value::Text(trimmed.to_string()));
-                params_vec.push(Value::Text(format!("{trimmed}@%")));
-                params_vec.push(Value::Text(trimmed.to_string()));
-                params_vec.push(Value::Text(format!("{trimmed}@%")));
+                match resolve_sender_filter(&conn, trimmed, query.include_locked, &locked_set)? {
+                    ResolvedSenderFilter::Empty => return Ok(Vec::new()),
+                    ResolvedSenderFilter::PhonePrefix(digits) => {
+                        id_sql.push_str(
+                            "LEFT JOIN lid_mappings lm_sender ON m.sender = lm_sender.lid\n",
+                        );
+                        wheres.push(
+                            "(m.sender = ? OR m.sender LIKE ? OR lm_sender.phone = ? OR lm_sender.pn_jid LIKE ?)"
+                                .to_string(),
+                        );
+                        params_vec.push(Value::Text(digits.clone()));
+                        params_vec.push(Value::Text(format!("{digits}@%")));
+                        params_vec.push(Value::Text(digits.clone()));
+                        params_vec.push(Value::Text(format!("{digits}@%")));
+                    }
+                    ResolvedSenderFilter::Jids(variants) => {
+                        let placeholders = vec!["?"; variants.len()].join(", ");
+                        wheres.push(format!("m.sender IN ({placeholders})"));
+                        for v in variants {
+                            params_vec.push(Value::Text(v));
+                        }
+                    }
+                }
             }
         }
 
@@ -468,33 +529,71 @@ impl SqliteMessageStore {
             id_sql.push('\n');
         }
 
-        id_sql.push_str("ORDER BY m.timestamp DESC\nLIMIT ? OFFSET ?");
+        let use_bm25 = has_fts_join && query.sort_by == MessageSortBy::Relevance;
+        if use_bm25 {
+            id_sql.push_str(
+                "ORDER BY bm25(messages_fts, 1.0, 2.0) ASC, m.timestamp DESC\nLIMIT ? OFFSET ?",
+            );
+        } else {
+            id_sql.push_str("ORDER BY m.timestamp DESC\nLIMIT ? OFFSET ?");
+        }
         params_vec.push(Value::Integer(limit));
         params_vec.push(Value::Integer(offset));
 
-        let rowids: Vec<i64> = {
+        let winners: Vec<(i64, String, String)> = {
             let mut id_stmt = conn.prepare(&id_sql)?;
             id_stmt
-                .query_map(params_from_iter(params_vec), |r| r.get::<_, i64>(0))?
+                .query_map(params_from_iter(params_vec), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
                 .collect::<Result<Vec<_>, _>>()?
         };
 
-        if rowids.is_empty() {
+        if winners.is_empty() {
             return Ok(Vec::new());
         }
 
-        let rowid_placeholders = vec!["?"; rowids.len()].join(", ");
+        let rowid_placeholders = vec!["?"; winners.len()].join(", ");
         let hydrate_sql = format!(
             "{BASE_MESSAGE_SELECT}WHERE m.rowid IN ({rowid_placeholders})\nORDER BY m.timestamp DESC"
         );
-        let hydrate_params: Vec<Value> = rowids.into_iter().map(Value::Integer).collect();
+        let hydrate_params: Vec<Value> = winners
+            .iter()
+            .map(|(rowid, _, _)| Value::Integer(*rowid))
+            .collect();
         let mut stmt = conn.prepare(&hydrate_sql)?;
         let mut records = stmt
             .query_map(params_from_iter(hydrate_params), map_message_row)?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
+        if use_bm25 {
+            let rank_map: HashMap<(String, String), usize> = winners
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (_, id, chat))| ((id, chat), idx))
+                .collect();
+            records.sort_by_key(|rec| {
+                rank_map
+                    .get(&(rec.id.clone(), rec.chat_jid.clone()))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
+
         attach_reactions(&conn, &mut records)?;
+
+        if let Some(max_chars) = query.max_content_chars {
+            for rec in &mut records {
+                rec.content =
+                    truncate_content_around_query(&rec.content, query.query.as_deref(), max_chars);
+            }
+        }
+
         Ok(records)
     }
 

@@ -12,10 +12,10 @@ use std::time::Instant;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -24,7 +24,10 @@ use serde::Serialize;
 use crate::config::ToolsetsFilter;
 use crate::domain::chat_lock::ChatLockHub;
 use crate::domain::pairing::PairingHub;
-use crate::domain::security::{INTERNAL_AUDITED_HEADER, SecurityPolicy, constant_time_eq};
+use crate::domain::security::{
+    BearerScope, INTERNAL_AUDITED_HEADER, SecurityPolicy, authenticate_bearer_scope,
+    validate_reply_quote_isolation,
+};
 use crate::domain::telemetry::AuditLogger;
 use crate::error::AppError;
 use crate::mcp::server::WhatsAppMcpServer;
@@ -67,12 +70,14 @@ struct ErrorBody {
 pub enum ApiError {
     App(AppError),
     Unauthorized,
+    Forbidden(String),
 }
 
 impl ApiError {
     pub fn message(&self) -> String {
         match self {
             Self::Unauthorized => "missing or invalid bearer token".to_string(),
+            Self::Forbidden(msg) => msg.clone(),
             Self::App(err) => err.to_string(),
         }
     }
@@ -94,6 +99,9 @@ impl IntoResponse for ApiError {
                 }),
             )
                 .into_response(),
+            Self::Forbidden(msg) => {
+                (StatusCode::FORBIDDEN, Json(ErrorBody { error: msg })).into_response()
+            }
             Self::App(err) => {
                 let status = match &err {
                     AppError::Validation(_) => StatusCode::BAD_REQUEST,
@@ -233,33 +241,64 @@ pub fn build_router_full_with_chat_lock(
     router = super::extended_api::mount_extended_routes(router);
 
     if enable_http_mcp && let Some(msg_store) = store {
+        let ro_security = security.as_read_only_scoped();
         let shared_mcp_server = WhatsAppMcpServer::new_with_options(
+            msg_store.clone(),
+            gateway.clone(),
+            security,
+            toolsets.clone(),
+            audit.clone(),
+            "mcp-http".to_string(),
+            store_dir.clone(),
+        );
+        let ro_mcp_server = WhatsAppMcpServer::new_with_options(
             msg_store,
             gateway,
-            security,
+            ro_security,
             toolsets,
             audit,
-            "mcp-http".to_string(),
+            "mcp-http-ro".to_string(),
             store_dir,
         );
 
-        let config = StreamableHttpServerConfig::default()
+        let full_config = StreamableHttpServerConfig::default()
+            .with_json_response(true)
+            .enforce_origin_validation();
+        let ro_config = StreamableHttpServerConfig::default()
             .with_json_response(true)
             .enforce_origin_validation();
 
-        let mcp_service = StreamableHttpService::new(
+        let full_mcp_service = StreamableHttpService::new(
             move || Ok(shared_mcp_server.for_new_session()),
             Arc::new(LocalSessionManager::default()),
-            config,
+            full_config,
+        );
+        let ro_mcp_service = StreamableHttpService::new(
+            move || Ok(ro_mcp_server.for_new_session()),
+            Arc::new(LocalSessionManager::default()),
+            ro_config,
         );
 
-        let protected_mcp =
-            Router::new()
-                .nest_service("/mcp", mcp_service)
-                .layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    require_bearer_mw,
-                ));
+        let state_for_mcp = state.clone();
+        let dispatch_mcp = move |req: Request| {
+            let st = state_for_mcp.clone();
+            let full_svc = full_mcp_service.clone();
+            let ro_svc = ro_mcp_service.clone();
+            async move {
+                let scope = match verify_bearer(&st, req.headers()) {
+                    Ok(s) => s,
+                    Err(err) => return err.into_response(),
+                };
+                match scope {
+                    BearerScope::Full => full_svc.handle(req).await.into_response(),
+                    BearerScope::ReadOnly => ro_svc.handle(req).await.into_response(),
+                }
+            }
+        };
+
+        let protected_mcp = Router::new()
+            .route("/mcp", any(dispatch_mcp.clone()))
+            .route("/mcp/{*rest}", any(dispatch_mcp));
         router = router.merge(protected_mcp);
     }
 
@@ -269,6 +308,29 @@ pub fn build_router_full_with_chat_lock(
             enforce_host_origin_mw,
         ))
         .with_state(state)
+}
+
+fn is_read_only_api_route(method: &Method, path: &str) -> bool {
+    if *method == Method::GET {
+        return true;
+    }
+    if *method != Method::POST {
+        return false;
+    }
+    matches!(
+        path,
+        "/api/download"
+            | "/api/poll/results"
+            | "/api/group/info"
+            | "/api/group/requests"
+            | "/api/group/join"
+            | "/api/contacts/check-numbers"
+            | "/api/profile/picture"
+            | "/api/business/catalog"
+            | "/api/business/collections"
+            | "/api/business/order"
+            | "/api/newsletter/messages"
+    )
 }
 
 async fn enforce_host_origin_mw(
@@ -297,33 +359,63 @@ async fn enforce_host_origin_mw(
         )
             .into_response();
     }
-    next.run(req).await
-}
-
-async fn require_bearer_mw(State(state): State<ApiState>, req: Request, next: Next) -> Response {
-    if let Err(err) = verify_bearer(&state, req.headers()) {
-        return err.into_response();
+    let path = req.uri().path();
+    if path.starts_with("/api/")
+        && let Ok(BearerScope::ReadOnly) = verify_bearer(&state, req.headers())
+        && !is_read_only_api_route(req.method(), path)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "operation rejected: bearer token has read-only scope".to_string(),
+            }),
+        )
+            .into_response();
     }
     next.run(req).await
 }
 
-pub(super) fn verify_bearer(state: &ApiState, headers: &HeaderMap) -> Result<(), ApiError> {
-    let Some(ref expected) = state.api_token else {
-        return Ok(());
-    };
+pub(in crate::daemon) fn verify_bearer(
+    state: &ApiState,
+    headers: &HeaderMap,
+) -> Result<BearerScope, ApiError> {
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.strip_prefix("Bearer "))
         .map(str::trim);
 
-    match supplied {
-        Some(tok) if !expected.is_empty() && constant_time_eq(expected, tok) => Ok(()),
-        _ => Err(ApiError::Unauthorized),
-    }
+    authenticate_bearer_scope(
+        state.api_token.as_deref(),
+        state.security.read_only_api_token.as_deref(),
+        supplied,
+    )
+    .ok_or(ApiError::Unauthorized)
 }
 
-pub(super) fn resolve_candidates(state: &ApiState, raw_jid: &str) -> Vec<String> {
+pub(in crate::daemon) fn verify_reply_quote_on_api(
+    state: &ApiState,
+    target: &str,
+    reply_to_message_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(quoted_id) = reply_to_message_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(ref store) = state.store else {
+        return Ok(());
+    };
+    let (quoted_chats, any_locked) = store.find_quoted_message_chats(quoted_id)?;
+    if any_locked && !state.chat_lock.is_unlocked() {
+        return Err(ApiError::App(AppError::Validation(format!(
+            "cross_chat_quote_blocked: quoted message '{quoted_id}' is not accessible"
+        ))));
+    }
+    let target_candidates = store.resolve_jid_equivalents(target);
+    validate_reply_quote_isolation(quoted_id, &quoted_chats, &target_candidates)?;
+    Ok(())
+}
+
+pub(in crate::daemon) fn resolve_candidates(state: &ApiState, raw_jid: &str) -> Vec<String> {
     match state.store {
         Some(ref store) => store.resolve_jid_equivalents(raw_jid),
         None => vec![raw_jid.trim().to_string()],
@@ -384,6 +476,7 @@ pub(in crate::daemon) fn audit_http_mutation<T>(
         Err(ApiError::Unauthorized) => {
             ("error", Some("missing or invalid bearer token".to_string()))
         }
+        Err(ApiError::Forbidden(msg)) => ("error", Some(msg.clone())),
         Err(ApiError::App(err)) => ("error", Some(err.to_string())),
     };
     let _ = audit.log(

@@ -56,13 +56,15 @@ pub struct UploadedMediaMeta {
     pub streaming_sidecar: Option<Vec<u8>>,
 }
 
-/// Strips directory separators, traversal sequences, NUL bytes, and leading dots.
+/// Strips directory separators, traversal sequences, NUL bytes, invisible Unicode/bidi spoofing,
+/// and leading dots from untrusted filenames.
 pub fn sanitize_filename(raw: &str) -> String {
-    let base = raw
+    let scrubbed = crate::domain::prompt_guard::scrub_untrusted_text(raw);
+    let base = scrubbed
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
-        .replace(['\0', '\r', '\n'], "");
+        .replace(['\0', '\r', '\n', '\t'], "");
 
     let cleaned: String = base
         .trim()
@@ -92,7 +94,9 @@ pub fn extension_for_mime(mime: Option<&str>, media_type: &str) -> &'static str 
         "image/avif" => "avif",
         "audio/ogg" | "audio/opus" => "ogg",
         "audio/mpeg" | "audio/mp3" => "mp3",
-        "audio/mp4" | "audio/aac" | "audio/x-m4a" => "m4a",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/aac" => "aac",
+        "audio/flac" => "flac",
         "audio/wav" | "audio/x-wav" => "wav",
         "video/mp4" => "mp4",
         "video/quicktime" => "mov",
@@ -105,9 +109,19 @@ pub fn extension_for_mime(mime: Option<&str>, media_type: &str) -> &'static str 
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
         "application/vnd.ms-powerpoint" => "ppt",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+        "application/vnd.oasis.opendocument.presentation" => "odp",
+        "application/rtf" | "text/rtf" => "rtf",
+        "application/epub+zip" => "epub",
+        "application/x-mspublisher" | "application/vnd.ms-publisher" => "pub",
+        "text/markdown" | "text/x-markdown" => "md",
         "text/plain" => "txt",
         "text/csv" => "csv",
+        "text/tab-separated-values" => "tsv",
         "application/json" => "json",
+        "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml" => "yaml",
+        "application/toml" | "text/toml" => "toml",
         "application/zip" => "zip",
         _ => match media_type {
             "image" => "jpg",
@@ -162,6 +176,8 @@ pub fn detect_media(path: &Path, header_bytes: &[u8]) -> MediaInfo {
         "ogg" | "opus" => Some((MediaCategory::Audio, "audio/ogg; codecs=opus")),
         "mp3" => Some((MediaCategory::Audio, "audio/mpeg")),
         "m4a" => Some((MediaCategory::Audio, "audio/mp4")),
+        "aac" => Some((MediaCategory::Audio, "audio/aac")),
+        "flac" => Some((MediaCategory::Audio, "audio/flac")),
         "wav" => Some((MediaCategory::Audio, "audio/wav")),
         "mp4" => Some((MediaCategory::Video, "video/mp4")),
         "mov" => Some((MediaCategory::Video, "video/quicktime")),
@@ -183,9 +199,28 @@ pub fn detect_media(path: &Path, header_bytes: &[u8]) -> MediaInfo {
             MediaCategory::Document,
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         )),
+        "odt" => Some((
+            MediaCategory::Document,
+            "application/vnd.oasis.opendocument.text",
+        )),
+        "ods" => Some((
+            MediaCategory::Document,
+            "application/vnd.oasis.opendocument.spreadsheet",
+        )),
+        "odp" => Some((
+            MediaCategory::Document,
+            "application/vnd.oasis.opendocument.presentation",
+        )),
+        "rtf" => Some((MediaCategory::Document, "application/rtf")),
+        "epub" => Some((MediaCategory::Document, "application/epub+zip")),
+        "pub" => Some((MediaCategory::Document, "application/x-mspublisher")),
+        "md" | "markdown" | "mdx" | "mkd" => Some((MediaCategory::Document, "text/markdown")),
         "csv" => Some((MediaCategory::Document, "text/csv")),
-        "txt" => Some((MediaCategory::Document, "text/plain")),
+        "tsv" => Some((MediaCategory::Document, "text/tab-separated-values")),
+        "txt" | "log" => Some((MediaCategory::Document, "text/plain")),
         "json" => Some((MediaCategory::Document, "application/json")),
+        "yaml" | "yml" => Some((MediaCategory::Document, "application/yaml")),
+        "toml" => Some((MediaCategory::Document, "application/toml")),
         "zip" => Some((MediaCategory::Document, "application/zip")),
         _ => None,
     });
@@ -329,6 +364,118 @@ pub fn build_media_message_with_context(
     msg
 }
 
+/// Overrides any detected image, video, or audio classification so the file is uploaded and
+/// delivered uncompressed as an original WhatsApp document attachment.
+pub fn force_document_category(mut info: MediaInfo) -> MediaInfo {
+    info.category = MediaCategory::Document;
+    info
+}
+
+/// Wraps an image, video, or voice-note `wa::Message` inside WhatsApp's `ViewOnce` envelope.
+pub fn wrap_view_once(mut msg: wa::Message) -> wa::Message {
+    let is_audio = if let Some(mut img) = msg.image_message.as_option().cloned() {
+        img.view_once = Some(true);
+        msg.image_message = MessageField::some(img);
+        false
+    } else if let Some(mut vid) = msg.video_message.as_option().cloned() {
+        vid.view_once = Some(true);
+        msg.video_message = MessageField::some(vid);
+        false
+    } else if let Some(mut aud) = msg.audio_message.as_option().cloned() {
+        aud.view_once = Some(true);
+        msg.audio_message = MessageField::some(aud);
+        true
+    } else {
+        return msg;
+    };
+
+    let mut fp = wa::message::FutureProofMessage::default();
+    fp.message = MessageField::some(msg);
+    let mut outer = wa::Message::default();
+    if is_audio {
+        outer.view_once_message_v2_extension = MessageField::some(fp);
+    } else {
+        outer.view_once_message_v2 = MessageField::some(fp);
+    }
+    outer
+}
+
+/// Detects whether a RIFF WebP byte buffer represents an animated WebP (`VP8X` animation bit or `ANIM` chunk).
+pub fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 21 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    if &bytes[12..16] == b"VP8X" {
+        return (bytes[20] & 0x02) != 0;
+    }
+    bytes.windows(4).any(|w| w == b"ANIM")
+}
+
+/// Builds a `wa::Message` protobuf payload for a WebP sticker (`StickerMessage`).
+pub fn build_sticker_message(
+    upload: UploadedMediaMeta,
+    is_animated: bool,
+    context_info: Option<wa::ContextInfo>,
+) -> wa::Message {
+    build_sticker_message_with_audio(upload, is_animated, None, context_info)
+}
+
+/// Builds a `wa::Message` protobuf payload for a static, animated, or audio WebP sticker.
+///
+/// When `audio_upload` is provided, embeds the companion `AudioMessage` inside
+/// `StickerMessage.audio` and wraps the payload in `audio_sticker_message` (`FutureProofMessage`)
+/// so WhatsApp mobile and web clients render and play the synchronized sticker audio clip.
+pub fn build_sticker_message_with_audio(
+    upload: UploadedMediaMeta,
+    is_animated: bool,
+    audio_upload: Option<(UploadedMediaMeta, &str)>,
+    context_info: Option<wa::ContextInfo>,
+) -> wa::Message {
+    let mut stk = wa::message::StickerMessage::default();
+    stk.url = Some(upload.url);
+    stk.direct_path = Some(upload.direct_path);
+    stk.media_key = Some(upload.media_key);
+    stk.file_sha256 = Some(upload.file_sha256);
+    stk.file_enc_sha256 = Some(upload.file_enc_sha256);
+    stk.file_length = Some(upload.file_length);
+    stk.media_key_timestamp = Some(upload.media_key_timestamp);
+    stk.mimetype = Some("image/webp".to_string());
+    stk.is_animated = Some(is_animated);
+    let has_audio = if let Some((aud_meta, aud_mime)) = audio_upload {
+        let mut aud = wa::message::AudioMessage::default();
+        aud.url = Some(aud_meta.url);
+        aud.direct_path = Some(aud_meta.direct_path);
+        aud.media_key = Some(aud_meta.media_key);
+        aud.file_sha256 = Some(aud_meta.file_sha256);
+        aud.file_enc_sha256 = Some(aud_meta.file_enc_sha256);
+        aud.file_length = Some(aud_meta.file_length);
+        aud.media_key_timestamp = Some(aud_meta.media_key_timestamp);
+        aud.mimetype = Some(aud_mime.to_string());
+        aud.ptt = Some(false);
+        aud.streaming_sidecar = aud_meta.streaming_sidecar;
+        stk.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+            aud,
+        )));
+        true
+    } else {
+        false
+    };
+    if let Some(ctx) = context_info {
+        stk.context_info = MessageField::some(ctx);
+    }
+    let mut inner = wa::Message::default();
+    inner.sticker_message = MessageField::some(stk);
+    if has_audio {
+        let mut fp = wa::message::FutureProofMessage::default();
+        fp.message = MessageField::some(inner);
+        let mut outer = wa::Message::default();
+        outer.audio_sticker_message = MessageField::some(fp);
+        outer
+    } else {
+        inner
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +584,75 @@ mod tests {
         assert_eq!(aud.ptt, Some(true));
         assert_eq!(aud.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
         assert!(aud.streaming_sidecar.is_some());
+    }
+
+    #[test]
+    fn wraps_view_once_and_builds_sticker_and_uncompressed_document() {
+        let info = force_document_category(detect_media(
+            Path::new("/tmp/raw.png"),
+            b"\x89PNG\r\n\x1a\n",
+        ));
+        assert_eq!(info.category, MediaCategory::Document);
+        assert_eq!(info.mime_type, "image/png");
+
+        let img_info = detect_media(Path::new("/tmp/photo.jpg"), &[0xFF, 0xD8, 0xFF]);
+        let img_vo = wrap_view_once(build_media_message(
+            &img_info,
+            Some("once"),
+            sample_upload(),
+            false,
+        ));
+        let inner_img = img_vo
+            .view_once_message_v2
+            .as_option()
+            .and_then(|f| f.message.as_option())
+            .and_then(|m| m.image_message.as_option())
+            .expect("wrapped view_once image");
+        assert_eq!(inner_img.view_once, Some(true));
+
+        let aud_info = detect_media(Path::new("/tmp/note.ogg"), b"OggS");
+        let aud_vo = wrap_view_once(build_media_message(&aud_info, None, sample_upload(), true));
+        let inner_aud = aud_vo
+            .view_once_message_v2_extension
+            .as_option()
+            .and_then(|f| f.message.as_option())
+            .and_then(|m| m.audio_message.as_option())
+            .expect("wrapped view_once audio");
+        assert_eq!(inner_aud.view_once, Some(true));
+
+        let mut anim_webp =
+            b"RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00".to_vec();
+        anim_webp.resize(30, 0);
+        assert!(is_animated_webp(&anim_webp));
+        let stk_msg = build_sticker_message(sample_upload(), true, None);
+        let stk = stk_msg
+            .sticker_message
+            .as_option()
+            .expect("sticker_message");
+        assert_eq!(stk.mimetype.as_deref(), Some("image/webp"));
+        assert_eq!(stk.is_animated, Some(true));
+        assert!(stk.audio.is_none());
+
+        let aud_stk_msg = build_sticker_message_with_audio(
+            sample_upload(),
+            true,
+            Some((sample_upload(), "audio/ogg; codecs=opus")),
+            None,
+        );
+        let wrapped_stk = aud_stk_msg
+            .audio_sticker_message
+            .as_option()
+            .and_then(|fp| fp.message.as_option())
+            .and_then(|m| m.sticker_message.as_option())
+            .expect("audio_sticker_message -> sticker_message");
+        assert_eq!(wrapped_stk.mimetype.as_deref(), Some("image/webp"));
+        assert_eq!(wrapped_stk.is_animated, Some(true));
+        match wrapped_stk.audio.as_ref() {
+            Some(wa::message::sticker_message::Audio::AudioMessage(aud)) => {
+                assert_eq!(aud.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
+                assert_eq!(aud.ptt, Some(false));
+            }
+            other => panic!("expected embedded AudioMessage in sticker, got {other:?}"),
+        }
     }
 }

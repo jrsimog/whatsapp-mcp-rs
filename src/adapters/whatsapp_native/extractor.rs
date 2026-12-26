@@ -1,6 +1,8 @@
 use whatsapp_rust::prelude::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
+use crate::domain::models::StickerAudioMeta;
+
 /// Outcome of inspecting an inbound or history-synced `wa::Message` protobuf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtractedEvent {
@@ -35,6 +37,49 @@ pub struct ExtractedMessageFields {
     pub file_sha256: Option<Vec<u8>>,
     pub file_enc_sha256: Option<Vec<u8>>,
     pub file_length: Option<u64>,
+    pub sticker_audio: Option<Box<StickerAudioMeta>>,
+}
+
+fn has_audio_sticker_envelope(mut current: &wa::Message) -> bool {
+    for _ in 0..16 {
+        if current.audio_sticker_message.is_set() {
+            return true;
+        }
+        if let Some(inner) = current
+            .device_sent_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+        {
+            current = inner;
+            continue;
+        }
+        if let Some(inner) = current
+            .ephemeral_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+        {
+            current = inner;
+            continue;
+        }
+        if let Some(inner) = current
+            .bot_forwarded_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+        {
+            current = inner;
+            continue;
+        }
+        if let Some(inner) = current
+            .group_mentioned_message
+            .as_option()
+            .and_then(|w| w.message.as_option())
+        {
+            current = inner;
+            continue;
+        }
+        break;
+    }
+    false
 }
 
 pub(super) fn apply_context_info(ctx: Option<&wa::ContextInfo>, out: &mut ExtractedMessageFields) {
@@ -176,6 +221,35 @@ pub fn extract_message_payload(raw_msg: &wa::Message) -> ExtractedEvent {
         out.file_sha256 = stk.file_sha256.clone();
         out.file_enc_sha256 = stk.file_enc_sha256.clone();
         out.file_length = stk.file_length;
+        out.sticker_audio = match stk.audio.as_ref() {
+            Some(wa::message::sticker_message::Audio::AudioMessage(aud)) => {
+                Some(Box::new(StickerAudioMeta {
+                    url: aud.url.clone(),
+                    direct_path: aud.direct_path.clone(),
+                    media_key: aud.media_key.clone(),
+                    file_sha256: aud.file_sha256.clone(),
+                    file_enc_sha256: aud.file_enc_sha256.clone(),
+                    file_length: aud.file_length,
+                    mime_type: aud.mimetype.clone(),
+                    media_key_timestamp: aud.media_key_timestamp,
+                    seconds: aud.seconds,
+                }))
+            }
+            _ => None,
+        };
+        if out.content.is_empty()
+            && (out.sticker_audio.is_some() || has_audio_sticker_envelope(raw_msg))
+        {
+            let label = stk
+                .accessibility_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            out.content = match label {
+                Some(l) => format!("[Audio Sticker] {l}"),
+                None => "[Audio Sticker]".to_string(),
+            };
+        }
         apply_context_info(stk.context_info.as_option(), &mut out);
     } else if let Some(poll) = base
         .poll_creation_message

@@ -14,12 +14,15 @@ use super::discovery::discover_matching_tools;
 use super::{WhatsAppMcpServer, json_ok, parse_opt_iso8601, to_mcp_err};
 use crate::domain::chat_lock::DEFAULT_UNLOCK_TTL_SECS;
 use crate::domain::jid::normalize_recipient;
-use crate::domain::models::{ChatListQuery, ChatSortBy, ChatSummary, MessageContext, MessageQuery};
+use crate::domain::models::{
+    ChatListQuery, ChatSortBy, ChatSummary, MessageContext, MessageQuery, MessageSortBy,
+};
+use crate::storage::sqlite::search::looks_like_jid_or_phone;
 
 #[tool_router(router = read_router, vis = "pub(super)")]
 impl WhatsAppMcpServer {
     #[tool(
-        description = "Discover the best WhatsApp MCP tool(s) across the full 68-tool catalog by natural-language intent (English or Spanish), including disabled toolset hints.",
+        description = "Discover the best WhatsApp MCP tool(s) across the full 87-tool catalog by natural-language intent (English or Spanish), including disabled toolset hints.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -60,7 +63,10 @@ impl WhatsAppMcpServer {
     pub async fn get_health(&self) -> Result<CallToolResult, McpError> {
         let start = Instant::now();
         let res = async {
-            let health = self.gateway.health().await.map_err(to_mcp_err)?;
+            let mut health = self.gateway.health().await.map_err(to_mcp_err)?;
+            if health.outbound_safety.is_none() {
+                health.outbound_safety = Some(self.security.outbound_safety_status());
+            }
             json_ok(&health)
         }
         .await;
@@ -114,7 +120,7 @@ impl WhatsAppMcpServer {
         let res = (|| {
             let mut contacts = self
                 .store
-                .search_contacts_with_lock(&args.query, include_locked)
+                .search_contacts_fuzzy(&args.query, include_locked)
                 .map_err(to_mcp_err)?;
             if self.security.allowed_chats.is_some() {
                 contacts.retain(|c| self.is_chat_allowed_resolved(&c.jid));
@@ -133,7 +139,7 @@ impl WhatsAppMcpServer {
     }
 
     #[tool(
-        description = "List or full-text search WhatsApp messages with optional date, sender, chat, reactions, and context filters.",
+        description = "Search or list messages and attachment filenames by FTS5 query, contact/chat, media, or BM25 rank.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -148,11 +154,16 @@ impl WhatsAppMcpServer {
         let start = Instant::now();
         let include_locked = self.locked_chats_unlocked().await;
         let res = (|| {
-            if let Some(ref chat_jid) = args.chat_jid {
+            if let Some(ref chat_jid) = args.chat_jid
+                && looks_like_jid_or_phone(chat_jid)
+            {
                 self.check_chat_read(chat_jid)?;
             }
             let after = parse_opt_iso8601(args.after.as_deref(), "after")?;
             let before = parse_opt_iso8601(args.before.as_deref(), "before")?;
+            let sort_by = MessageSortBy::parse(args.sort_by.as_deref());
+            let raw_query_for_snippet = args.query.clone();
+            let max_chars = args.max_content_chars;
 
             let query = MessageQuery {
                 after,
@@ -160,6 +171,10 @@ impl WhatsAppMcpServer {
                 sender_phone_number: args.sender_phone_number,
                 chat_jid: args.chat_jid,
                 query: args.query,
+                media_type: args.media_type,
+                from_me: args.from_me,
+                sort_by,
+                max_content_chars: None,
                 allowed_chats: self.security.allowed_chats.clone(),
                 include_locked,
                 starred_only: args.starred_only.unwrap_or(false),
@@ -173,7 +188,13 @@ impl WhatsAppMcpServer {
             if !include_context {
                 let items: Vec<ListMessagesItem> = messages
                     .into_iter()
-                    .map(|m| ListMessagesItem::Plain(self.scrub_message(m)))
+                    .map(|m| {
+                        ListMessagesItem::Plain(self.scrub_message_with_snippet(
+                            m,
+                            raw_query_for_snippet.as_deref(),
+                            max_chars,
+                        ))
+                    })
                     .collect();
                 return json_ok(&items);
             }
@@ -190,20 +211,30 @@ impl WhatsAppMcpServer {
                     self.security.allowed_chats.as_ref(),
                     include_locked,
                 ) {
-                    Ok(ctx) => items.push(ListMessagesItem::WithContext(MessageContext {
-                        message: self.scrub_message(ctx.message),
-                        before: ctx
-                            .before
-                            .into_iter()
-                            .map(|b| self.scrub_message(b))
-                            .collect(),
-                        after: ctx
-                            .after
-                            .into_iter()
-                            .map(|a| self.scrub_message(a))
-                            .collect(),
-                    })),
-                    Err(_) => items.push(ListMessagesItem::Plain(self.scrub_message(m))),
+                    Ok(ctx) => {
+                        items.push(ListMessagesItem::WithContext(MessageContext {
+                            message: self.scrub_message_with_snippet(
+                                ctx.message,
+                                raw_query_for_snippet.as_deref(),
+                                max_chars,
+                            ),
+                            before: ctx
+                                .before
+                                .into_iter()
+                                .map(|b| self.scrub_message_with_snippet(b, None, max_chars))
+                                .collect(),
+                            after: ctx
+                                .after
+                                .into_iter()
+                                .map(|a| self.scrub_message_with_snippet(a, None, max_chars))
+                                .collect(),
+                        }));
+                    }
+                    Err(_) => items.push(ListMessagesItem::Plain(self.scrub_message_with_snippet(
+                        m,
+                        raw_query_for_snippet.as_deref(),
+                        max_chars,
+                    ))),
                 }
             }
             json_ok(&items)

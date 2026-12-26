@@ -231,6 +231,7 @@ fn build_forward_protobuf_handles_text_image_audio_video_document_and_errors() {
         is_deleted: false,
         is_forwarded: false,
         is_starred: false,
+        has_sticker_audio: false,
         reactions: Vec::new(),
         direct_path: None,
         media_url: None,
@@ -238,6 +239,7 @@ fn build_forward_protobuf_handles_text_image_audio_video_document_and_errors() {
         file_sha256: None,
         file_enc_sha256: None,
         file_length: None,
+        sticker_audio: None,
     };
 
     let text_fwd = super::media_ops::build_forward_protobuf(&base).unwrap();
@@ -512,6 +514,7 @@ fn build_forward_protobuf_covers_video_audio_sticker_and_missing_keys() {
         is_deleted: false,
         is_forwarded: false,
         is_starred: false,
+        has_sticker_audio: false,
         reactions: Vec::new(),
         direct_path: Some("/v/vid".to_string()),
         media_url: Some("https://mmg.whatsapp.net/vid".to_string()),
@@ -519,6 +522,7 @@ fn build_forward_protobuf_covers_video_audio_sticker_and_missing_keys() {
         file_sha256: Some(vec![8u8; 32]),
         file_enc_sha256: Some(vec![7u8; 32]),
         file_length: Some(9999),
+        sticker_audio: None,
     };
 
     let vid_fwd = super::media_ops::build_forward_protobuf(&base).unwrap();
@@ -582,6 +586,7 @@ fn inbound_live_message_auto_unarchives_archived_chat() {
                 file_sha256: None,
                 file_enc_sha256: None,
                 file_length: None,
+                sticker_audio: None,
             }],
             true,
         )
@@ -593,6 +598,97 @@ fn inbound_live_message_auto_unarchives_archived_chat() {
         "live inbound message must auto-unarchive an archived chat"
     );
     assert_eq!(updated.unread_count, 1);
+}
+
+#[test]
+fn extracts_and_forwards_audio_sticker_preserving_companion_audio() {
+    let mut aud = wa::message::AudioMessage::default();
+    aud.url = Some("https://mmg.whatsapp.net/aud".to_string());
+    aud.direct_path = Some("/v/t62.7114-24/aud".to_string());
+    aud.media_key = Some(vec![11u8; 32]);
+    aud.file_sha256 = Some(vec![22u8; 32]);
+    aud.file_enc_sha256 = Some(vec![33u8; 32]);
+    aud.file_length = Some(8192);
+    aud.mimetype = Some("audio/ogg; codecs=opus".to_string());
+    aud.seconds = Some(3);
+
+    let mut stk = wa::message::StickerMessage::default();
+    stk.url = Some("https://mmg.whatsapp.net/stk".to_string());
+    stk.direct_path = Some("/v/t62.15575-24/stk".to_string());
+    stk.media_key = Some(vec![1u8; 32]);
+    stk.file_sha256 = Some(vec![2u8; 32]);
+    stk.file_enc_sha256 = Some(vec![3u8; 32]);
+    stk.file_length = Some(4096);
+    stk.mimetype = Some("image/webp".to_string());
+    stk.accessibility_label = Some("risa".to_string());
+    stk.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+        aud,
+    )));
+
+    let mut inner = wa::Message::default();
+    inner.sticker_message = MessageField::some(stk);
+    let mut fp = wa::message::FutureProofMessage::default();
+    fp.message = MessageField::some(inner);
+    let mut wrapped = wa::Message::default();
+    wrapped.audio_sticker_message = MessageField::some(fp);
+
+    let extracted = match extract_message_payload(&wrapped) {
+        ExtractedEvent::Message(f) => f,
+        other => panic!("expected audio sticker message, got {other:?}"),
+    };
+    assert_eq!(extracted.media_type.as_deref(), Some("sticker"));
+    assert_eq!(extracted.content, "[Audio Sticker] risa");
+    let sa = extracted
+        .sticker_audio
+        .clone()
+        .expect("companion sticker audio metadata");
+    assert_eq!(sa.direct_path.as_deref(), Some("/v/t62.7114-24/aud"));
+    assert_eq!(sa.file_length, Some(8192));
+    assert_eq!(sa.seconds, Some(3));
+
+    let record = crate::domain::models::MessageRecord {
+        id: "M-aud-stk".to_string(),
+        chat_jid: "56911112222@s.whatsapp.net".to_string(),
+        sender: "56911112222@s.whatsapp.net".to_string(),
+        sender_name: None,
+        chat_name: None,
+        content: extracted.content,
+        timestamp: chrono::Utc::now(),
+        is_from_me: false,
+        media_type: extracted.media_type,
+        filename: None,
+        mime_type: extracted.mime_type,
+        quoted_message_id: None,
+        is_edited: false,
+        is_deleted: false,
+        is_forwarded: false,
+        is_starred: false,
+        has_sticker_audio: true,
+        reactions: Vec::new(),
+        direct_path: extracted.direct_path,
+        media_url: extracted.media_url,
+        media_key: extracted.media_key,
+        file_sha256: extracted.file_sha256,
+        file_enc_sha256: extracted.file_enc_sha256,
+        file_length: extracted.file_length,
+        sticker_audio: Some(sa),
+    };
+
+    let fwd = super::media_ops::build_forward_protobuf(&record).unwrap();
+    let fwd_stk = fwd
+        .audio_sticker_message
+        .as_option()
+        .and_then(|w| w.message.as_option())
+        .and_then(|m| m.sticker_message.as_option())
+        .expect("forwarded audio_sticker_message");
+    assert_eq!(fwd_stk.direct_path.as_deref(), Some("/v/t62.15575-24/stk"));
+    match fwd_stk.audio.as_ref() {
+        Some(wa::message::sticker_message::Audio::AudioMessage(fwd_aud)) => {
+            assert_eq!(fwd_aud.direct_path.as_deref(), Some("/v/t62.7114-24/aud"));
+            assert_eq!(fwd_aud.seconds, Some(3));
+        }
+        other => panic!("expected forwarded AudioMessage, got {other:?}"),
+    }
 }
 
 #[test]

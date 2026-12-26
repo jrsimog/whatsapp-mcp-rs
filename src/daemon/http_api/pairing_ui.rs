@@ -9,7 +9,6 @@ use axum::response::{Html, IntoResponse, Response};
 
 use super::ApiState;
 use super::payloads::TokenQuery;
-use crate::domain::chat_lock::BROWSER_TOKEN_TTL_SECS;
 use crate::domain::pairing::{PairingHub, PairingTokenError, PairingUpdate, SocketLease};
 use tracing::debug;
 
@@ -346,19 +345,23 @@ pub(super) fn render_unlock_invalid_token_html(lang: UiLang) -> String {
         UiLang::Es => render_status_card_html(
             lang,
             false,
-            "Enlace inválido o expirado",
-            "Solicita un nuevo desbloqueo o ejecuta <code>whatsapp-mcp-rs unlock</code>.",
+            "Enlace no válido",
+            "Solicita abrir la ventana de clave o ejecuta <code>whatsapp-mcp-rs unlock</code>.",
         ),
         UiLang::En => render_status_card_html(
             lang,
             false,
-            "Invalid or expired link",
-            "Request a new unlock window or run <code>whatsapp-mcp-rs unlock</code>.",
+            "Invalid link",
+            "Request a new unlock prompt or run <code>whatsapp-mcp-rs unlock</code>.",
         ),
     }
 }
 
-pub(super) fn render_unlock_page_html(lang: UiLang) -> String {
+pub(super) fn render_unlock_page_html(lang: UiLang, initial_ttl_secs: u64) -> String {
+    let min_minutes = crate::domain::chat_lock::MIN_UNLOCK_TTL_SECS / 60;
+    let max_minutes = crate::domain::chat_lock::MAX_UNLOCK_TTL_SECS / 60;
+    let initial_minutes =
+        (initial_ttl_secs.saturating_add(30) / 60).clamp(min_minutes, max_minutes);
     let (
         title,
         heading,
@@ -372,8 +375,6 @@ pub(super) fn render_unlock_page_html(lang: UiLang) -> String {
         custom_label,
         slider_aria,
         submit_label,
-        expired_title,
-        expired_sub,
     ) = match lang {
         UiLang::Es => (
             "Desbloquear chats restringidos",
@@ -386,10 +387,8 @@ pub(super) fn render_unlock_page_html(lang: UiLang) -> String {
             "Tiempo visible",
             "Duración de visibilidad",
             "Personalizado",
-            "Duración personalizada en minutos",
+            "Duración personalizada de 3 minutos a 24 horas",
             "Desbloquear",
-            "Enlace expirado",
-            "Esta ventana venció por seguridad. Solicita un nuevo desbloqueo para continuar.",
         ),
         UiLang::En => (
             "Unlock restricted chats",
@@ -402,10 +401,8 @@ pub(super) fn render_unlock_page_html(lang: UiLang) -> String {
             "Visible duration",
             "Visibility duration",
             "Custom",
-            "Custom duration in minutes",
+            "Custom duration from 3 minutes to 24 hours",
             "Unlock",
-            "Link expired",
-            "This window expired for security. Request a new unlock window to continue.",
         ),
     };
     UNLOCK_PAGE_HTML
@@ -422,7 +419,5 @@ pub(super) fn render_unlock_page_html(lang: UiLang) -> String {
         .replace("__CUSTOM_LABEL__", custom_label)
         .replace("__SLIDER_ARIA__", slider_aria)
         .replace("__SUBMIT_LABEL__", submit_label)
-        .replace("__EXPIRED_TITLE__", expired_title)
-        .replace("__EXPIRED_SUB__", expired_sub)
-        .replace("__TOKEN_TTL_SECS__", &BROWSER_TOKEN_TTL_SECS.to_string())
+        .replace("__INITIAL_MINUTES__", &initial_minutes.to_string())
 }

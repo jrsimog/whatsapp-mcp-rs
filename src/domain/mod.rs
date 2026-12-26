@@ -1,10 +1,12 @@
 pub mod browser;
 pub mod chat_lock;
+pub mod doc_extract;
 pub mod jid;
 pub mod media;
 pub mod media_inspector;
 pub mod models;
 pub mod pairing;
+pub mod prompt_guard;
 pub mod protocol;
 pub mod qr;
 pub mod security;

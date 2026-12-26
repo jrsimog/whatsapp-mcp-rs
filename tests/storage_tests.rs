@@ -41,6 +41,7 @@ fn sample_msg(
         file_sha256: None,
         file_enc_sha256: None,
         file_length: None,
+        sticker_audio: None,
     }
 }
 
@@ -908,4 +909,224 @@ fn read_own_lid_from_session_db_strips_device_suffix() {
         SqliteMessageStore::read_own_pn_from_session_db(&sess_path).as_deref(),
         Some("56944423580@s.whatsapp.net")
     );
+}
+
+#[test]
+fn persists_migrates_and_clears_sticker_audio_metadata() {
+    use whatsapp_mcp_rs::domain::models::StickerAudioMeta;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_messages.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chats (
+                jid TEXT PRIMARY KEY,
+                name TEXT,
+                is_group INTEGER NOT NULL DEFAULT 0,
+                last_message_time INTEGER,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT NOT NULL,
+                chat_jid TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                timestamp INTEGER NOT NULL,
+                is_from_me INTEGER NOT NULL DEFAULT 0,
+                media_type TEXT,
+                filename TEXT,
+                mime_type TEXT,
+                direct_path TEXT,
+                media_url TEXT,
+                media_key BLOB,
+                file_sha256 BLOB,
+                file_enc_sha256 BLOB,
+                file_length INTEGER,
+                PRIMARY KEY (id, chat_jid)
+            );",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteMessageStore::open(&db_path).unwrap();
+    let chat = "56944423580@s.whatsapp.net";
+    let mut msg = sample_msg("stk-aud-1", chat, chat, "[Audio Sticker]", 0, false);
+    msg.media_type = Some("sticker".to_string());
+    msg.mime_type = Some("image/webp".to_string());
+    msg.direct_path = Some("/v/stk".to_string());
+    msg.media_url = Some("https://mmg.whatsapp.net/stk".to_string());
+    msg.media_key = Some(vec![1u8; 32]);
+    msg.file_sha256 = Some(vec![2u8; 32]);
+    msg.file_enc_sha256 = Some(vec![3u8; 32]);
+    msg.file_length = Some(4096);
+    msg.sticker_audio = Some(Box::new(StickerAudioMeta {
+        url: Some("https://mmg.whatsapp.net/aud".to_string()),
+        direct_path: Some("/v/aud".to_string()),
+        media_key: Some(vec![4u8; 32]),
+        file_sha256: Some(vec![5u8; 32]),
+        file_enc_sha256: Some(vec![6u8; 32]),
+        file_length: Some(2048),
+        mime_type: Some("audio/ogg; codecs=opus".to_string()),
+        media_key_timestamp: Some(1_700_000_000),
+        seconds: Some(2),
+    }));
+    store.upsert_message(&msg).unwrap();
+
+    let fetched = store
+        .get_message_by_id_and_chat("stk-aud-1", chat)
+        .unwrap()
+        .expect("stored audio sticker");
+    assert!(fetched.has_sticker_audio);
+    assert_eq!(
+        fetched
+            .sticker_audio
+            .as_ref()
+            .and_then(|a| a.direct_path.as_deref()),
+        Some("/v/aud")
+    );
+    let json_out = serde_json::to_value(&fetched).unwrap();
+    assert_eq!(json_out["has_sticker_audio"], serde_json::json!(true));
+    assert!(json_out.get("sticker_audio").is_none());
+
+    store.mark_message_deleted(chat, "stk-aud-1").unwrap();
+    let deleted = store
+        .get_message_by_id_and_chat("stk-aud-1", chat)
+        .unwrap()
+        .expect("deleted row");
+    assert!(deleted.is_deleted);
+    assert!(!deleted.has_sticker_audio);
+    assert!(deleted.sticker_audio.is_none());
+}
+
+#[test]
+fn migrates_legacy_fts5_to_index_filenames_and_supports_bm25_or_prefix_name_and_media_filters() {
+    use whatsapp_mcp_rs::domain::models::MessageSortBy;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_fts.db");
+
+    {
+        let _ = SqliteMessageStore::open(&db_path).unwrap();
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch(
+                r#"
+                DROP TRIGGER IF EXISTS messages_ai;
+                DROP TRIGGER IF EXISTS messages_ad;
+                DROP TRIGGER IF EXISTS messages_au;
+                DROP TABLE IF EXISTS messages_fts;
+                CREATE VIRTUAL TABLE messages_fts USING fts5(
+                    content,
+                    content='messages',
+                    content_rowid='rowid',
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                INSERT INTO chats (jid, name, is_group, last_message_time, updated_at)
+                VALUES ('56911112222@s.whatsapp.net', 'Carolina Rojas', 0, 1700000100, 1700000100);
+                INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, mime_type)
+                VALUES ('legacy-doc-1', '56911112222@s.whatsapp.net', '56911112222@s.whatsapp.net', '[Document]', 1700000100, 0, 'document', 'Contrato_Arriendo_2026.pdf', 'application/pdf');
+                INSERT INTO messages_fts (rowid, content) VALUES (1, '[Document]');
+                "#,
+            )
+            .unwrap();
+    }
+
+    let store = SqliteMessageStore::open(&db_path).unwrap();
+    store
+        .upsert_contact(UpsertContact {
+            jid: "56911112222@s.whatsapp.net",
+            phone: "56911112222",
+            push_name: Some("Caro"),
+            full_name: Some("Carolina Rojas"),
+        })
+        .unwrap();
+
+    let by_filename_prefix = store
+        .list_messages(&MessageQuery {
+            query: Some("arriend".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_filename_prefix.len(), 1);
+    assert_eq!(by_filename_prefix[0].id, "legacy-doc-1");
+
+    let newer_weak = sample_msg(
+        "m-weak",
+        "56911112222@s.whatsapp.net",
+        "56911112222@s.whatsapp.net",
+        "Texto largo con una mención aislada de presupuesto al pasar en una charla.",
+        600,
+        true,
+    );
+    store.upsert_message(&newer_weak).unwrap();
+
+    let mut older_strong = sample_msg(
+        "m-strong",
+        "56911112222@s.whatsapp.net",
+        "56911112222@s.whatsapp.net",
+        "Presupuesto oficial aprobado: presupuesto Q1 y presupuesto Q2.",
+        60,
+        false,
+    );
+    older_strong.media_type = Some("document".to_string());
+    older_strong.filename = Some("Presupuesto_2026.xlsx".to_string());
+    older_strong.mime_type =
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string());
+    store.upsert_message(&older_strong).unwrap();
+
+    let recent_order = store
+        .list_messages(&MessageQuery {
+            query: Some("presupuest".to_string()),
+            sort_by: MessageSortBy::Recent,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(recent_order[0].id, "m-weak");
+
+    let bm25_order = store
+        .list_messages(&MessageQuery {
+            query: Some("presupuest".to_string()),
+            sort_by: MessageSortBy::Relevance,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(bm25_order[0].id, "m-strong");
+
+    let or_and_exclude = store
+        .list_messages(&MessageQuery {
+            query: Some("arriendo OR presupuesto -charla".to_string()),
+            chat_jid: Some("carolina rojas".to_string()),
+            from_me: Some(false),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(or_and_exclude.len(), 2);
+
+    let pdf_only = store
+        .list_messages(&MessageQuery {
+            media_type: Some("pdf".to_string()),
+            sender_phone_number: Some("Carolina".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(pdf_only.len(), 1);
+    assert_eq!(pdf_only[0].id, "legacy-doc-1");
+
+    store
+        .set_chat_locked("56911112222@s.whatsapp.net", true)
+        .unwrap();
+    let locked_by_name = store
+        .list_messages(&MessageQuery {
+            chat_jid: Some("Carolina Rojas".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(locked_by_name.is_empty());
 }

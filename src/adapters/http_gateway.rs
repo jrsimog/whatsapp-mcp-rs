@@ -8,9 +8,11 @@ use serde::Serialize;
 use tracing::debug;
 
 use crate::domain::models::{
-    ActionResult, BlockedContactInfo, BusinessPayload, DownloadResult, GroupDetails, GroupInfo,
-    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterSummary,
-    NumberCheckResult, PollResults, ProfilePictureInfo, RelinkStatus, SendResult,
+    ActionResult, BlockedContactInfo, BusinessPayload, CallLinkInfo, ChatLabelsSnapshot,
+    CommunitySummary, DownloadResult, GroupDetails, GroupInfo, GroupInviteOutcome,
+    GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterMessageSummary,
+    NewsletterSummary, NumberCheckResult, OutboundSafetyStatus, PollResults, ProfilePictureInfo,
+    RelinkStatus, SendResult,
 };
 use crate::domain::security::{
     INTERNAL_AUDITED_HEADER, load_existing_api_token, read_active_api_url,
@@ -52,10 +54,18 @@ struct SendRequestBody<'a> {
     mentions: Option<&'a [String]>,
     #[serde(skip_serializing_if = "is_zero_u8")]
     typing_seconds: u8,
+    #[serde(skip_serializing_if = "is_false")]
+    as_document: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    view_once: bool,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Serialize)]
@@ -70,6 +80,10 @@ struct SendPollBody<'a> {
 struct SendAudioBody<'a> {
     recipient: &'a str,
     media_path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to_message_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    view_once: bool,
 }
 
 #[derive(Serialize)]
@@ -320,6 +334,27 @@ impl HttpWhatsAppGateway {
         })
         .await
     }
+
+    async fn post_json_with_timeout<B: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        timeout: Duration,
+    ) -> AppResult<R> {
+        let audited = self.audited_by_caller;
+        self.send_json(path, |client, url| {
+            let mut req = client.post(url).json(body).timeout(timeout);
+            if audited {
+                req = req.header(INTERNAL_AUDITED_HEADER, "1");
+            }
+            req
+        })
+        .await
+    }
+}
+
+fn interactive_wait_timeout(wait_seconds: u64) -> Duration {
+    Duration::from_secs(wait_seconds.min(180).saturating_add(15).max(30))
 }
 
 #[derive(Serialize)]
@@ -367,6 +402,8 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
                 reply_to_message_id,
                 mentions: mentions_opt,
                 typing_seconds,
+                as_document: false,
+                view_once: false,
             },
         )
         .await
@@ -378,7 +415,7 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
         media_path: &str,
         caption: Option<&str>,
     ) -> AppResult<SendResult> {
-        self.send_file_with_reply(recipient, media_path, caption, None)
+        self.send_file_with_options(recipient, media_path, caption, None, false, false)
             .await
     }
 
@@ -389,6 +426,26 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
         caption: Option<&str>,
         reply_to_message_id: Option<&str>,
     ) -> AppResult<SendResult> {
+        self.send_file_with_options(
+            recipient,
+            media_path,
+            caption,
+            reply_to_message_id,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn send_file_with_options(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        caption: Option<&str>,
+        reply_to_message_id: Option<&str>,
+        as_document: bool,
+        view_once: bool,
+    ) -> AppResult<SendResult> {
         self.post_json(
             "/api/send",
             &SendRequestBody {
@@ -398,18 +455,52 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
                 reply_to_message_id,
                 mentions: None,
                 typing_seconds: 0,
+                as_document,
+                view_once,
             },
         )
         .await
     }
 
     async fn send_audio(&self, recipient: &str, media_path: &str) -> AppResult<SendResult> {
+        self.send_audio_with_options(recipient, media_path, None, false)
+            .await
+    }
+
+    async fn send_audio_with_options(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        reply_to_message_id: Option<&str>,
+        view_once: bool,
+    ) -> AppResult<SendResult> {
         self.post_json(
             "/api/send-audio",
             &SendAudioBody {
                 recipient,
                 media_path,
+                reply_to_message_id,
+                view_once,
             },
+        )
+        .await
+    }
+
+    async fn send_sticker(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        audio_path: Option<&str>,
+        reply_to_message_id: Option<&str>,
+    ) -> AppResult<SendResult> {
+        self.post_json(
+            "/api/send-sticker",
+            &serde_json::json!({
+                "recipient": recipient,
+                "media_path": media_path,
+                "audio_path": audio_path,
+                "reply_to_message_id": reply_to_message_id,
+            }),
         )
         .await
     }
@@ -558,13 +649,14 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
         wait_seconds: u64,
         open_browser: bool,
     ) -> AppResult<LockedChatsStatus> {
-        self.post_json(
+        self.post_json_with_timeout(
             "/api/locked/request-unlock",
             &RequestUnlockBody {
                 ttl_seconds: ttl_secs,
                 wait_seconds,
                 open_browser,
             },
+            interactive_wait_timeout(wait_seconds),
         )
         .await
     }
@@ -1052,12 +1144,13 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
         wait_seconds: u64,
         open_browser: bool,
     ) -> AppResult<RelinkStatus> {
-        self.post_json(
+        self.post_json_with_timeout(
             "/api/auth/relink",
             &serde_json::json!({
                 "wait_seconds": wait_seconds,
                 "open_browser": open_browser,
             }),
+            interactive_wait_timeout(wait_seconds),
         )
         .await
     }
@@ -1074,6 +1167,167 @@ impl WhatsAppGateway for HttpWhatsAppGateway {
         self.post_json(
             "/api/update/apply",
             &serde_json::json!({ "confirm_restart": confirm_restart }),
+        )
+        .await
+    }
+
+    async fn reject_call(&self, call_id: &str, caller_jid: &str) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/call/reject",
+            &serde_json::json!({ "call_id": call_id, "caller_jid": caller_jid }),
+        )
+        .await
+    }
+
+    async fn create_call_link(&self, media: &str) -> AppResult<CallLinkInfo> {
+        self.post_json("/api/call/link", &serde_json::json!({ "media": media }))
+            .await
+    }
+
+    async fn list_labels(&self) -> AppResult<ChatLabelsSnapshot> {
+        self.get_json("/api/labels").await
+    }
+
+    async fn manage_label(
+        &self,
+        action: &str,
+        label_id: Option<&str>,
+        name: Option<&str>,
+        color: Option<i32>,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/label/manage",
+            &serde_json::json!({
+                "action": action,
+                "label_id": label_id,
+                "name": name,
+                "color": color,
+            }),
+        )
+        .await
+    }
+
+    async fn set_chat_labels(
+        &self,
+        chat_jid: &str,
+        action: &str,
+        label_ids: &[String],
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/chat/labels",
+            &serde_json::json!({
+                "chat_jid": chat_jid,
+                "action": action,
+                "label_ids": label_ids,
+            }),
+        )
+        .await
+    }
+
+    async fn update_group_settings(
+        &self,
+        group_jid: &str,
+        announce_only: Option<bool>,
+        locked_info: Option<bool>,
+        ephemeral_seconds: Option<u32>,
+        membership_approval: Option<bool>,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/group/settings",
+            &serde_json::json!({
+                "group_jid": group_jid,
+                "announce_only": announce_only,
+                "locked_info": locked_info,
+                "ephemeral_seconds": ephemeral_seconds,
+                "membership_approval": membership_approval,
+            }),
+        )
+        .await
+    }
+
+    async fn handle_group_membership_requests(
+        &self,
+        group_jid: &str,
+        action: &str,
+        participants: &[String],
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/group/requests/handle",
+            &serde_json::json!({
+                "group_jid": group_jid,
+                "action": action,
+                "participants": participants,
+            }),
+        )
+        .await
+    }
+
+    async fn join_group_by_invite(
+        &self,
+        invite: &str,
+        preview_only: bool,
+    ) -> AppResult<GroupInviteOutcome> {
+        self.post_json(
+            "/api/group/join",
+            &serde_json::json!({
+                "invite": invite,
+                "preview_only": preview_only,
+            }),
+        )
+        .await
+    }
+
+    async fn list_communities(&self) -> AppResult<Vec<CommunitySummary>> {
+        self.get_json("/api/communities").await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn manage_community(
+        &self,
+        action: &str,
+        community_jid: Option<&str>,
+        name: Option<&str>,
+        description: Option<&str>,
+        subgroup_jids: &[String],
+        participants: &[String],
+        remove_orphan_members: bool,
+    ) -> AppResult<ActionResult> {
+        self.post_json(
+            "/api/community/manage",
+            &serde_json::json!({
+                "action": action,
+                "community_jid": community_jid,
+                "name": name,
+                "description": description,
+                "subgroup_jids": subgroup_jids,
+                "participants": participants,
+                "remove_orphan_members": remove_orphan_members,
+            }),
+        )
+        .await
+    }
+
+    async fn get_newsletter_messages(
+        &self,
+        newsletter_jid: &str,
+        count: u32,
+        before_server_id: Option<u64>,
+    ) -> AppResult<Vec<NewsletterMessageSummary>> {
+        self.post_json(
+            "/api/newsletter/messages",
+            &serde_json::json!({
+                "newsletter_jid": newsletter_jid,
+                "count": count,
+                "before_server_id": before_server_id,
+            }),
+        )
+        .await
+    }
+
+    async fn set_outbound_kill_switch(&self, enabled: bool) -> AppResult<OutboundSafetyStatus> {
+        self.post_json(
+            "/api/security/kill-switch",
+            &serde_json::json!({ "enabled": enabled }),
         )
         .await
     }
@@ -1265,5 +1519,60 @@ mod tests {
             0,
             "timeout after connecting must never trigger a duplicate retry"
         );
+    }
+
+    #[tokio::test]
+    async fn interactive_unlock_and_relink_override_default_client_timeout() {
+        use axum::routing::post;
+
+        let app = Router::new()
+            .route(
+                "/api/locked/request-unlock",
+                post(|| async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    (
+                        StatusCode::OK,
+                        "{\"unlocked\":true,\"expires_in_seconds\":86400}",
+                    )
+                }),
+            )
+            .route(
+                "/api/auth/relink",
+                post(|| async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    (
+                        StatusCode::OK,
+                        "{\"status\":\"awaiting_qr\",\"qr_url\":\"http://127.0.0.1:8787/qr\",\"message\":\"Scan QR\"}",
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let live_url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut gateway = HttpWhatsAppGateway::new(live_url, None);
+        gateway.client = Client::builder()
+            .timeout(Duration::from_millis(40))
+            .build()
+            .expect("short-timeout client");
+
+        let status = gateway
+            .request_locked_chats_unlock(86_400, 90, true)
+            .await
+            .expect("per-request interactive timeout must outlive default client timeout");
+        assert!(status.unlocked);
+        assert_eq!(status.expires_in_seconds, Some(86_400));
+
+        let relink = gateway
+            .trigger_relink(90, true)
+            .await
+            .expect("relink interactive timeout must outlive default client timeout");
+        assert_eq!(relink.status, "awaiting_qr");
+        assert_eq!(relink.qr_url.as_deref(), Some("http://127.0.0.1:8787/qr"));
+
+        assert_eq!(interactive_wait_timeout(90), Duration::from_secs(105));
+        assert_eq!(interactive_wait_timeout(500), Duration::from_secs(195));
     }
 }

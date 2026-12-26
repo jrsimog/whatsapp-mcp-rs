@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use chrono::Utc;
 use tracing::warn;
-use whatsapp_rust::download::{DownloadLimits, DownloadParams};
+use whatsapp_rust::download::DownloadParams;
 use whatsapp_rust::prelude::{EditOptions, Jid, MessageBuilderExt};
 use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::send::RevokeType;
@@ -15,10 +15,13 @@ use super::extractor::{escape_vcard_value, format_contact_card, format_location}
 use super::media_ops::{build_forward_protobuf, meta_from_upload, transcribe_audio_local};
 use crate::domain::jid::normalize_recipient;
 use crate::domain::media::{
-    MediaCategory, build_media_message, build_media_message_with_context, detect_media,
-    download_filename, sanitize_filename,
+    MediaCategory, build_media_message_with_context, build_sticker_message_with_audio,
+    detect_media, download_filename, extension_for_mime, force_document_category, is_animated_webp,
+    sanitize_filename, wrap_view_once,
 };
-use crate::domain::models::{ActionResult, DownloadResult, HealthResponse, SendResult};
+use crate::domain::models::{
+    ActionResult, DownloadResult, HealthResponse, SendResult, StickerAudioMeta,
+};
 use crate::domain::security::enforce_private_file;
 use crate::domain::telemetry::UsageSummary;
 use crate::domain::updater::UpdateState;
@@ -40,6 +43,7 @@ impl NativeWhatsAppAdapter {
             protocol: self.health.snapshot(),
             store: self.store.stats()?,
             update_status,
+            outbound_safety: None,
         })
     }
 
@@ -132,6 +136,7 @@ impl NativeWhatsAppAdapter {
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         })?;
         let _ = self.store.clear_chat_unread(&norm_jid);
 
@@ -160,6 +165,31 @@ impl NativeWhatsAppAdapter {
         caption: Option<&str>,
         reply_to_message_id: Option<&str>,
     ) -> AppResult<SendResult> {
+        self.impl_send_file_with_options(
+            recipient,
+            media_path,
+            caption,
+            reply_to_message_id,
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn impl_send_file_with_options(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        caption: Option<&str>,
+        reply_to_message_id: Option<&str>,
+        as_document: bool,
+        view_once: bool,
+    ) -> AppResult<SendResult> {
+        if as_document && view_once {
+            return Err(AppError::Validation(
+                "as_document and view_once cannot both be true".to_string(),
+            ));
+        }
         let client = self.active_client()?;
         let (norm_jid, jid) = self.parse_send_jid(recipient)?;
         let reply_id = reply_to_message_id
@@ -182,7 +212,17 @@ impl NativeWhatsAppAdapter {
         })?;
 
         let header_len = bytes.len().min(32);
-        let media_info = detect_media(path, &bytes[..header_len]);
+        let detected = detect_media(path, &bytes[..header_len]);
+        let media_info = if as_document {
+            force_document_category(detected)
+        } else {
+            detected
+        };
+        if view_once && media_info.category == MediaCategory::Document {
+            return Err(AppError::Validation(
+                "view_once is only supported for images, videos, or voice notes".to_string(),
+            ));
+        }
         let upload = client
             .upload(
                 bytes,
@@ -195,13 +235,18 @@ impl NativeWhatsAppAdapter {
             })?;
 
         let meta = meta_from_upload(&upload);
-        let proto_msg = build_media_message_with_context(
+        let base_msg = build_media_message_with_context(
             &media_info,
             caption,
             meta.clone(),
             false,
             context_info,
         );
+        let proto_msg = if view_once {
+            wrap_view_once(base_msg)
+        } else {
+            base_msg
+        };
         let res = client
             .send_message(jid, proto_msg)
             .await
@@ -229,6 +274,7 @@ impl NativeWhatsAppAdapter {
             file_sha256: Some(meta.file_sha256),
             file_enc_sha256: Some(meta.file_enc_sha256),
             file_length: Some(meta.file_length),
+            sticker_audio: None,
         })?;
         let _ = self.store.clear_chat_unread(&norm_jid);
 
@@ -248,8 +294,33 @@ impl NativeWhatsAppAdapter {
         recipient: &str,
         media_path: &str,
     ) -> AppResult<SendResult> {
+        self.impl_send_audio_with_options(recipient, media_path, None, false)
+            .await
+    }
+
+    pub(super) async fn impl_send_audio_with_options(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        reply_to_message_id: Option<&str>,
+        view_once: bool,
+    ) -> AppResult<SendResult> {
         let client = self.active_client()?;
         let (norm_jid, jid) = self.parse_send_jid(recipient)?;
+        let reply_id = reply_to_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let context_info = reply_id.as_ref().map(|quoted_id| {
+            let mut ctx = wa::ContextInfo::default();
+            ctx.stanza_id = Some(quoted_id.clone());
+            if let Ok(Some(quoted)) = self.store.get_message_by_id_and_chat(quoted_id, &norm_jid)
+                && !quoted.is_from_me
+            {
+                ctx.participant = Some(quoted.sender);
+            }
+            ctx
+        });
         let src_path = Path::new(media_path);
         if !src_path.exists() {
             return Err(AppError::NotFound(format!(
@@ -292,7 +363,13 @@ impl NativeWhatsAppAdapter {
             .map_err(|e| AppError::Gateway(format!("failed uploading audio: {e}")))?;
 
         let meta = meta_from_upload(&upload);
-        let proto_msg = build_media_message(&media_info, None, meta.clone(), true);
+        let base_msg =
+            build_media_message_with_context(&media_info, None, meta.clone(), true, context_info);
+        let proto_msg = if view_once {
+            wrap_view_once(base_msg)
+        } else {
+            base_msg
+        };
         let res = client
             .send_message(jid, proto_msg)
             .await
@@ -310,7 +387,7 @@ impl NativeWhatsAppAdapter {
             media_type: Some("audio".to_string()),
             filename: Some(media_info.file_name),
             mime_type: Some(media_info.mime_type),
-            quoted_message_id: None,
+            quoted_message_id: reply_id,
             is_edited: false,
             is_deleted: false,
             is_forwarded: false,
@@ -320,6 +397,7 @@ impl NativeWhatsAppAdapter {
             file_sha256: Some(meta.file_sha256),
             file_enc_sha256: Some(meta.file_enc_sha256),
             file_length: Some(meta.file_length),
+            sticker_audio: None,
         })?;
         let _ = self.store.clear_chat_unread(&norm_jid);
 
@@ -328,6 +406,194 @@ impl NativeWhatsAppAdapter {
             message_id: Some(msg_id),
             recipient: norm_jid,
             message: format!("Audio voice note sent to {recipient}"),
+        })
+    }
+
+    async fn prepare_sticker_audio(&self, audio_path: &str) -> AppResult<(Vec<u8>, String)> {
+        let src_path = Path::new(audio_path);
+        let raw_bytes = tokio::fs::read(src_path).await.map_err(|e| {
+            AppError::NotFound(format!(
+                "failed reading sticker audio file '{audio_path}': {e}"
+            ))
+        })?;
+        if raw_bytes.is_empty() {
+            return Err(AppError::Validation(format!(
+                "sticker audio file '{audio_path}' must not be empty"
+            )));
+        }
+        let header_end = raw_bytes.len().min(32);
+        let detected = detect_media(src_path, &raw_bytes[..header_end]);
+        if detected.category != MediaCategory::Audio {
+            return Err(AppError::Validation(format!(
+                "sticker audio file '{audio_path}' must be a valid audio clip (.ogg, .opus, .mp3, .m4a, .aac, .flac, .wav)"
+            )));
+        }
+        let (final_bytes, final_mime) =
+            if detected.mime_type.starts_with("audio/ogg") || raw_bytes.starts_with(b"OggS") {
+                (raw_bytes, "audio/ogg; codecs=opus".to_string())
+            } else {
+                match self.convert_to_ogg_opus(src_path).await {
+                    Ok(converted) => {
+                        let res = tokio::fs::read(&converted).await;
+                        let _ = tokio::fs::remove_file(&converted).await;
+                        (res?, "audio/ogg; codecs=opus".to_string())
+                    }
+                    Err(err) => {
+                        if matches!(
+                            detected.mime_type.as_str(),
+                            "audio/mpeg" | "audio/mp4" | "audio/aac"
+                        ) {
+                            (raw_bytes, detected.mime_type)
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            };
+        if final_bytes.len() > 1_048_576 {
+            return Err(AppError::Validation(format!(
+                "sticker audio clip '{audio_path}' ({} bytes) exceeds 1 MiB WhatsApp audio-sticker limit",
+                final_bytes.len()
+            )));
+        }
+        Ok((final_bytes, final_mime))
+    }
+
+    pub(super) async fn impl_send_sticker(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        audio_path: Option<&str>,
+        reply_to_message_id: Option<&str>,
+    ) -> AppResult<SendResult> {
+        let path = Path::new(media_path);
+        let bytes = tokio::fs::read(path).await.map_err(|e| {
+            AppError::NotFound(format!("failed reading sticker file '{media_path}': {e}"))
+        })?;
+        if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+            return Err(AppError::Validation(format!(
+                "sticker file '{media_path}' must be a valid RIFF WebP (.webp) image"
+            )));
+        }
+        if bytes.len() > 1_048_576 {
+            return Err(AppError::Validation(format!(
+                "sticker file '{media_path}' exceeds 1 MiB WhatsApp sticker limit"
+            )));
+        }
+        let prepared_audio = match audio_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(aud_path) => Some(self.prepare_sticker_audio(aud_path).await?),
+            None => None,
+        };
+
+        let client = self.active_client()?;
+        let (norm_jid, jid) = self.parse_send_jid(recipient)?;
+        let reply_id = reply_to_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let context_info = reply_id.as_ref().map(|quoted_id| {
+            let mut ctx = wa::ContextInfo::default();
+            ctx.stanza_id = Some(quoted_id.clone());
+            if let Ok(Some(quoted)) = self.store.get_message_by_id_and_chat(quoted_id, &norm_jid)
+                && !quoted.is_from_me
+            {
+                ctx.participant = Some(quoted.sender);
+            }
+            ctx
+        });
+        let animated = is_animated_webp(&bytes);
+        let file_name = sanitize_filename(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sticker.webp"),
+        );
+
+        let (meta, audio_upload_pair, stored_audio) = match prepared_audio {
+            Some((aud_bytes, aud_mime)) => {
+                let (stk_up, aud_up) = tokio::try_join!(
+                    client.upload(bytes, MediaType::Sticker, Default::default()),
+                    client.upload(aud_bytes, MediaType::Audio, Default::default()),
+                )
+                .map_err(|e| AppError::Gateway(format!("failed uploading audio sticker: {e}")))?;
+                let stk_meta = meta_from_upload(&stk_up);
+                let aud_meta = meta_from_upload(&aud_up);
+                let stored = StickerAudioMeta {
+                    url: Some(aud_meta.url.clone()),
+                    direct_path: Some(aud_meta.direct_path.clone()),
+                    media_key: Some(aud_meta.media_key.clone()),
+                    file_sha256: Some(aud_meta.file_sha256.clone()),
+                    file_enc_sha256: Some(aud_meta.file_enc_sha256.clone()),
+                    file_length: Some(aud_meta.file_length),
+                    mime_type: Some(aud_mime.clone()),
+                    media_key_timestamp: Some(aud_meta.media_key_timestamp),
+                    seconds: None,
+                };
+                (stk_meta, Some((aud_meta, aud_mime)), Some(Box::new(stored)))
+            }
+            None => {
+                let upload = client
+                    .upload(bytes, MediaType::Sticker, Default::default())
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed uploading sticker: {e}")))?;
+                (meta_from_upload(&upload), None, None)
+            }
+        };
+
+        let has_audio = audio_upload_pair.is_some();
+        let proto_msg = build_sticker_message_with_audio(
+            meta.clone(),
+            animated,
+            audio_upload_pair
+                .as_ref()
+                .map(|(m, mime)| (m.clone(), mime.as_str())),
+            context_info,
+        );
+        let res = client
+            .send_message(jid, proto_msg)
+            .await
+            .map_err(|e| AppError::Gateway(format!("failed sending sticker: {e}")))?;
+
+        let msg_id = res.message_id.to_string();
+        let summary = if has_audio {
+            "[Audio Sticker]".to_string()
+        } else {
+            "[Sticker]".to_string()
+        };
+        self.store.upsert_message(&UpsertMessage {
+            id: msg_id.clone(),
+            chat_jid: norm_jid.clone(),
+            chat_name: None,
+            sender: self.own_sender_label(),
+            content: summary,
+            timestamp: Utc::now(),
+            is_from_me: true,
+            media_type: Some("sticker".to_string()),
+            filename: Some(file_name),
+            mime_type: Some("image/webp".to_string()),
+            quoted_message_id: reply_id,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: Some(meta.direct_path),
+            media_url: Some(meta.url),
+            media_key: Some(meta.media_key),
+            file_sha256: Some(meta.file_sha256),
+            file_enc_sha256: Some(meta.file_enc_sha256),
+            file_length: Some(meta.file_length),
+            sticker_audio: stored_audio,
+        })?;
+        let _ = self.store.clear_chat_unread(&norm_jid);
+
+        let label = if has_audio {
+            "Audio sticker"
+        } else {
+            "Sticker"
+        };
+        Ok(SendResult {
+            success: true,
+            message_id: Some(msg_id),
+            recipient: norm_jid,
+            message: format!("{label} sent to {recipient}"),
         })
     }
 
@@ -397,6 +663,7 @@ impl NativeWhatsAppAdapter {
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         })?;
         let _ = self.store.clear_chat_unread(&norm_jid);
 
@@ -472,6 +739,7 @@ impl NativeWhatsAppAdapter {
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         })?;
         let _ = self.store.clear_chat_unread(&norm_jid);
 
@@ -560,6 +828,7 @@ impl NativeWhatsAppAdapter {
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         })?;
         let _ = self.store.clear_chat_unread(&norm_jid);
 
@@ -616,6 +885,14 @@ impl NativeWhatsAppAdapter {
             AppError::NotFound("stored message is missing file_enc_sha256".to_string())
         })?;
         let file_length = record.file_length.unwrap_or(0);
+        if let Some(max_mb) = self.config.max_media_mb.filter(|&mb| mb > 0) {
+            let max_bytes = max_mb.saturating_mul(1024 * 1024);
+            if file_length > max_bytes {
+                return Err(AppError::Validation(format!(
+                    "media attachment size ({file_length} bytes) exceeds configured --max-media-mb ({max_mb} MiB)"
+                )));
+            }
+        }
 
         let params = DownloadParams::encrypted(
             direct_path,
@@ -640,7 +917,7 @@ impl NativeWhatsAppAdapter {
 
         let file = std::fs::File::create(&target_path)?;
         let initial_dl = client
-            .download_to_writer(&params, file, DownloadLimits::default())
+            .download_to_writer(&params, file, self.download_limits())
             .await;
 
         let mut recovered = false;
@@ -660,6 +937,8 @@ impl NativeWhatsAppAdapter {
         let _ = enforce_private_file(&target_path);
 
         let mut transcript = None;
+        let mut audio_file_path = None;
+        let mut audio_mime_type = None;
         let mut extra_note = if recovered {
             " (recovered via media reupload)"
         } else {
@@ -667,7 +946,62 @@ impl NativeWhatsAppAdapter {
         }
         .to_string();
 
-        if transcribe && media_type_str == "audio" {
+        if media_type_str == "sticker"
+            && let Some(ref sa) = record.sticker_audio
+            && let (Some(a_dp), Some(a_mk), Some(a_sha), Some(a_enc)) = (
+                sa.direct_path.as_deref(),
+                sa.media_key.as_deref(),
+                sa.file_sha256.as_deref(),
+                sa.file_enc_sha256.as_deref(),
+            )
+        {
+            let a_len = sa.file_length.unwrap_or(0);
+            if let Some(max_mb) = self.config.max_media_mb.filter(|&mb| mb > 0) {
+                let max_bytes = max_mb.saturating_mul(1024 * 1024);
+                if a_len > max_bytes {
+                    return Err(AppError::Validation(format!(
+                        "sticker audio attachment size ({a_len} bytes) exceeds configured --max-media-mb ({max_mb} MiB)"
+                    )));
+                }
+            }
+            let a_params =
+                DownloadParams::encrypted(a_dp, a_mk, a_sha, a_enc, a_len, MediaType::Audio)
+                    .map_err(|e| {
+                        AppError::Gateway(format!(
+                            "invalid stored sticker audio download params: {e}"
+                        ))
+                    })?;
+            let a_ext = extension_for_mime(sa.mime_type.as_deref(), "audio");
+            let a_target = target_dir.join(format!("{safe_id}_sticker_audio.{a_ext}"));
+            let a_file = std::fs::File::create(&a_target)?;
+            match client
+                .download_to_writer(&a_params, a_file, self.download_limits())
+                .await
+            {
+                Ok(_) => {
+                    let _ = enforce_private_file(&a_target);
+                    if transcribe {
+                        match transcribe_audio_local(&self.config.store_dir, &a_target).await {
+                            Some(txt) => transcript = Some(txt),
+                            None => extra_note
+                                .push_str("; whisper CLI not installed, transcription skipped"),
+                        }
+                    }
+                    audio_file_path = Some(a_target.to_string_lossy().to_string());
+                    audio_mime_type = Some(
+                        sa.mime_type
+                            .clone()
+                            .unwrap_or_else(|| "audio/ogg; codecs=opus".to_string()),
+                    );
+                    extra_note.push_str(" (with companion sticker audio)");
+                }
+                Err(aud_err) => {
+                    let _ = std::fs::remove_file(&a_target);
+                    warn!(%aud_err, "companion sticker audio CDN download failed");
+                    extra_note.push_str("; companion sticker audio download failed");
+                }
+            }
+        } else if transcribe && media_type_str == "audio" {
             match transcribe_audio_local(&self.config.store_dir, &target_path).await {
                 Some(txt) => transcript = Some(txt),
                 None => extra_note.push_str("; whisper CLI not installed, transcription skipped"),
@@ -680,6 +1014,8 @@ impl NativeWhatsAppAdapter {
             message: format!("Downloaded {media_type_str} media{extra_note}"),
             file_path: Some(path_str),
             mime_type: record.mime_type,
+            audio_file_path,
+            audio_mime_type,
             transcript,
         })
     }
@@ -850,6 +1186,7 @@ impl NativeWhatsAppAdapter {
             file_sha256: record.file_sha256,
             file_enc_sha256: record.file_enc_sha256,
             file_length: record.file_length,
+            sticker_audio: record.sticker_audio,
         })?;
         let _ = self.store.clear_chat_unread(&norm_target);
 

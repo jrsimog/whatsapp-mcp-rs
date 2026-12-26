@@ -3,7 +3,9 @@
 mod args;
 pub mod discovery;
 mod handler;
+mod tools_automation;
 mod tools_chats_social;
+mod tools_governance;
 mod tools_groups_contacts;
 mod tools_media_actions;
 mod tools_messaging;
@@ -22,11 +24,16 @@ use rmcp::{
 use serde::Serialize;
 
 use crate::config::{Toolset, ToolsetsFilter};
-use crate::domain::models::{ChatSummary, MessageRecord};
-use crate::domain::security::{PendingSendStore, SecurityPolicy, fence_untrusted_text};
+use crate::domain::models::{
+    ChatSummary, DraftConfirmation, MessageRecord, ScheduledMessageRecord,
+};
+use crate::domain::security::{
+    PendingSendAction, PendingSendStore, SecurityPolicy, fence_untrusted_snippet,
+    fence_untrusted_text, validate_reply_quote_isolation,
+};
 use crate::domain::telemetry::AuditLogger;
 use crate::domain::updater::{StagedUpdater, format_pending_update_notice};
-use crate::error::AppError;
+use crate::error::{AppError, AppResult};
 use crate::ports::gateway::WhatsAppGateway;
 use crate::storage::sqlite::SqliteMessageStore;
 
@@ -50,6 +57,8 @@ const CORE_TOOLS: &[&str] = &[
     "list_calls",
     "list_statuses",
     "get_poll_results",
+    "list_unanswered_chats",
+    "get_chat_analytics",
 ];
 
 const MESSAGING_TOOLS: &[&str] = &[
@@ -68,6 +77,7 @@ const MESSAGING_TOOLS: &[&str] = &[
 const MEDIA_TOOLS: &[&str] = &[
     "send_file",
     "send_audio_message",
+    "send_sticker",
     "download_media",
     "post_status",
     "revoke_status",
@@ -78,6 +88,8 @@ const ADMIN_TOOLS: &[&str] = &[
     "delete_message",
     "forward_message",
     "fetch_history",
+    "export_chat",
+    "reject_call",
     "archive_chat",
     "pin_chat",
     "mute_chat",
@@ -101,6 +113,12 @@ const GROUPS_TOOLS: &[&str] = &[
     "get_group_invite_link",
     "get_group_membership_requests",
     "leave_group",
+    "update_group_settings",
+    "handle_group_membership_requests",
+    "join_group_by_invite",
+    "list_communities",
+    "manage_community",
+    "create_call_link",
 ];
 
 const CONTACTS_TOOLS: &[&str] = &[
@@ -113,12 +131,23 @@ const CONTACTS_TOOLS: &[&str] = &[
     "update_profile",
     "list_newsletters",
     "manage_newsletter",
+    "get_newsletter_messages",
 ];
 
 const BUSINESS_TOOLS: &[&str] = &[
     "get_business_catalog",
     "get_business_collections",
     "get_business_order",
+    "list_labels",
+    "manage_label",
+    "set_chat_labels",
+];
+
+const AUTOMATION_TOOLS: &[&str] = &[
+    "schedule_message",
+    "list_scheduled_messages",
+    "cancel_scheduled_message",
+    "set_outbound_kill_switch",
 ];
 
 const LEAN_TOOLS: &[&str] = &[
@@ -144,11 +173,13 @@ const MUTATING_TOOLS: &[&str] = &[
     "send_contact",
     "send_file",
     "send_audio_message",
+    "send_sticker",
     "react_message",
     "edit_message",
     "delete_message",
     "forward_message",
     "mark_read",
+    "reject_call",
     "send_poll",
     "vote_poll",
     "create_event",
@@ -169,11 +200,21 @@ const MUTATING_TOOLS: &[&str] = &[
     "update_group_description",
     "manage_group_participants",
     "leave_group",
+    "update_group_settings",
+    "handle_group_membership_requests",
+    "join_group_by_invite",
+    "manage_community",
+    "create_call_link",
     "save_contact",
     "remove_contact",
     "set_contact_blocked",
     "update_profile",
     "manage_newsletter",
+    "manage_label",
+    "set_chat_labels",
+    "schedule_message",
+    "cancel_scheduled_message",
+    "set_outbound_kill_switch",
     "confirm_send",
     "relink_session",
     "apply_update",
@@ -203,6 +244,8 @@ impl WhatsAppMcpServer {
         router.merge(Self::media_actions_router());
         router.merge(Self::chats_social_router());
         router.merge(Self::groups_contacts_router());
+        router.merge(Self::automation_router());
+        router.merge(Self::governance_router());
         router
     }
 
@@ -285,6 +328,11 @@ impl WhatsAppMcpServer {
                     router.remove_route(name);
                 }
             }
+            if !toolsets.includes(Toolset::Automation) {
+                for name in AUTOMATION_TOOLS {
+                    router.remove_route(name);
+                }
+            }
         }
         if !security.confirm_send {
             router.remove_route("confirm_send");
@@ -350,9 +398,87 @@ impl WhatsAppMcpServer {
             .map_err(to_mcp_err)
     }
 
+    pub(super) fn check_outbox_cancel(&self, target: &str) -> Result<(), McpError> {
+        let candidates = self.store.resolve_jid_equivalents(target);
+        self.security
+            .check_outbox_cancel_candidates(target, &candidates)
+            .map_err(to_mcp_err)
+    }
+
     pub(super) fn is_chat_allowed_resolved(&self, raw_jid: &str) -> bool {
         let candidates = self.store.resolve_jid_equivalents(raw_jid);
         self.security.is_any_chat_allowed(&candidates)
+    }
+
+    /// Validates that any `reply_to_message_id` belongs to `target` (or its `LID <-> PN` alias)
+    /// and never references a locked conversation while the locker is closed.
+    pub(super) async fn check_reply_quote(
+        &self,
+        target: &str,
+        reply_to_message_id: Option<&str>,
+    ) -> Result<(), McpError> {
+        let Some(quoted_id) = reply_to_message_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let (quoted_chats, any_locked) = self
+            .store
+            .find_quoted_message_chats(quoted_id)
+            .map_err(to_mcp_err)?;
+        if any_locked && !self.locked_chats_unlocked().await {
+            return Err(to_mcp_err(AppError::Validation(format!(
+                "cross_chat_quote_blocked: quoted message '{quoted_id}' is not accessible"
+            ))));
+        }
+        let target_candidates = self.store.resolve_jid_equivalents(target);
+        validate_reply_quote_isolation(quoted_id, &quoted_chats, &target_candidates)
+            .map_err(to_mcp_err)
+    }
+
+    /// Stages a `--confirm-send` draft enriched with the resolved contact or group display name.
+    pub(super) async fn stage_draft(
+        &self,
+        action_label: &str,
+        norm_recipient: &str,
+        preview: &str,
+        action: PendingSendAction,
+    ) -> DraftConfirmation {
+        let include_locked = self.locked_chats_unlocked().await;
+        let name = self
+            .store
+            .resolve_display_name(norm_recipient, include_locked)
+            .map(|n| {
+                if self.security.scrub_inbound {
+                    self.sanitize_untrusted("recipient_name", &n)
+                } else {
+                    n
+                }
+            });
+        self.pending_sends
+            .stage_with_name(action_label, norm_recipient, name, preview, action)
+    }
+
+    /// Reserves an RAII outbound send slot, applies optional human-pacing jitter, commits on
+    /// success, refunds on validation error, and records gateway failures toward the circuit breaker.
+    pub(super) async fn dispatch_outbound<T>(
+        &self,
+        fut: impl std::future::Future<Output = AppResult<T>>,
+    ) -> Result<T, McpError> {
+        let permit = self.security.reserve_outbound_send().map_err(to_mcp_err)?;
+        if let Some(jitter) = self.security.compute_send_jitter() {
+            tokio::time::sleep(jitter).await;
+        }
+        match fut.await {
+            Ok(out) => {
+                permit.mark_succeeded();
+                Ok(out)
+            }
+            Err(err) => {
+                if matches!(err, AppError::Gateway(_) | AppError::Protocol(_)) {
+                    permit.mark_gateway_failure();
+                }
+                Err(to_mcp_err(err))
+            }
+        }
     }
 
     /// Returns a pending-update notice once per staged version for non-updater tools.
@@ -445,15 +571,39 @@ impl WhatsAppMcpServer {
         fence_untrusted_text(source_kind, text, self.security.fence_mode)
     }
 
-    pub(super) fn scrub_message(&self, mut msg: MessageRecord) -> MessageRecord {
+    pub(super) fn scrub_message(&self, msg: MessageRecord) -> MessageRecord {
+        self.scrub_message_with_snippet(msg, None, None)
+    }
+
+    pub(super) fn scrub_message_with_snippet(
+        &self,
+        mut msg: MessageRecord,
+        snippet_query: Option<&str>,
+        max_chars: Option<usize>,
+    ) -> MessageRecord {
         if self.security.scrub_inbound {
-            msg.content = self.sanitize_untrusted("message", &msg.content);
+            msg.content = fence_untrusted_snippet(
+                "message",
+                &msg.content,
+                snippet_query,
+                max_chars,
+                self.security.fence_mode,
+            );
+            msg.filename = msg
+                .filename
+                .map(|s| self.sanitize_untrusted("filename", &s));
             msg.sender_name = msg
                 .sender_name
                 .map(|s| self.sanitize_untrusted("sender_name", &s));
             msg.chat_name = msg
                 .chat_name
                 .map(|s| self.sanitize_untrusted("chat_name", &s));
+        } else if let Some(cap) = max_chars {
+            msg.content = crate::storage::sqlite::search::truncate_content_around_query(
+                &msg.content,
+                snippet_query,
+                cap,
+            );
         }
         msg
     }
@@ -516,6 +666,18 @@ impl WhatsAppMcpServer {
                 .map(|s| self.sanitize_untrusted("chat_preview", &s));
         }
         chat
+    }
+
+    pub(super) fn scrub_scheduled_record(
+        &self,
+        mut rec: ScheduledMessageRecord,
+    ) -> ScheduledMessageRecord {
+        if self.security.scrub_inbound {
+            rec.recipient_name = rec
+                .recipient_name
+                .map(|s| self.sanitize_untrusted("recipient_name", &s));
+        }
+        rec
     }
 }
 

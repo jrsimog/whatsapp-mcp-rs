@@ -456,8 +456,15 @@ impl WhatsAppMcpServer {
     )]
     pub async fn list_newsletters(&self) -> Result<CallToolResult, McpError> {
         let start = Instant::now();
+        let include_locked = self.locked_chats_unlocked().await;
         let res = async {
             let mut out = self.gateway.list_newsletters().await.map_err(to_mcp_err)?;
+            if !include_locked {
+                out.retain(|n| !self.store.is_chat_locked(&n.jid).unwrap_or(false));
+            }
+            if self.security.allowed_chats.is_some() {
+                out.retain(|n| self.is_chat_allowed_resolved(&n.jid));
+            }
             if self.security.scrub_inbound {
                 for n in &mut out {
                     n.name = self.sanitize_untrusted("newsletter_name", &n.name);
@@ -492,6 +499,8 @@ impl WhatsAppMcpServer {
             self.security
                 .check_write_allowed(None)
                 .map_err(to_mcp_err)?;
+            self.check_chat_read(&args.newsletter_jid)?;
+            self.check_chat_visible(&args.newsletter_jid).await?;
             let out = self
                 .gateway
                 .manage_newsletter(&args.newsletter_jid, &args.action)

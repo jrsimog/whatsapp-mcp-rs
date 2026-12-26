@@ -12,7 +12,8 @@ use crate::domain::models::{
 
 use super::check_write_global;
 use crate::daemon::http_api::{
-    ApiError, ApiState, audit_http_mutation, check_api_chat_visible, check_api_read, verify_bearer,
+    ApiError, ApiState, audit_http_mutation, check_api_chat_visible, check_api_read,
+    resolve_candidates, verify_bearer,
 };
 
 #[derive(Deserialize)]
@@ -192,7 +193,19 @@ pub(super) async fn handle_list_newsletters(
     headers: HeaderMap,
 ) -> Result<Json<Vec<NewsletterSummary>>, ApiError> {
     verify_bearer(&state, &headers)?;
-    Ok(Json(state.gateway.list_newsletters().await?))
+    let mut out = state.gateway.list_newsletters().await?;
+    if !state.chat_lock.is_unlocked()
+        && let Some(ref store) = state.store
+    {
+        out.retain(|n| !store.is_chat_locked(&n.jid).unwrap_or(false));
+    }
+    if state.security.allowed_chats.is_some() {
+        out.retain(|n| {
+            let candidates = resolve_candidates(&state, &n.jid);
+            state.security.is_any_chat_allowed(&candidates)
+        });
+    }
+    Ok(Json(out))
 }
 
 pub(super) async fn handle_manage_newsletter(
@@ -205,6 +218,8 @@ pub(super) async fn handle_manage_newsletter(
     let target = p.newsletter_jid.clone();
     let res: Result<_, ApiError> = async {
         check_write_global(&state)?;
+        check_api_read(&state, &p.newsletter_jid)?;
+        check_api_chat_visible(&state, &p.newsletter_jid)?;
         Ok(state
             .gateway
             .manage_newsletter(&p.newsletter_jid, &p.action)

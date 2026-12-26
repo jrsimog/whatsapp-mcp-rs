@@ -67,6 +67,7 @@ fn bench_sqlite_wal_fts5(c: &mut Criterion) {
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         });
     }
     store

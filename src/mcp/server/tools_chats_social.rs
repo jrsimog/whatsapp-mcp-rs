@@ -266,16 +266,18 @@ impl WhatsAppMcpServer {
                 let preview = format!(
                     "clear_chat: {norm} (delete_starred={delete_starred}, delete_media={delete_media})"
                 );
-                let draft = self.pending_sends.stage(
-                    "clear_chat",
-                    &norm,
-                    &preview,
-                    PendingSendAction::ClearChat {
-                        chat_jid: args.chat_jid,
-                        delete_starred,
-                        delete_media,
-                    },
-                );
+                let draft = self
+                    .stage_draft(
+                        "clear_chat",
+                        &norm,
+                        &preview,
+                        PendingSendAction::ClearChat {
+                            chat_jid: args.chat_jid,
+                            delete_starred,
+                            delete_media,
+                        },
+                    )
+                    .await;
                 return json_ok(&draft);
             }
 
@@ -313,15 +315,17 @@ impl WhatsAppMcpServer {
 
             if self.security.confirm_send {
                 let preview = format!("delete_chat: {norm} (delete_media={delete_media})");
-                let draft = self.pending_sends.stage(
-                    "delete_chat",
-                    &norm,
-                    &preview,
-                    PendingSendAction::DeleteChat {
-                        chat_jid: args.chat_jid,
-                        delete_media,
-                    },
-                );
+                let draft = self
+                    .stage_draft(
+                        "delete_chat",
+                        &norm,
+                        &preview,
+                        PendingSendAction::DeleteChat {
+                            chat_jid: args.chat_jid,
+                            delete_media,
+                        },
+                    )
+                    .await;
                 return json_ok(&draft);
             }
 

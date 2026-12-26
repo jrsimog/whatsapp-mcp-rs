@@ -60,6 +60,7 @@ impl WhatsAppGateway for MockGateway {
                 reactions: 1,
             },
             update_status: None,
+            outbound_safety: None,
         })
     }
 
@@ -144,6 +145,26 @@ impl WhatsAppGateway for MockGateway {
         })
     }
 
+    async fn send_sticker(
+        &self,
+        recipient: &str,
+        media_path: &str,
+        audio_path: Option<&str>,
+        reply_to_message_id: Option<&str>,
+    ) -> AppResult<SendResult> {
+        self.calls.lock().unwrap().push(format!(
+            "sticker:{recipient}:{media_path}:aud={}:reply={}",
+            audio_path.unwrap_or(""),
+            reply_to_message_id.unwrap_or("")
+        ));
+        Ok(SendResult {
+            success: true,
+            message_id: Some("id-sticker-1".to_string()),
+            recipient: recipient.to_string(),
+            message: "sticker ok".to_string(),
+        })
+    }
+
     async fn send_poll(
         &self,
         recipient: &str,
@@ -178,6 +199,8 @@ impl WhatsAppGateway for MockGateway {
             message: "downloaded".to_string(),
             file_path: Some("/tmp/doc.pdf".to_string()),
             mime_type: Some("application/pdf".to_string()),
+            audio_file_path: None,
+            audio_mime_type: None,
             transcript: transcribe.then(|| "hola mundo".to_string()),
         })
     }
@@ -267,6 +290,55 @@ impl WhatsAppGateway for MockGateway {
             message: "read".to_string(),
             id: None,
         })
+    }
+
+    async fn list_newsletters(
+        &self,
+    ) -> AppResult<Vec<whatsapp_mcp_rs::domain::models::NewsletterSummary>> {
+        Ok(vec![
+            whatsapp_mcp_rs::domain::models::NewsletterSummary {
+                jid: "120363111111@newsletter".to_string(),
+                name: "Permitido".to_string(),
+                description: None,
+                subscriber_count: Some(50),
+                invite_code: None,
+                muted: false,
+            },
+            whatsapp_mcp_rs::domain::models::NewsletterSummary {
+                jid: "120363222222@newsletter".to_string(),
+                name: "Externo".to_string(),
+                description: None,
+                subscriber_count: Some(10),
+                invite_code: None,
+                muted: false,
+            },
+            whatsapp_mcp_rs::domain::models::NewsletterSummary {
+                jid: "120363333333@newsletter".to_string(),
+                name: "Bloqueado".to_string(),
+                description: None,
+                subscriber_count: Some(2),
+                invite_code: None,
+                muted: true,
+            },
+        ])
+    }
+
+    async fn get_newsletter_messages(
+        &self,
+        newsletter_jid: &str,
+        _count: u32,
+        _before_server_id: Option<u64>,
+    ) -> AppResult<Vec<whatsapp_mcp_rs::domain::models::NewsletterMessageSummary>> {
+        Ok(vec![
+            whatsapp_mcp_rs::domain::models::NewsletterMessageSummary {
+                server_id: 7,
+                message_id: Some(format!("nl-{newsletter_jid}")),
+                timestamp: chrono::Utc::now(),
+                message_type: "text".to_string(),
+                content: "Post permitido".to_string(),
+                reaction_counts: Vec::new(),
+            },
+        ])
     }
 
     async fn archive_chat(&self, chat_jid: &str, archived: bool) -> AppResult<ActionResult> {
@@ -1143,7 +1215,23 @@ async fn browser_and_cli_locked_chat_unlock_enforces_token_and_pbkdf2_secret() {
     assert_eq!(bad_page.status(), StatusCode::FORBIDDEN);
 
     // Valid one-time token renders password form with no-store & DENY headers
-    let tok = chat_lock.begin_browser_unlock(600);
+    let tok = chat_lock.begin_browser_unlock(360);
+    let default_page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/unlock?token={tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(default_page.status(), StatusCode::OK);
+    let default_bytes = to_bytes(default_page.into_body(), 64 * 1024).await.unwrap();
+    let default_html = String::from_utf8_lossy(&default_bytes);
+    assert!(default_html.contains("Number(6)"));
+
+    let tok = chat_lock.begin_browser_unlock(86_400);
     let ok_page = app
         .clone()
         .oneshot(
@@ -1162,11 +1250,12 @@ async fn browser_and_cli_locked_chat_unlock_enforces_token_and_pbkdf2_secret() {
     assert!(page_html.contains("data-minutes=\"6\""));
     assert!(page_html.contains("data-minutes=\"9\""));
     assert!(page_html.contains("data-custom=\"true\""));
-    assert!(page_html.contains("min=\"3\""));
-    assert!(page_html.contains("max=\"15\""));
+    assert!(page_html.contains("<span>3 min</span>"));
+    assert!(page_html.contains("<span>24 h</span>"));
+    assert!(page_html.contains("Number(1440)"));
+    assert!(!page_html.contains("expiredBanner"));
 
-    // Out-of-range durations (< 3 min or > 15 min) rejected with 400
-    for invalid_ttl in [120, 960] {
+    for invalid_ttl in [120, 86_460] {
         let out_of_range = app
             .clone()
             .oneshot(
@@ -1201,7 +1290,6 @@ async fn browser_and_cli_locked_chat_unlock_enforces_token_and_pbkdf2_secret() {
     assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
     assert!(!chat_lock.is_unlocked());
 
-    // Correct code unlocks for 600s and invalidates the one-time token
     let ok_submit = app
         .clone()
         .oneshot(
@@ -1209,15 +1297,19 @@ async fn browser_and_cli_locked_chat_unlock_enforces_token_and_pbkdf2_secret() {
                 .method("POST")
                 .uri(format!("/unlock?token={tok}"))
                 .header("content-type", "application/json")
-                .body(Body::from(json!({"code": "mi-pin-seguro"}).to_string()))
+                .body(Body::from(
+                    json!({"code": "mi-pin-seguro", "ttl_seconds": 86_400}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(ok_submit.status(), StatusCode::OK);
+    let ok_bytes = to_bytes(ok_submit.into_body(), 16 * 1024).await.unwrap();
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(ok_json["expires_in_seconds"], 86_400);
     assert!(chat_lock.is_unlocked());
 
-    // Token reuse after unlock is rejected (403 on POST)
     let reuse = app
         .clone()
         .oneshot(
@@ -1231,6 +1323,30 @@ async fn browser_and_cli_locked_chat_unlock_enforces_token_and_pbkdf2_secret() {
         .await
         .unwrap();
     assert_eq!(reuse.status(), StatusCode::FORBIDDEN);
+    let reuse_bytes = to_bytes(reuse.into_body(), 16 * 1024).await.unwrap();
+    let reuse_json: serde_json::Value = serde_json::from_slice(&reuse_bytes).unwrap();
+    assert_eq!(reuse_json["ok"], false);
+    assert!(reuse_json.get("expires_in_seconds").is_none());
+
+    let bogus_while_unlocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/unlock?token=bogus")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"code": "cualquiera"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bogus_while_unlocked.status(), StatusCode::FORBIDDEN);
+    let bogus_bytes = to_bytes(bogus_while_unlocked.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let bogus_json: serde_json::Value = serde_json::from_slice(&bogus_bytes).unwrap();
+    assert_eq!(bogus_json["ok"], false);
+    assert!(bogus_json.get("expires_in_seconds").is_none());
 
     // CLI bearer endpoint /api/locked/verify also works cleanly after re-lock
     chat_lock.lock();
@@ -1457,6 +1573,7 @@ async fn mcp_resources_and_prompts_work_over_streamable_http_and_hide_locked_cha
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         })
         .unwrap();
     store
@@ -1481,6 +1598,7 @@ async fn mcp_resources_and_prompts_work_over_streamable_http_and_hide_locked_cha
             file_sha256: None,
             file_enc_sha256: None,
             file_length: None,
+            sticker_audio: None,
         })
         .unwrap();
     store.set_chat_locked(locked_jid, true).unwrap();
@@ -1652,7 +1770,9 @@ async fn brand_logo_asset_is_served_and_embedded_in_local_ui() {
     assert!(unlock_html.contains("ttlBubble"));
     assert!(unlock_html.contains("toggleVis"));
     assert!(unlock_html.contains("startLockoutCountdown"));
-    assert!(unlock_html.contains("showExpiredState"));
+    assert!(unlock_html.contains("24 h"));
+    assert!(!unlock_html.contains("showExpiredState"));
+    assert!(!unlock_html.contains("expiredBanner"));
     // Strictly prevent browser password-save prompts
     assert!(!unlock_html.contains("<form"));
     assert!(!unlock_html.contains("type=\"password\""));
@@ -1986,4 +2106,425 @@ async fn streamable_http_mcp_delivers_staged_update_notice_independently_per_ses
 
     let s2_second = call_list_chats(&s2, 5).await;
     assert_eq!(s2_second["result"]["content"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn scoped_read_only_token_kill_switch_and_cross_chat_quote_isolation_work_on_http_and_mcp() {
+    use whatsapp_mcp_rs::storage::sqlite::UpsertMessage;
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("messages.db")).unwrap();
+    store
+        .upsert_message(&UpsertMessage {
+            id: "quote-in-bob".to_string(),
+            chat_jid: "15550002222@s.whatsapp.net".to_string(),
+            chat_name: Some("Bob".to_string()),
+            sender: "15550002222@s.whatsapp.net".to_string(),
+            content: "Secreto de Bob".to_string(),
+            timestamp: Utc::now(),
+            is_from_me: false,
+            media_type: None,
+            filename: None,
+            mime_type: None,
+            quoted_message_id: None,
+            is_edited: false,
+            is_deleted: false,
+            is_forwarded: false,
+            direct_path: None,
+            media_url: None,
+            media_key: None,
+            file_sha256: None,
+            file_enc_sha256: None,
+            file_length: None,
+            sticker_audio: None,
+        })
+        .unwrap();
+
+    let policy = SecurityPolicy::default().with_read_only_api_token(Some("ro-token-99"));
+    let app = build_router_full(
+        Arc::new(MockGateway::default()),
+        Arc::new(PairingHub::new()),
+        Some("admin-token-11".to_string()),
+        policy,
+        Some(store),
+        None,
+        ToolsetsFilter::all(),
+        dir.path().to_path_buf(),
+        true,
+    );
+
+    let ro_health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer ro-token-99")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_health.status(), StatusCode::OK);
+    let ro_health_bytes = to_bytes(ro_health.into_body(), 16 * 1024).await.unwrap();
+    let health_json: serde_json::Value = serde_json::from_slice(&ro_health_bytes).unwrap();
+    assert_eq!(health_json["outbound_safety"]["kill_switch_enabled"], false);
+
+    let ro_send = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/send")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer ro-token-99")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"recipient": "15550001111", "message": "bloqueado"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_send.status(), StatusCode::FORBIDDEN);
+
+    let ro_sid = mcp_http_open_session(&app, "ro-token-99").await;
+    let tools_list_req = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/list"
+    });
+    let ro_tools_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer ro-token-99")
+                .header("mcp-session-id", &ro_sid)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(Body::from(tools_list_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_tools_resp.status(), StatusCode::OK);
+    let ro_tools_bytes = to_bytes(ro_tools_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let ro_tools_json = parse_mcp_http_json(&ro_tools_bytes);
+    let ro_tool_names: Vec<&str> = ro_tools_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(ro_tool_names.contains(&"list_chats"));
+    assert!(ro_tool_names.contains(&"list_unanswered_chats"));
+    assert!(!ro_tool_names.contains(&"send_message"));
+    assert!(!ro_tool_names.contains(&"set_outbound_kill_switch"));
+
+    let tmpl_read_req = json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "resources/read",
+        "params": {
+            "uri": "whatsapp://chat/15550002222%40s.whatsapp.net/messages"
+        }
+    });
+    let tmpl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer ro-token-99")
+                .header("mcp-session-id", &ro_sid)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(Body::from(tmpl_read_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tmpl_resp.status(), StatusCode::OK);
+    let tmpl_bytes = to_bytes(tmpl_resp.into_body(), 32 * 1024).await.unwrap();
+    let tmpl_json = parse_mcp_http_json(&tmpl_bytes);
+    let tmpl_text = tmpl_json["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(tmpl_text.contains("Secreto de Bob"));
+
+    let comp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/prompt", "name": "draft_reply" },
+            "argument": { "name": "tone", "value": "fr" }
+        }
+    });
+    let comp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer ro-token-99")
+                .header("mcp-session-id", &ro_sid)
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(Body::from(comp_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+    let comp_bytes = to_bytes(comp_resp.into_body(), 16 * 1024).await.unwrap();
+    let comp_json = parse_mcp_http_json(&comp_bytes);
+    let comp_vals = comp_json["result"]["completion"]["values"]
+        .as_array()
+        .unwrap();
+    assert!(comp_vals.iter().any(|v| v.as_str() == Some("friendly")));
+
+    let cross_quote = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/send")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer admin-token-11")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient": "15550001111",
+                        "message": "intento cita cruzada",
+                        "reply_to_message_id": "quote-in-bob"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_quote.status(), StatusCode::BAD_REQUEST);
+    let cross_bytes = to_bytes(cross_quote.into_body(), 8 * 1024).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&cross_bytes).contains("cross_chat_quote_blocked"),
+        "expected cross_chat_quote_blocked error"
+    );
+
+    let ks_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/security/kill-switch")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer admin-token-11")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"enabled": true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ks_resp.status(), StatusCode::OK);
+
+    let paused_send = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/send")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer admin-token-11")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"recipient": "15550001111", "message": "pausado"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused_send.status(), StatusCode::BAD_REQUEST);
+    let paused_bytes = to_bytes(paused_send.into_body(), 8 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&paused_bytes).contains("outbound_kill_switch_active"));
+}
+
+#[tokio::test]
+async fn http_send_sticker_accepts_audio_path_and_blocks_sensitive_audio_files() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("messages.db")).unwrap();
+    let media_dir = dir.path().join("stickers");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let webp = media_dir.join("ok.webp");
+    let ogg = media_dir.join("ok.ogg");
+    let env_secret = dir.path().join(".env");
+    std::fs::write(&webp, b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00test").unwrap();
+    std::fs::write(&ogg, b"OggS\x00\x02opus").unwrap();
+    std::fs::write(&env_secret, b"SECRET=1").unwrap();
+
+    let gw = Arc::new(MockGateway::default());
+    let policy = SecurityPolicy::default();
+    let app = build_router_full(
+        gw.clone(),
+        Arc::new(PairingHub::new()),
+        Some("tok-stk-aud".to_string()),
+        policy,
+        Some(store),
+        None,
+        ToolsetsFilter::all(),
+        dir.path().to_path_buf(),
+        true,
+    );
+
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/send-sticker")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer tok-stk-aud")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient": "15550001111",
+                        "media_path": webp.to_string_lossy(),
+                        "audio_path": env_secret.to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/send-sticker")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer tok-stk-aud")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "recipient": "15550001111",
+                        "media_path": webp.to_string_lossy(),
+                        "audio_path": ogg.to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let calls = gw.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("aud="));
+    assert!(calls[0].contains("ok.ogg"));
+}
+
+#[tokio::test]
+async fn http_newsletter_routes_enforce_allow_chats_and_chat_lock() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("nl-http.db")).unwrap();
+    store
+        .set_chat_locked("120363333333@newsletter", true)
+        .unwrap();
+
+    let policy = SecurityPolicy::default()
+        .with_allowed_chats(Some("120363111111@newsletter,120363333333@newsletter"))
+        .unwrap();
+    let app = build_router_full(
+        Arc::new(MockGateway::default()),
+        Arc::new(PairingHub::new()),
+        Some("tok-nl".to_string()),
+        policy,
+        Some(store),
+        None,
+        ToolsetsFilter::all(),
+        dir.path().to_path_buf(),
+        false,
+    );
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/newsletters")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer tok-nl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_bytes = to_bytes(list_resp.into_body(), 32 * 1024).await.unwrap();
+    let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+    let items = list_json.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["jid"], "120363111111@newsletter");
+
+    let denied_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/newsletter/messages")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer tok-nl")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"newsletter_jid": "120363222222@newsletter", "count": 10}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_resp.status(), StatusCode::BAD_REQUEST);
+
+    let locked_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/newsletter/messages")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer tok-nl")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"newsletter_jid": "120363333333@newsletter", "count": 10}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked_resp.status(), StatusCode::NOT_FOUND);
+
+    let allowed_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/newsletter/messages")
+                .header("host", "127.0.0.1:18785")
+                .header("authorization", "Bearer tok-nl")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"newsletter_jid": "120363111111@newsletter", "count": 10}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed_resp.status(), StatusCode::OK);
 }

@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::str::FromStr;
+use std::time::Duration;
 
 use tokio::process::Command;
+use tokio::time::timeout;
 use uuid::Uuid;
-use whatsapp_rust::download::{DownloadLimits, DownloadParams};
+use whatsapp_rust::download::DownloadParams;
 use whatsapp_rust::features::{MediaRetryResult, MediaReuploadRequest};
 use whatsapp_rust::prelude::{Client, Jid, MessageId, MessageRef};
 use whatsapp_rust::protobuf::MessageField;
@@ -16,12 +19,16 @@ use crate::domain::models::MessageRecord;
 use crate::domain::security::enforce_private_file;
 use crate::error::{AppError, AppResult};
 
+const FFMPEG_CONVERT_TIMEOUT: Duration = Duration::from_secs(30);
+const WHISPER_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(45);
+
 impl NativeWhatsAppAdapter {
     pub(super) async fn convert_to_ogg_opus(&self, input_path: &Path) -> AppResult<PathBuf> {
         let tmp_root = ensure_private_tmp_dir(&self.config.store_dir)?;
         let tmp_path = tmp_root.join(format!("wa_voice_{}.ogg", Uuid::new_v4()));
 
-        let output = match Command::new("ffmpeg")
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-nostdin")
             .arg("-y")
             .arg("-i")
             .arg(input_path)
@@ -32,14 +39,22 @@ impl NativeWhatsAppAdapter {
             .arg("-ac")
             .arg("1")
             .arg(&tmp_path)
-            .output()
-            .await
-        {
-            Ok(out) => out,
-            Err(e) => {
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+
+        let output = match timeout(FFMPEG_CONVERT_TIMEOUT, cmd.output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(AppError::Gateway(format!(
                     "failed invoking ffmpeg for voice conversion (is ffmpeg installed?): {e}"
+                )));
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(AppError::Gateway(format!(
+                    "ffmpeg timed out after {}s while converting audio to Ogg Opus",
+                    FFMPEG_CONVERT_TIMEOUT.as_secs()
                 )));
             }
         };
@@ -118,7 +133,7 @@ impl NativeWhatsAppAdapter {
 
         let file = std::fs::File::create(target_path)?;
         let _file = client
-            .download_to_writer(&params, file, DownloadLimits::default())
+            .download_to_writer(&params, file, self.download_limits())
             .await
             .map_err(|e| AppError::Gateway(format!("failed downloading reuploaded media: {e}")))?;
 
@@ -203,7 +218,44 @@ pub(super) fn build_forward_protobuf(record: &MessageRecord) -> AppResult<wa::Me
                 stk.file_length = record.file_length;
                 stk.mimetype = Some(mime);
                 stk.context_info = MessageField::some(ctx);
+                let has_audio = if let Some(ref sa) = record.sticker_audio
+                    && let (Some(a_url), Some(a_dp), Some(a_mk), Some(a_sha), Some(a_enc)) = (
+                        sa.url.as_ref(),
+                        sa.direct_path.as_ref(),
+                        sa.media_key.as_ref(),
+                        sa.file_sha256.as_ref(),
+                        sa.file_enc_sha256.as_ref(),
+                    ) {
+                    let mut aud = wa::message::AudioMessage::default();
+                    aud.url = Some(a_url.clone());
+                    aud.direct_path = Some(a_dp.clone());
+                    aud.media_key = Some(a_mk.clone());
+                    aud.file_sha256 = Some(a_sha.clone());
+                    aud.file_enc_sha256 = Some(a_enc.clone());
+                    aud.file_length = sa.file_length;
+                    aud.media_key_timestamp = sa.media_key_timestamp;
+                    aud.seconds = sa.seconds;
+                    aud.mimetype = Some(
+                        sa.mime_type
+                            .clone()
+                            .unwrap_or_else(|| "audio/ogg; codecs=opus".to_string()),
+                    );
+                    aud.ptt = Some(false);
+                    stk.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+                        aud,
+                    )));
+                    true
+                } else {
+                    false
+                };
                 msg.sticker_message = MessageField::some(stk);
+                if has_audio {
+                    let mut fp = wa::message::FutureProofMessage::default();
+                    fp.message = MessageField::some(msg);
+                    let mut outer = wa::Message::default();
+                    outer.audio_sticker_message = MessageField::some(fp);
+                    return Ok(outer);
+                }
                 return Ok(msg);
             }
             _ => {
@@ -255,12 +307,15 @@ pub(super) async fn transcribe_audio_local(store_dir: &Path, audio_path: &Path) 
     }
 
     let text = async {
-        let output = Command::new("whisper")
-            .arg(audio_path)
+        let mut cmd = Command::new("whisper");
+        cmd.arg(audio_path)
             .args(["--model", "base", "--output_format", "txt", "--output_dir"])
             .arg(&out_dir)
-            .output()
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = timeout(WHISPER_TRANSCRIBE_TIMEOUT, cmd.output())
             .await
+            .ok()?
             .ok()?;
         if !output.status.success() {
             return None;
