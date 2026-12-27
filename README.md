@@ -189,6 +189,8 @@ Or configure `.vscode/mcp.json` manually:
 }
 ```
 
+> **VS Code / Copilot tip:** if you combine multiple MCP servers, append `"--toolsets", "lean"` to `args` to expose only the 14 daily tools plus `discover_tools` and stay well below VS Code's 128-tool cap.
+
 **Option A: `stdio` Transport for Claude Desktop, Claude Code, and Cursor (zero-config `.api_url` autodiscovery)**
 
 ```json
