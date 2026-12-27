@@ -192,3 +192,11 @@ pub struct BusinessListArgs {
     /// Optional pagination cursor from previous call.
     pub after: Option<String>,
 }
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CheckPresenceArgs {
+    /// Individual contact phone number, PN JID (`...@s.whatsapp.net`), or LID (`...@lid`). Groups and newsletters are rejected.
+    pub jid: String,
+    /// Optional active probe wait timeout in seconds (`1..=5`, default `3`).
+    pub wait_seconds: Option<u32>,
+}

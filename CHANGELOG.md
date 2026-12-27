@@ -2,6 +2,21 @@
 
 All notable changes to `whatsapp-mcp-rs` are documented in this file.
 
+## [0.5.1] - 2026-12-27
+
+### Added
+- **Adaptive `--qr-mode auto` (`src/config.rs`, `src/cli/args.rs`, `packaging/deb/build-deb.sh`)**: detects graphical desktop sessions automatically (`DISPLAY` or `WAYLAND_DISPLAY` on Linux; non-SSH session on macOS and Windows), resolving to `web` with a GUI and `none` in headless environments. Updated the Debian `systemd --user` unit to wait on `After=network-online.target graphical-session.target` and run with `--qr-mode auto`, and updated bash/zsh/fish completions for `--qr-mode auto`, `--auto-relink-on-logout`, `--no-auto-relink`, and `presence`.
+- **Safe 1-shot anti-ban auto-relink on `LoggedOut`**: added `--auto-relink-on-logout` (`WA_AUTO_RELINK_ON_LOGOUT`) and `--no-auto-relink` (`WA_NO_AUTO_RELINK`) with mutual exclusion. Clears only `session.db*` (preserving `messages.db` and `scheduled_messages`) with a single-attempt guard to prevent infinite relink loops, and never wipes sessions on `TemporaryBan`, `ClientOutdated`, `StreamReplaced`, or `AccountLocked`.
+- **On-demand contact presence (`check_presence`, `POST /api/presence`, `whatsapp-mcp-rs presence`)**: bounded in-memory `PresenceCache` and `PresenceHub` with a 20s per-JID probe cooldown, RAII `unsubscribe` cleanup, strict `1..=5` second wait validation (`PresenceWaitSecs`), rejection of `@g.us`/`@newsletter`/`@broadcast` before lock checks, strict zero-oracle lock handling (direct and PN/LID equivalents) honoring `stealth_presence` reciprocity, and `--read-only-api-token` / `--read-only` access. Registered in the opt-in `contacts` toolset (`11` tools; `default` stays at `52` tools, `all` is `87`, `88` total with `--confirm-send`) with EN/ES discovery keywords and 2 new cases in `evals/tool_selection_eval.json`.
+- **VS Code stdio E2E test suite (`tests/vscode_e2e_tests.rs`)**: verifies end-to-end MCP stdio startup and tool discovery contracts.
+- **Automated multi-registry release workflow (`.github/workflows/release.yml`)**: pins all GitHub Actions by commit SHA with least-privilege permissions and automates post-release publishing to `crates.io`, npm with OIDC provenance, PyPI with OIDC Trusted Publishing, `jrsimog/homebrew-tap`, and the Official MCP Registry over GitHub OIDC after verifying package propagation.
+
+### Changed
+- **Unconditional QR publishing in `PairingHub`**: QR pairing tokens and payloads are always published regardless of `--qr-mode` so web/API pairing flows work cleanly after `relink_session` or daemon startup.
+- **`relink_session` fast `qr_url` return**: returns the fresh `qr_url` promptly once the pairing token is published instead of stalling until timeout.
+- **Actionable `session_logged_out` errors**: surfaces explicit remediation instructions pointing to `relink_session`, `POST /api/auth/relink`, or `/qr/relink` when a linked session is logged out.
+- Synchronized version `0.5.1` and tool count `88` across `Cargo.toml`, `Cargo.lock`, `server.json`, `Dockerfile`, `packaging/`, `docs/`, `README.md`, and `mcp.lock.json`.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added

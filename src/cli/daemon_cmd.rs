@@ -147,6 +147,13 @@ fn build_daemon_config(
         auto_reject_calls: args.auto_reject_calls,
         dedup_window_secs: (args.dedup_window_secs > 0).then_some(args.dedup_window_secs),
         stealth_presence: !args.online_presence,
+        auto_relink_on_logout: if args.auto_relink_on_logout {
+            Some(true)
+        } else if args.no_auto_relink {
+            Some(false)
+        } else {
+            None
+        },
         toolsets: args.toolsets.clone(),
         enable_http_mcp: args.enable_http_mcp,
     };

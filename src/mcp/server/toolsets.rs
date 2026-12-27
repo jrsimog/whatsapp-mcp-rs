@@ -93,6 +93,7 @@ pub(super) const CONTACTS_TOOLS: &[&str] = &[
     "save_contact",
     "remove_contact",
     "check_numbers",
+    "check_presence",
     "list_blocked_contacts",
     "set_contact_blocked",
     "get_profile_picture",

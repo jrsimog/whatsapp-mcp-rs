@@ -4,9 +4,10 @@ use crate::domain::models::{
     ActionResult, BlockedContactInfo, BusinessPayload, CallLinkInfo, ChatLabelsSnapshot,
     CommunitySummary, DownloadResult, GroupDetails, GroupInfo, GroupInviteOutcome,
     GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterMessageSummary,
-    NewsletterSummary, NumberCheckResult, OutboundSafetyStatus, PollResults, ProfilePictureInfo,
-    RelinkStatus, SendResult,
+    NewsletterSummary, NumberCheckResult, OutboundSafetyStatus, PollResults, PresenceInfo,
+    ProfilePictureInfo, RelinkStatus, SendResult,
 };
+use crate::domain::presence::PresenceWaitSecs;
 use crate::domain::telemetry::UsageSummary;
 use crate::domain::updater::{UpdateApplyResult, UpdateStatus};
 use crate::error::{AppError, AppResult};
@@ -430,6 +431,13 @@ pub trait WhatsAppGateway: Send + Sync {
         _b: Option<u64>,
     ) -> AppResult<Vec<NewsletterMessageSummary>> {
         unsupported("get_newsletter_messages")
+    }
+    async fn check_presence(
+        &self,
+        _jid: &str,
+        _wait_secs: PresenceWaitSecs,
+    ) -> AppResult<PresenceInfo> {
+        unsupported("check_presence")
     }
     async fn set_outbound_kill_switch(&self, _on: bool) -> AppResult<OutboundSafetyStatus> {
         unsupported("set_outbound_kill_switch")

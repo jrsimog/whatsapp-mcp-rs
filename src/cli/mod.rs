@@ -4,6 +4,7 @@ pub mod admin_cmd;
 pub mod args;
 pub mod daemon_cmd;
 pub mod mcp_cmd;
+pub mod presence_cmd;
 pub mod vault_cmd;
 
 use std::path::Path;
@@ -51,6 +52,13 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             api_token,
         } => admin_cmd::run_doctor(store_dir, api_url, api_token).await,
         Command::Vault { action } => vault_cmd::run_vault(action),
+        Command::Presence {
+            target,
+            wait_seconds,
+            store_dir,
+            api_url,
+            api_token,
+        } => presence_cmd::run_presence(target, wait_seconds, store_dir, api_url, api_token).await,
     }
 }
 

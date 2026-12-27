@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "whatsapp-mcp-rs"
-version = "0.5.0"
+version = "0.5.1"
 description = "Zero-dependency PyPI wrapper for the official whatsapp-mcp-rs native Rust WhatsApp daemon and MCP server."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -39,6 +39,7 @@ whatsapp-mcp-rs = "whatsapp_mcp_rs.cli:main"
 Homepage = "https://jrsimog.github.io/whatsapp-mcp-rs/"
 Repository = "https://github.com/jrsimog/whatsapp-mcp-rs"
 Issues = "https://github.com/jrsimog/whatsapp-mcp-rs/issues"
+Funding = "https://ko-fi.com/jrsimog"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/whatsapp_mcp_rs"]

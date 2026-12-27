@@ -1,16 +1,26 @@
 //! Chat, contact, group, receipt, and app-state mutation event handlers.
 
+use std::time::Instant;
+
 use tracing::warn;
 use whatsapp_rust::prelude::Event;
 use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
-use whatsapp_rust::wacore::types::events::{MarkChatAsReadUpdate, Receipt};
-use whatsapp_rust::wacore::types::presence::ReceiptType;
+use whatsapp_rust::wacore::types::events::{MarkChatAsReadUpdate, PresenceUpdate, Receipt};
+use whatsapp_rust::wacore::types::presence::{PresenceStatus, ReceiptType};
 
 use super::ProtocolEventContext;
 use crate::domain::jid::extract_phone;
+use crate::domain::models::PresenceState;
 use crate::storage::sqlite::{UpsertChat, UpsertContact};
 
-pub(super) fn handle_state_event(event: &Event, ctx: &ProtocolEventContext) {
+pub(in crate::adapters::whatsapp_native) fn handle_state_event(
+    event: &Event,
+    ctx: &ProtocolEventContext,
+) {
+    if let Event::Presence(update) = event {
+        handle_presence(update, ctx);
+        return;
+    }
     if handle_contact_and_group_event(event, ctx) {
         return;
     }
@@ -18,6 +28,20 @@ pub(super) fn handle_state_event(event: &Event, ctx: &ProtocolEventContext) {
         return;
     }
     handle_message_and_clear_event(event, ctx);
+}
+
+fn handle_presence(update: &PresenceUpdate, ctx: &ProtocolEventContext) {
+    ctx.health.record_event("presence");
+    let state = match update.status {
+        PresenceStatus::Available => PresenceState::Available,
+        PresenceStatus::Unavailable => PresenceState::Unavailable,
+        _ => PresenceState::Unknown,
+    };
+    let last_seen = update
+        .last_seen
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts.as_secs(), 0));
+    ctx.presence
+        .record_event(&update.from.to_string(), state, last_seen, Instant::now());
 }
 
 fn handle_contact_and_group_event(event: &Event, ctx: &ProtocolEventContext) -> bool {

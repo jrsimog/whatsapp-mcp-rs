@@ -1,10 +1,10 @@
 # Technical Reference
 
-Complete specification of MCP tools, official annotations, MCP `2026-07-28` resources/templates/completions/prompts, CLI subcommands, configuration precedence, environment variables, HTTP control endpoints, and outbound webhooks for `whatsapp-mcp-rs` (`v0.5.0`).
+Complete specification of MCP tools, official annotations, MCP `2026-07-28` resources/templates/completions/prompts, CLI subcommands, configuration precedence, environment variables, HTTP control endpoints, and outbound webhooks for `whatsapp-mcp-rs` (`v0.5.1`).
 
 ## 1. MCP Tools Catalog
 
-**87 tools** are registered in `WhatsAppMcpServer` across **8 toolsets**. Startup flags `--toolsets`, `--read-only`, and `--confirm-send` prune excluded tools directly from `tools/list` via `ToolRouter::remove_route`.
+**88 tools** are registered in `WhatsAppMcpServer` across **8 toolsets**. Startup flags `--toolsets`, `--read-only`, and `--confirm-send` prune excluded tools directly from `tools/list` via `ToolRouter::remove_route`.
 
 ### Toolset Presets Summary
 
@@ -13,13 +13,13 @@ Complete specification of MCP tools, official annotations, MCP `2026-07-28` reso
 | **`default`** (`core,messaging,media,admin`) | **52** (`53` with `--confirm-send`) | Balanced default profile (`groups`, `contacts`, `business`, `automation` opt-in; `confirm_send` hidden unless `--confirm-send`) |
 | **`lean`** (alias `compact`) | **14** | Ultra-compact daily profile (`discover_tools`, `get_health`, `list_chats`, `list_messages`, `get_message_context`, `search_contacts`, `send_message`, `react_message`, `mark_read`, `download_media`, `send_file`, `send_audio_message`, `unlock_locked_chats`, `lock_locked_chats`) |
 | **`core`** | **19** | Read-only local search, fuzzy contacts, unanswered triage, chat analytics, calls, statuses, poll tallies, diagnostics, and locked-chat gate |
-| **`all`** | **86** (`87` with `--confirm-send`) | Enables all 8 toolsets (`core`, `messaging`, `media`, `admin`, `groups`, `contacts`, `business`, `automation`) |
+| **`all`** | **87** (`88` with `--confirm-send`) | Enables all 8 toolsets (`core`, `messaging`, `media`, `admin`, `groups`, `contacts`, `business`, `automation`) |
 
 ### `core` Toolset (19 Tools)
 
 | Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
 | :--- | :--- | :--- | :--- |
-| `discover_tools` | Rank and search all 87 MCP tools by natural-language intent (English or Spanish) and inspect how to enable disabled toolsets | `query*: String`, `toolset: String?`, `include_disabled: bool?` (`true`), `limit: usize?` (`8`, max `87`) | `true / false / true / false` |
+| `discover_tools` | Rank and search all 88 MCP tools by natural-language intent (English or Spanish) and inspect how to enable disabled toolsets | `query*: String`, `toolset: String?`, `include_disabled: bool?` (`true`), `limit: usize?` (`8`, max `88`) | `true / false / true / false` |
 | `get_health` | Return live protocol status, `connected_jid`, `version_source`, `reconnect_attempts`, uptime, SQLite counts, staged `update` status, and `outbound_safety` snapshot | none | `true / false / true / false` |
 | `get_usage_stats` | Return Linux RAM/CPU/disk snapshot, SQLite index counts, and per-tool call counts, error counts, p50/p95 latency, bytes, and estimated tokens | `window_hours: u64?` (`24`) | `true / false / true / false` |
 | `search_contacts` | Fuzzy multi-token search across contacts by name, phone digits, or LID-mapped entries (limit 50) | `query*: String` | `true / false / true / false` |
@@ -107,13 +107,14 @@ Complete specification of MCP tools, official annotations, MCP `2026-07-28` reso
 | `list_communities` | List participating WhatsApp Communities and their linked subgroups | none | `true / false / true / false` |
 | `manage_community` | Create/deactivate a Community or create/link/unlink subgroups | `action*: String` (`"create"`, `"create_subgroup"`, `"link_subgroups"`, `"unlink_subgroups"`, `"deactivate"`), `community_jid: String?`, `name: String?`, `description: String?`, `subgroup_jids: Vec<String>?`, `participants: Vec<String>?`, `remove_orphan_members: bool?` (`false`) | `false / true / false / true` |
 
-### `contacts` Toolset (10 Tools, Opt-In)
+### `contacts` Toolset (11 Tools, Opt-In)
 
 | Tool | Purpose | Parameters (`*` = required) | Annotations (`RO / Des / Idem / Open`) |
 | :--- | :--- | :--- | :--- |
 | `save_contact` | Save or update a contact in WhatsApp | `jid*: String`, `full_name: String?`, `first_name: String?` | `false / false / true / true` |
 | `remove_contact` | Remove a contact from the WhatsApp address book | `jid*: String` | `false / true / true / true` |
 | `check_numbers` | Check which phone numbers or JIDs (`1..=50`) are registered on WhatsApp | `phones*: Vec<String>` | `true / false / true / true` |
+| `check_presence` | Check an individual contact's online presence or last seen timestamp (zero-oracle for locked chats, rejects groups/newsletters/broadcasts, respects `stealth_presence`) | `jid*: String`, `wait_seconds: u32?` (`3`, range `1..=5`) | `true / false / true / true` |
 | `list_blocked_contacts` | List contacts currently in your personal blocklist | none | `true / false / true / false` |
 | `set_contact_blocked` | Block or unblock a contact in your own blocklist | `jid*: String`, `blocked*: bool` | `false / true / true / true` |
 | `get_profile_picture` | Fetch profile picture URL for a contact or group | `jid*: String`, `full_resolution: bool?` (`false`) | `true / false / true / false` |
@@ -151,6 +152,7 @@ Complete specification of MCP tools, official annotations, MCP `2026-07-28` reso
 | `whatsapp-mcp-rs daemon [OPTIONS]` | Starts the WhatsApp Web supervisor, HTTP control API, pairing/unlock endpoints, dual-scope `/mcp` Streamable HTTP transport, scheduled outbox worker, media retention cleaner, signed webhook dispatcher, and background release watcher | Runs until `SIGINT`/`SIGTERM` or terminal protocol state; removes `.api_url` on exit |
 | `whatsapp-mcp-rs mcp [OPTIONS]` | Starts the `stdio` JSON-RPC MCP server; logs strictly to `stderr`; triggers read-only LID sync if `lid_mappings == 0` | Runs until stdin closes |
 | `whatsapp-mcp-rs health [OPTIONS]` | Fetches `/api/health` and prints formatted JSON diagnostics (including `outbound_safety` and staged `update` status) | `0` on success, non-zero if unreachable |
+| `whatsapp-mcp-rs presence <TARGET> [OPTIONS]` | Calls `POST /api/presence` to check an individual contact's online presence or last seen timestamp (`--wait-seconds` `1..=5`, default `3`) | `0` on success, non-zero on validation or connectivity error |
 | `whatsapp-mcp-rs stats [OPTIONS]` | Fetches `/api/stats` (falls back to local `messages.db` if daemon is offline) and prints resource + per-tool telemetry table or `--json` | `0` on success |
 | `whatsapp-mcp-rs browsers` | Detects installed desktop browsers (Chrome, Chromium, Brave, Edge, Firefox, Safari) | `0` |
 | `whatsapp-mcp-rs set-lock-code [OPTIONS]` | Prompts with hidden terminal input to save a local PBKDF2-HMAC-SHA512 secret code for restricted/locked chats | `0` on success, non-zero on mismatch/empty |
@@ -172,13 +174,13 @@ Resolution order from highest to lowest priority:
 
 | Flag | Env Var | Subcommands | Default | Allowed Values / Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `--store-dir` | `WA_MCP_STORE_DIR` | `daemon`, `mcp`, `health`, `stats`, `set-lock-code`, `unlock`, `lock`, `doctor`, `vault export`, `vault merge` | `./store` | Directory path (`0700` enforced on Unix) |
+| `--store-dir` | `WA_MCP_STORE_DIR` | `daemon`, `mcp`, `health`, `presence`, `stats`, `set-lock-code`, `unlock`, `lock`, `doctor`, `vault export`, `vault merge` | `./store` | Directory path (`0700` enforced on Unix) |
 | `--api-bind` | `WA_MCP_API_BIND` | `daemon` | `127.0.0.1:18785` | Host and port for HTTP listener |
 | `--strict-port` | `WA_MCP_STRICT_PORT` | `daemon` | `false` | Fail on `AddrInUse` instead of ephemeral `:0` fallback |
 | `--allow-remote` | `WA_ALLOW_REMOTE` | `daemon` | `false` | Explicitly allow binding outside loopback (requires `--api-token` `>= 16` chars, and `--read-only-api-token` `>= 16` chars if set) |
 | `--allowed-hosts` | `MCP_ALLOWED_HOSTS` | `daemon` | `localhost,127.0.0.1,::1` (+ bound host) | Comma-separated allowed `Host`/`Origin` entries (supports `*`) |
-| `--api-url` | `WA_MCP_API_URL` | `mcp`, `health`, `stats`, `unlock`, `lock`, `doctor` | Auto `.api_url` / `http://127.0.0.1:18785` | Base URL of daemon HTTP API |
-| `--api-token` | `WA_MCP_API_TOKEN` | `daemon`, `mcp`, `health`, `stats`, `unlock`, `lock`, `doctor` | `store/.api_token` | Primary full-access secret token |
+| `--api-url` | `WA_MCP_API_URL` | `mcp`, `health`, `presence`, `stats`, `unlock`, `lock`, `doctor` | Auto `.api_url` / `http://127.0.0.1:18785` | Base URL of daemon HTTP API |
+| `--api-token` | `WA_MCP_API_TOKEN` | `daemon`, `mcp`, `health`, `presence`, `stats`, `unlock`, `lock`, `doctor` | `store/.api_token` | Primary full-access secret token |
 | `--read-only-api-token` | `WA_MCP_READ_ONLY_API_TOKEN` | `daemon` | None | Secondary Bearer token restricted to read-only `/api/*` and read-only `/mcp` tools; must be non-empty, must differ from `--api-token` (constant-time check), and requires `>= 16` chars when `--allow-remote` or non-loopback `--api-bind` is used |
 | `--enable-http-mcp` | `WA_ENABLE_HTTP_MCP` | `daemon` | `true` | Mounts `/mcp` Streamable HTTP MCP endpoint |
 | `--toolsets` | `WA_MCP_TOOLSETS` | `daemon`, `mcp` | `default` | `default`, `lean` (`compact`), `all`, or comma-separated `core,messaging,media,admin,groups,contacts,business,automation` |
@@ -198,7 +200,9 @@ Resolution order from highest to lowest priority:
 | `--dedup-window-secs` | `WA_DEDUP_WINDOW_SECS` | `daemon`, `mcp` | `30` | Duplicate-send cooldown window in seconds (`0` disables cooldown while keeping in-flight lock active) |
 | `--auto-reject-calls` | `WA_AUTO_REJECT_CALLS` | `daemon` | `false` | Automatically reject incoming WhatsApp voice/video calls over VoIP signaling |
 | `--online-presence` | `WA_ONLINE_PRESENCE` | `daemon` | `false` | Advertise online presence instead of stealth `unavailable` presence |
-| `--qr-mode` | `WA_QR_MODE` | `daemon` | `web` | `web`, `terminal`, or `none` |
+| `--auto-relink-on-logout` | `WA_AUTO_RELINK_ON_LOGOUT` | `daemon` | `false` | Enable 1-shot safe auto-relink on `LoggedOut` (conflicts with `--no-auto-relink`; preserves `messages.db` and `scheduled_messages`) |
+| `--no-auto-relink` | `WA_NO_AUTO_RELINK` | `daemon` | `false` | Disable automatic relink on `LoggedOut` (conflicts with `--auto-relink-on-logout`) |
+| `--qr-mode` | `WA_QR_MODE` | `daemon` | `web` | `web`, `terminal`, `none`, or `auto` (`auto` resolves to `web` with a GUI session and `none` headless) |
 | `--browser` | `WA_BROWSER` | `daemon` | `auto` | `auto`, `chrome`, `chromium`, `brave`, `edge`, `firefox`, `safari`, `system` |
 | `--browser-bin` (`--chrome-bin`) | `WA_BROWSER_BIN` | `daemon` | None | Explicit path to browser binary |
 | `--pair-phone` | `WA_PAIR_PHONE` | `daemon` | None | Phone digits with country code (`>= 7` digits) |
@@ -215,6 +219,7 @@ Resolution order from highest to lowest priority:
 | `--encrypt` | `WA_VAULT_ENCRYPT` | `vault export` | `false` | Encrypt `.wmv` payload with schema `v2` PBKDF2-HMAC-SHA256 (600k) + AES-256-GCM (requires passphrase) |
 | `--input` | none | `vault merge` | *(required)* | Input `.wmv` file path (`v1` or `v2`) |
 | `--passphrase` | `WA_VAULT_PASSPHRASE` | `vault export`, `vault merge` | None | Passphrase for AES-256-GCM (`--encrypt`) or HMAC-SHA256 (`v1`) authentication |
+| `--wait-seconds` | none | `presence` | `3` | Active presence probe wait timeout in seconds (`1..=5`) |
 | `--ttl-seconds` | none | `unlock` | `360` | Unlock TTL in seconds (clamped `180..=86400`) |
 | `--window-hours` | none | `stats` | `24` | Clamped `1..=8760` hours |
 | `--json` | none | `stats` | `false` | Emit raw `UsageSummary` JSON |
@@ -258,7 +263,7 @@ All HTTP routes pass through the global `enforce_host_origin_mw` (`AllowedHostsP
 | **VoIP Calls & Call Links** | `POST /api/call/reject`, `POST /api/call/link` |
 | **Statuses, Polls & Events** | `POST /api/status/text`, `POST /api/status/media`, `POST /api/status/revoke`, `POST /api/poll/vote`, `POST /api/poll/results`, `POST /api/event/create`, `POST /api/event/respond` |
 | **Groups & Communities** | `POST /api/group/info`, `POST /api/group/create`, `POST /api/group/subject`, `POST /api/group/description`, `POST /api/group/participants`, `POST /api/group/invite-link`, `POST /api/group/requests`, `POST /api/group/requests/handle`, `POST /api/group/settings`, `POST /api/group/join`, `POST /api/group/leave`, `GET /api/communities`, `POST /api/community/manage` |
-| **Contacts, Profile & Channels** | `POST /api/contact/save`, `POST /api/contact/remove`, `GET /api/contacts/blocked`, `POST /api/contact/block`, `POST /api/contacts/check-numbers`, `POST /api/profile/picture`, `POST /api/profile/update`, `GET /api/newsletters`, `POST /api/newsletter/manage`, `POST /api/newsletter/messages` |
+| **Contacts, Profile & Channels** | `POST /api/contact/save`, `POST /api/contact/remove`, `GET /api/contacts/blocked`, `POST /api/contact/block`, `POST /api/contacts/check-numbers`, `POST /api/presence`, `POST /api/profile/picture`, `POST /api/profile/update`, `GET /api/newsletters`, `POST /api/newsletter/manage`, `POST /api/newsletter/messages` |
 | **Business & Labels** | `POST /api/business/catalog`, `POST /api/business/collections`, `POST /api/business/order`, `GET /api/labels`, `POST /api/label/manage`, `POST /api/chat/labels` |
 | **Locked Chats API** | `GET /api/locked/status`, `POST /api/locked/request-unlock`, `POST /api/locked/verify`, `POST /api/locked/lock` |
 

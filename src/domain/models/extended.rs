@@ -307,3 +307,42 @@ pub struct NewsletterMessageSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reaction_counts: Vec<(String, u64)>,
 }
+
+/// Real-time contact presence status reported by WhatsApp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceState {
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+/// Point-in-time contact presence lookup result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceInfo {
+    pub jid: String,
+    pub status: PresenceState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<DateTime<Utc>>,
+    pub cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl PresenceInfo {
+    /// Builds a [`PresenceState::Unknown`] result, storing `None` when `note` is blank.
+    pub fn unknown(jid: impl Into<String>, note: impl Into<String>) -> Self {
+        let note_str = note.into();
+        Self {
+            jid: jid.into(),
+            status: PresenceState::Unknown,
+            last_seen: None,
+            cached: false,
+            note: if note_str.trim().is_empty() {
+                None
+            } else {
+                Some(note_str)
+            },
+        }
+    }
+}

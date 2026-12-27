@@ -45,7 +45,7 @@ pub struct DiscoverToolsResponse {
     pub matches: Vec<DiscoveredTool>,
 }
 
-/// Complete static catalog of all 87 MCP tools with bilingual search keywords.
+/// Complete static catalog of all 88 MCP tools with bilingual search keywords.
 pub static TOOL_CATALOG: LazyLock<Vec<ToolCatalogEntry>> = LazyLock::new(|| {
     let cap = catalog_core::CATALOG_CORE.len()
         + catalog_messaging::CATALOG_MESSAGING.len()

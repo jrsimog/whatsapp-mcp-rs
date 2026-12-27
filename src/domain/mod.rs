@@ -1,3 +1,4 @@
+pub mod auto_relink;
 pub mod browser;
 pub mod chat_lock;
 pub mod doc_extract;
@@ -6,6 +7,7 @@ pub mod media;
 pub mod media_inspector;
 pub mod models;
 pub mod pairing;
+pub mod presence;
 pub mod prompt_guard;
 pub mod protocol;
 pub mod qr;

@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use crate::domain::chat_lock::ChatLockHub;
 use crate::domain::pairing::PairingHub;
+use crate::domain::presence::PresenceHub;
 use crate::domain::security::SecurityPolicy;
 use crate::domain::telemetry::AuditLogger;
 use crate::error::AppError;
@@ -41,6 +42,7 @@ pub struct ApiState {
     pub gateway: Arc<dyn WhatsAppGateway>,
     pub pairing: Arc<PairingHub>,
     pub chat_lock: Arc<ChatLockHub>,
+    pub presence_cooldown: Arc<PresenceHub>,
     pub api_token: Option<String>,
     pub security: SecurityPolicy,
     pub store: Option<SqliteMessageStore>,

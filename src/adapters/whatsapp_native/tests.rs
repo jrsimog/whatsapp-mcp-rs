@@ -808,6 +808,7 @@ fn is_webhook_allowed_blocks_locked_chats_and_out_of_scope_recipients() {
         ),
         store,
         pairing: std::sync::Arc::new(crate::domain::pairing::PairingHub::new()),
+        presence: std::sync::Arc::new(crate::domain::presence::PresenceHub::new()),
         qr_mode: crate::config::QrMode::None,
         browser: crate::domain::browser::BrowserChoice::Auto,
         browser_bin: None,
@@ -819,6 +820,10 @@ fn is_webhook_allowed_blocks_locked_chats_and_out_of_scope_recipients() {
         security_policy: Some(policy.clone()),
         active_calls: std::sync::Arc::new(std::sync::RwLock::new(super::ActiveCallRegistry::new())),
         qr_visible: std::sync::atomic::AtomicBool::new(false),
+        relink_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        next_qr_open_browser: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            super::NEXT_QR_OPEN_DEFAULT,
+        )),
         webhooks: None,
         webhook_policy: Some(policy),
     };
@@ -864,4 +869,466 @@ fn private_temp_media_file_uses_0600_and_cleans_up_on_drop() {
         guard.path().to_path_buf()
     };
     assert!(!tmp_path.exists());
+}
+
+fn build_s2_test_context(
+    dir: &tempfile::TempDir,
+    store: crate::storage::sqlite::SqliteMessageStore,
+    pairing: std::sync::Arc<crate::domain::pairing::PairingHub>,
+    presence: std::sync::Arc<crate::domain::presence::PresenceHub>,
+    qr_mode: crate::config::QrMode,
+) -> super::events::ProtocolEventContext {
+    super::events::ProtocolEventContext {
+        health: crate::domain::protocol::ProtocolHealth::new(
+            crate::domain::protocol::VersionSource::AutoSwJs,
+        ),
+        store,
+        pairing,
+        presence,
+        qr_mode,
+        browser: crate::domain::browser::BrowserChoice::Auto,
+        browser_bin: Some(dir.path().join("nonexistent-browser-bin")),
+        browser_base_url: "http://127.0.0.1:18785".to_string(),
+        session_db_path: dir.path().join("session.db"),
+        stealth_presence: true,
+        auto_reject_calls: false,
+        chat_lock: std::sync::Arc::new(crate::domain::chat_lock::ChatLockHub::new()),
+        security_policy: None,
+        active_calls: std::sync::Arc::new(std::sync::RwLock::new(super::ActiveCallRegistry::new())),
+        qr_visible: std::sync::atomic::AtomicBool::new(false),
+        relink_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        next_qr_open_browser: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            super::NEXT_QR_OPEN_DEFAULT,
+        )),
+        webhooks: None,
+        webhook_policy: None,
+    }
+}
+
+fn build_s2_test_adapter(
+    dir: &tempfile::TempDir,
+    stealth_presence: bool,
+) -> (
+    super::NativeWhatsAppAdapter,
+    crate::storage::sqlite::SqliteMessageStore,
+    std::sync::Arc<crate::domain::pairing::PairingHub>,
+) {
+    let store =
+        crate::storage::sqlite::SqliteMessageStore::open(&dir.path().join("messages.db")).unwrap();
+    let pairing = std::sync::Arc::new(crate::domain::pairing::PairingHub::new());
+    let cfg = crate::config::AppConfig {
+        store_dir: dir.path().to_path_buf(),
+        stealth_presence,
+        ..Default::default()
+    };
+    let adapter =
+        super::NativeWhatsAppAdapter::new(cfg, store.clone(), std::sync::Arc::clone(&pairing))
+            .unwrap();
+    (adapter, store, pairing)
+}
+
+#[test]
+fn handle_pairing_qr_code_in_none_mode_publishes_to_pairing_hub_without_browser() {
+    use whatsapp_rust::wacore::types::events as wa_events;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        crate::storage::sqlite::SqliteMessageStore::open(&dir.path().join("qr_none.db")).unwrap();
+    let pairing = std::sync::Arc::new(crate::domain::pairing::PairingHub::new());
+    let presence = std::sync::Arc::new(crate::domain::presence::PresenceHub::new());
+    let rx = pairing.subscribe();
+    let ctx = build_s2_test_context(
+        &dir,
+        store,
+        std::sync::Arc::clone(&pairing),
+        presence,
+        crate::config::QrMode::None,
+    );
+
+    let qr = wa_events::PairingQrCode::builder()
+        .code("2@qr-payload-headless-test".to_string())
+        .timeout(std::time::Duration::from_secs(60))
+        .build();
+    super::events::handle_pairing_qr_code(&qr, &ctx);
+
+    assert_eq!(
+        ctx.health.snapshot().status,
+        crate::domain::protocol::ConnectionStatus::AwaitingQr
+    );
+    assert!(pairing.current_token().is_some());
+    assert!(matches!(
+        &*rx.borrow(),
+        crate::domain::pairing::PairingUpdate::Qr {
+            svg,
+            timeout_secs: 60
+        } if svg.contains("<svg")
+    ));
+}
+
+#[test]
+fn remove_session_db_files_preserves_messages_wal_shm_and_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.db");
+    let session_wal = dir.path().join("session.db-wal");
+    let session_shm = dir.path().join("session.db-shm");
+    let messages = dir.path().join("messages.db");
+    let messages_wal = dir.path().join("messages.db-wal");
+    let messages_shm = dir.path().join("messages.db-shm");
+    let vault = dir.path().join("vault.wmv");
+
+    for (path, bytes) in [
+        (&session, b"session".as_slice()),
+        (&session_wal, b"session-wal".as_slice()),
+        (&session_shm, b"session-shm".as_slice()),
+        (&messages, b"messages-main".as_slice()),
+        (&messages_wal, b"messages-wal".as_slice()),
+        (&messages_shm, b"messages-shm".as_slice()),
+        (&vault, b"vault-payload".as_slice()),
+    ] {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    super::supervisor::remove_session_db_files(&session);
+
+    for removed in [&session, &session_wal, &session_shm] {
+        assert!(!removed.exists(), "{} must be deleted", removed.display());
+    }
+    assert_eq!(std::fs::read(&messages).unwrap(), b"messages-main");
+    assert_eq!(std::fs::read(&messages_wal).unwrap(), b"messages-wal");
+    assert_eq!(std::fs::read(&messages_shm).unwrap(), b"messages-shm");
+    assert_eq!(std::fs::read(&vault).unwrap(), b"vault-payload");
+}
+
+#[test]
+fn active_client_reports_actionable_relink_error_when_logged_out_or_awaiting_relink() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, _store, _pairing) = build_s2_test_adapter(&dir, true);
+
+    adapter.health_tracker().mark_logged_out("device removed");
+    let logged_out_err = match adapter.active_client() {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("expected error when logged out"),
+    };
+    assert!(
+        logged_out_err.contains("session_logged_out"),
+        "expected session_logged_out in {logged_out_err:?}"
+    );
+    assert!(
+        logged_out_err.contains("relink_session"),
+        "expected relink_session hint in {logged_out_err:?}"
+    );
+
+    adapter
+        .health_tracker()
+        .mark_awaiting_relink("one-shot QR expired");
+    let awaiting_err = match adapter.active_client() {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("expected error when awaiting relink"),
+    };
+    assert!(
+        awaiting_err.contains("session_logged_out"),
+        "expected session_logged_out in {awaiting_err:?}"
+    );
+    assert!(
+        awaiting_err.contains("relink_session"),
+        "expected relink_session hint in {awaiting_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn trigger_relink_returns_promptly_when_fresh_qr_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, _store, pairing) = build_s2_test_adapter(&dir, true);
+    let mut relink_rx = adapter.relink_tx.subscribe();
+    let pairing_for_task = std::sync::Arc::clone(&pairing);
+
+    let publisher = tokio::spawn(async move {
+        relink_rx.changed().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        pairing_for_task
+            .publish_qr("2@fresh-relink-qr", 60)
+            .unwrap();
+    });
+
+    let started = std::time::Instant::now();
+    let outcome = adapter.impl_trigger_relink(30, false).await.unwrap();
+    let elapsed = started.elapsed();
+    publisher.await.unwrap();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "impl_trigger_relink blocked too long: {elapsed:?}"
+    );
+    assert_eq!(outcome.status, "awaiting_qr");
+    assert!(
+        outcome
+            .qr_url
+            .as_deref()
+            .is_some_and(|url| url.contains("/qr?token=")),
+        "expected qr_url with token, got {:?}",
+        outcome.qr_url
+    );
+}
+
+#[test]
+fn watched_event_kinds_includes_presence() {
+    assert!(
+        super::supervisor::WATCHED_EVENT_KINDS
+            .contains(&whatsapp_rust::prelude::EventKind::Presence)
+    );
+}
+
+#[test]
+fn handle_presence_event_updates_hub_in_memory_without_writing_sqlite() {
+    use chrono::TimeZone;
+    use whatsapp_rust::prelude::Event;
+    use whatsapp_rust::wacore::time::Timestamp;
+    use whatsapp_rust::wacore::types::events::PresenceUpdate;
+    use whatsapp_rust::wacore::types::presence::PresenceStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        crate::storage::sqlite::SqliteMessageStore::open(&dir.path().join("presence_ev.db"))
+            .unwrap();
+    let stats_before = store.stats().unwrap();
+    let pairing = std::sync::Arc::new(crate::domain::pairing::PairingHub::new());
+    let presence = std::sync::Arc::new(crate::domain::presence::PresenceHub::new());
+    let mut rx = presence.subscribe_updates();
+    let ctx = build_s2_test_context(
+        &dir,
+        store.clone(),
+        pairing,
+        std::sync::Arc::clone(&presence),
+        crate::config::QrMode::None,
+    );
+
+    let last_seen_secs = 1_700_000_000i64;
+    let avail = Event::Presence(
+        PresenceUpdate::builder()
+            .from("56912345678:12@s.whatsapp.net".parse().unwrap())
+            .status(PresenceStatus::Available)
+            .maybe_last_seen(Timestamp::from_secs(last_seen_secs))
+            .build(),
+    );
+    super::events::handle_state_event(&avail, &ctx);
+
+    assert_eq!(rx.try_recv().unwrap(), "56912345678@s.whatsapp.net");
+    let cached = presence
+        .get_fresh("56912345678@s.whatsapp.net", std::time::Instant::now())
+        .expect("presence hub must store available update");
+    assert_eq!(
+        cached.status,
+        crate::domain::models::PresenceState::Available
+    );
+    assert!(cached.cached);
+    assert_eq!(
+        cached.last_seen,
+        chrono::Utc.timestamp_opt(last_seen_secs, 0).single()
+    );
+
+    let unavail = Event::Presence(
+        PresenceUpdate::builder()
+            .from("56912345678@s.whatsapp.net".parse().unwrap())
+            .status(PresenceStatus::Unavailable)
+            .build(),
+    );
+    super::events::handle_state_event(&unavail, &ctx);
+
+    let cached_after = presence
+        .get_fresh("56912345678@s.whatsapp.net", std::time::Instant::now())
+        .expect("presence hub must store unavailable update");
+    assert_eq!(
+        cached_after.status,
+        crate::domain::models::PresenceState::Unavailable
+    );
+    assert_eq!(store.stats().unwrap(), stats_before);
+}
+
+#[tokio::test]
+async fn impl_check_presence_rejects_groups_and_newsletters_before_lock_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, _store, _pairing) = build_s2_test_adapter(&dir, true);
+    let wait = crate::domain::presence::PresenceWaitSecs::default();
+
+    for invalid in ["120363012345678901@g.us", "120363099999999999@newsletter"] {
+        let err = adapter
+            .impl_check_presence(invalid, wait)
+            .await
+            .expect_err("groups and newsletters must be rejected");
+        assert!(
+            matches!(err, crate::error::AppError::Validation(_)),
+            "expected Validation error for {invalid}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn impl_check_presence_is_zero_oracle_for_locked_chats_even_when_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, store, _pairing) = build_s2_test_adapter(&dir, true);
+    let locked_jid = "56933334444@s.whatsapp.net";
+    let locked_lid = "111222333444@lid";
+    let nonexistent_jid = "56900009999@s.whatsapp.net";
+
+    store.upsert_lid_mapping(locked_lid, locked_jid).unwrap();
+    store
+        .upsert_chat(crate::storage::sqlite::UpsertChat {
+            jid: locked_jid,
+            name: Some("Hidden"),
+            last_message_time: Some(chrono::Utc::now()),
+        })
+        .unwrap();
+    store.set_chat_locked(locked_jid, true).unwrap();
+
+    adapter.presence().record_event(
+        locked_jid,
+        crate::domain::models::PresenceState::Available,
+        Some(chrono::Utc::now()),
+        std::time::Instant::now(),
+    );
+
+    let wait = crate::domain::presence::PresenceWaitSecs::default();
+    let locked_out = adapter.impl_check_presence(locked_jid, wait).await.unwrap();
+    let locked_lid_out = adapter.impl_check_presence(locked_lid, wait).await.unwrap();
+    let missing_out = adapter
+        .impl_check_presence(nonexistent_jid, wait)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        locked_out.status,
+        crate::domain::models::PresenceState::Unknown
+    );
+    assert!(locked_out.last_seen.is_none());
+    assert!(!locked_out.cached);
+    assert_eq!(locked_out.note, missing_out.note);
+    assert_eq!(locked_lid_out.status, missing_out.status);
+    assert_eq!(locked_lid_out.last_seen, missing_out.last_seen);
+    assert_eq!(locked_lid_out.cached, missing_out.cached);
+    assert_eq!(locked_lid_out.note, missing_out.note);
+}
+
+#[tokio::test]
+async fn impl_check_presence_returns_fresh_cached_entry_for_unlocked_chat_without_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, store, _pairing) = build_s2_test_adapter(&dir, true);
+    let jid = "56911112222@s.whatsapp.net";
+    let ts = chrono::Utc::now();
+
+    store
+        .upsert_chat(crate::storage::sqlite::UpsertChat {
+            jid,
+            name: Some("Visible"),
+            last_message_time: Some(ts),
+        })
+        .unwrap();
+    adapter.presence().record_event(
+        jid,
+        crate::domain::models::PresenceState::Available,
+        Some(ts),
+        std::time::Instant::now(),
+    );
+
+    let res = adapter
+        .impl_check_presence(jid, crate::domain::presence::PresenceWaitSecs::default())
+        .await
+        .unwrap();
+    assert_eq!(res.status, crate::domain::models::PresenceState::Available);
+    assert_eq!(res.last_seen, Some(ts));
+    assert!(res.cached);
+}
+
+#[test]
+fn handle_pairing_qr_code_ignores_stale_qr_during_relink_and_respects_suppress_override() {
+    use std::sync::atomic::Ordering;
+    use whatsapp_rust::wacore::types::events as wa_events;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        crate::storage::sqlite::SqliteMessageStore::open(&dir.path().join("qr_relink.db")).unwrap();
+    let pairing = std::sync::Arc::new(crate::domain::pairing::PairingHub::new());
+    let presence = std::sync::Arc::new(crate::domain::presence::PresenceHub::new());
+    let base_ctx = build_s2_test_context(
+        &dir,
+        store,
+        std::sync::Arc::clone(&pairing),
+        presence,
+        crate::config::QrMode::Web,
+    );
+
+    #[cfg(unix)]
+    let (ctx, marker) = {
+        use std::os::unix::fs::PermissionsExt;
+        let mut ctx = base_ctx;
+        let marker = dir.path().join("browser_launched");
+        let script = dir.path().join("fake-browser.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.browser_bin = Some(script);
+        (ctx, marker)
+    };
+    #[cfg(not(unix))]
+    let ctx = base_ctx;
+
+    let qr = wa_events::PairingQrCode::builder()
+        .code("2@stale-qr-payload".to_string())
+        .timeout(std::time::Duration::from_secs(60))
+        .build();
+
+    ctx.relink_pending.store(true, Ordering::Release);
+    super::events::handle_pairing_qr_code(&qr, &ctx);
+    assert!(pairing.current_token().is_none());
+    assert_eq!(
+        ctx.health.snapshot().status,
+        crate::domain::protocol::ConnectionStatus::Starting
+    );
+    assert!(!ctx.qr_visible.load(Ordering::Acquire));
+
+    ctx.relink_pending.store(false, Ordering::Release);
+    ctx.next_qr_open_browser
+        .store(super::NEXT_QR_OPEN_SUPPRESS, Ordering::Release);
+    let fresh_qr = wa_events::PairingQrCode::builder()
+        .code("2@fresh-qr-suppressed".to_string())
+        .timeout(std::time::Duration::from_secs(60))
+        .build();
+    super::events::handle_pairing_qr_code(&fresh_qr, &ctx);
+
+    assert!(pairing.current_token().is_some());
+    assert_eq!(
+        ctx.health.snapshot().status,
+        crate::domain::protocol::ConnectionStatus::AwaitingQr
+    );
+    assert_eq!(
+        ctx.next_qr_open_browser.load(Ordering::Acquire),
+        super::NEXT_QR_OPEN_DEFAULT
+    );
+    #[cfg(unix)]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!marker.exists(), "browser must NOT launch when suppressed");
+    }
+}
+
+#[test]
+fn active_client_reports_account_locked_without_suggesting_relink() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, _store, _pairing) = build_s2_test_adapter(&dir, true);
+
+    adapter.health.mark_account_locked("403 account locked");
+    let err = match adapter.active_client() {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("expected error when account is locked"),
+    };
+    assert!(
+        err.contains("account_locked"),
+        "expected account_locked in {err:?}"
+    );
+    assert!(
+        !err.contains("session_logged_out"),
+        "must not report session_logged_out for account_locked: {err:?}"
+    );
+    assert!(
+        !err.contains("relink_session"),
+        "must not suggest relink_session for account_locked: {err:?}"
+    );
 }

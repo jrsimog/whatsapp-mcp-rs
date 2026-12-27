@@ -51,6 +51,7 @@ impl WhatsAppGateway for MockGateway {
                 last_error: None,
                 remediation_hint: None,
                 uptime_seconds: 12,
+                stealth_presence: None,
             },
             store: StoreStats {
                 chats: 3,

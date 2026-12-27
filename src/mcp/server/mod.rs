@@ -13,6 +13,7 @@ mod tools_groups_contacts;
 mod tools_media_actions;
 mod tools_messaging;
 mod tools_messaging_ext;
+mod tools_presence;
 mod tools_read;
 mod tools_read_ext;
 mod tools_social_events;
@@ -53,6 +54,7 @@ pub struct WhatsAppMcpServer {
     tool_router: ToolRouter<Self>,
     announced_update_version: Arc<Mutex<Option<String>>>,
     has_apply_update_tool: bool,
+    pub(super) presence_cooldown: Arc<crate::domain::presence::PresenceHub>,
 }
 
 impl WhatsAppMcpServer {
@@ -67,6 +69,7 @@ impl WhatsAppMcpServer {
         router.merge(Self::social_events_router());
         router.merge(Self::groups_contacts_router());
         router.merge(Self::contacts_business_router());
+        router.merge(Self::presence_router());
         router.merge(Self::automation_router());
         router.merge(Self::automation_outbox_router());
         router.merge(Self::governance_router());
@@ -129,6 +132,7 @@ impl WhatsAppMcpServer {
             tool_router: router,
             announced_update_version: Arc::new(Mutex::new(None)),
             has_apply_update_tool,
+            presence_cooldown: Arc::new(crate::domain::presence::PresenceHub::new()),
         }
     }
 
@@ -145,6 +149,7 @@ impl WhatsAppMcpServer {
             tool_router: self.tool_router.clone(),
             announced_update_version: Arc::new(Mutex::new(None)),
             has_apply_update_tool: self.has_apply_update_tool,
+            presence_cooldown: self.presence_cooldown.clone(),
         }
     }
 

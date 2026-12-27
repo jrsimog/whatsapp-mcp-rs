@@ -25,7 +25,7 @@ const MAX_CONTEXT_EXPANSIONS: usize = 50;
 #[tool_router(router = read_router, vis = "pub(super)")]
 impl WhatsAppMcpServer {
     #[tool(
-        description = "Discover the best WhatsApp MCP tool(s) across the full 87-tool catalog by natural-language intent (English or Spanish), including disabled toolset hints.",
+        description = "Discover the best WhatsApp MCP tool(s) across the full 88-tool catalog by natural-language intent (English or Spanish), including disabled toolset hints.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

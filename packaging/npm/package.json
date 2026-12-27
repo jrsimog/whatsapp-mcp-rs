@@ -1,6 +1,6 @@
 {
   "name": "whatsapp-mcp-rs",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "mcpName": "io.github.jrsimog/whatsapp-mcp-rs",
   "description": "Zero-dependency npm wrapper for the official whatsapp-mcp-rs native Rust WhatsApp daemon and MCP server.",
   "license": "MIT",
@@ -14,6 +14,16 @@
   "bugs": {
     "url": "https://github.com/jrsimog/whatsapp-mcp-rs/issues"
   },
+  "funding": [
+    {
+      "type": "ko-fi",
+      "url": "https://ko-fi.com/jrsimog"
+    },
+    {
+      "type": "paypal",
+      "url": "https://paypal.me/jrsimog"
+    }
+  ],
   "keywords": [
     "mcp",
     "model-context-protocol",

@@ -2,7 +2,7 @@
 
 > High-performance native Rust WhatsApp daemon and Model Context Protocol (MCP `2026-07-28`) server backed by pure-Rust Signal/Noise E2EE, SQLite WAL + FTS5 accent-folded search, transparent `LID <-> PN` conversation unification, multimodal media inspection, 14 defense-in-depth security layers, and continuous `100/100 (Grade A)` MCP contract auditing via `pactox`.
 
-- Version: `0.5.0`
+- Version: `0.5.1`
 - License: MIT
 - Repository: https://github.com/jrsimog/whatsapp-mcp-rs
 - Documentation: https://jrsimog.github.io/whatsapp-mcp-rs/
@@ -14,7 +14,7 @@
 - PyPI (`uvx`): `uvx whatsapp-mcp-rs mcp` (and `uvx whatsapp-mcp-rs daemon`)
 - Rust (`cargo` / `binstall`): `cargo binstall whatsapp-mcp-rs` or `cargo install whatsapp-mcp-rs`
 - Shell installer: `curl -fsSL https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/install.sh | bash`
-- Container (`GHCR`): `docker run --rm -i ghcr.io/jrsimog/whatsapp-mcp-rs:0.5.0 mcp`
+- Container (`GHCR`): `docker run --rm -i ghcr.io/jrsimog/whatsapp-mcp-rs:0.5.1 mcp`
 
 ## Measured Runtime Footprint
 
@@ -23,15 +23,15 @@
 - Local SQLite WAL + FTS5 query latency: sub-millisecond across tens of thousands of messages
 - Unsafe code: `0` (`#![forbid(unsafe_code)]`)
 
-## Toolsets (87 Bilingual EN/ES Tools)
+## Toolsets (88 Bilingual EN/ES Tools)
 
 - `lean` (`14` tools, `~2,100` tokens/turn): daily read/send essentials + `discover_tools`
 - `default` (`52` tools, `< 9,500` tokens/turn): `core` + `messaging` + `media` + `admin` (unanswered triage, per-chat analytics, chat export, static/animated/audio `.webp` stickers, VoIP call rejection, multimodal media inspection, staged auto-updater)
 - `groups` (`14` opt-in tools): group metadata, governance (`announce_only`, `locked_info`, `ephemeral_seconds`, `membership_approval`), join requests, invite preview/join, Communities & subgroups, and official voice/video call links
-- `contacts` (`10` opt-in tools): address book, `IsOnWhatsApp` batch checks, blocklist, profile pictures, status/push-name, and WhatsApp Channels / Newsletters (`list_newsletters`, `manage_newsletter`, `get_newsletter_messages`)
+- `contacts` (`11` opt-in tools): address book, `IsOnWhatsApp` batch checks, on-demand contact presence (`check_presence`, `POST /api/presence`, `whatsapp-mcp-rs presence`), blocklist, profile pictures, status/push-name, and WhatsApp Channels / Newsletters (`list_newsletters`, `manage_newsletter`, `get_newsletter_messages`)
 - `business` (`6` opt-in tools): Business catalogs, collections, orders, and custom Business chat labels (`list_labels`, `manage_label`, `set_chat_labels`)
 - `automation` (`4` opt-in tools): durable SQLite scheduled outbox (`schedule_message`, `list_scheduled_messages`, `cancel_scheduled_message`) and runtime `set_outbound_kill_switch`
-- `all` (`87` tools with `--confirm-send`, `86` without): enables every toolset
+- `all` (`88` tools with `--confirm-send`, `87` without): enables every toolset
 
 ## MCP `2026-07-28` Primitives
 

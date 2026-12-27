@@ -20,9 +20,10 @@ use crate::domain::models::{
     ActionResult, BlockedContactInfo, BusinessPayload, CallLinkInfo, ChatLabelsSnapshot,
     CommunitySummary, DownloadResult, GroupDetails, GroupInfo, GroupInviteOutcome,
     GroupMembershipRequestInfo, HealthResponse, LockedChatsStatus, NewsletterMessageSummary,
-    NewsletterSummary, NumberCheckResult, OutboundSafetyStatus, PollResults, ProfilePictureInfo,
-    RelinkStatus, SendResult,
+    NewsletterSummary, NumberCheckResult, OutboundSafetyStatus, PollResults, PresenceInfo,
+    ProfilePictureInfo, RelinkStatus, SendResult,
 };
+use crate::domain::presence::PresenceWaitSecs;
 use crate::domain::security::{
     INTERNAL_AUDITED_HEADER, is_loopback_bind, load_existing_api_token, read_active_api_url,
 };
@@ -438,6 +439,7 @@ delegate_http_gateway! {
     #[allow(clippy::too_many_arguments)]
     fn manage_community(&self, action: &str, community_jid: Option<&str>, name: Option<&str>, description: Option<&str>, subgroup_jids: &[String], participants: &[String], remove_orphan_members: bool) -> AppResult<ActionResult> => impl_manage_community;
     fn get_newsletter_messages(&self, newsletter_jid: &str, count: u32, before_server_id: Option<u64>) -> AppResult<Vec<NewsletterMessageSummary>> => impl_get_newsletter_messages;
+    fn check_presence(&self, jid: &str, wait_secs: PresenceWaitSecs) -> AppResult<PresenceInfo> => impl_check_presence;
     fn set_outbound_kill_switch(&self, enabled: bool) -> AppResult<OutboundSafetyStatus> => impl_set_outbound_kill_switch;
 }
 

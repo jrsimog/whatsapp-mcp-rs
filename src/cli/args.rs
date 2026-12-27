@@ -51,7 +51,7 @@ pub struct DaemonCliArgs {
     /// Linked Device icon/platform (desktop, chrome, firefox, safari, edge, opera, catalina).
     #[arg(long, env = "WA_DEVICE_PLATFORM", default_value = "desktop")]
     pub device_platform: String,
-    /// How pairing QR codes are displayed (`web`, `terminal`, or `none`).
+    /// How pairing QR codes are displayed (`web`, `terminal`, `none`, or `auto`).
     #[arg(long, env = "WA_QR_MODE", default_value = "web")]
     pub qr_mode: String,
     /// Browser used to open local pairing and secure-unlock windows (`auto`, `chrome`, `chromium`, `brave`, `edge`, `firefox`, `safari`, `system`).
@@ -105,6 +105,22 @@ pub struct DaemonCliArgs {
     /// Advertise online presence on connect instead of stealth `unavailable` presence.
     #[arg(long, env = "WA_ONLINE_PRESENCE", default_value_t = false)]
     pub online_presence: bool,
+    /// Automatically trigger session relink when WhatsApp logs out this device.
+    #[arg(
+        long,
+        env = "WA_AUTO_RELINK_ON_LOGOUT",
+        default_value_t = false,
+        conflicts_with = "no_auto_relink"
+    )]
+    pub auto_relink_on_logout: bool,
+    /// Disable automatic session relink when WhatsApp logs out this device.
+    #[arg(
+        long,
+        env = "WA_NO_AUTO_RELINK",
+        default_value_t = false,
+        conflicts_with = "auto_relink_on_logout"
+    )]
+    pub no_auto_relink: bool,
     /// Comma-separated MCP toolsets for `/mcp` (`default`, `lean`, `all`, or subset of `core,messaging,media,admin,groups,contacts,business,automation`).
     #[arg(long, env = "WA_MCP_TOOLSETS", default_value = "default")]
     pub toolsets: String,
@@ -276,6 +292,23 @@ pub enum Command {
     Vault {
         #[command(subcommand)]
         action: VaultCommand,
+    },
+    /// Check an individual contact's online presence or last seen timestamp.
+    Presence {
+        /// Target phone number, PN JID (`...@s.whatsapp.net`), or LID (`...@lid`).
+        target: String,
+        /// Active probe wait timeout in seconds (`1..=5`, default `3`).
+        #[arg(long, default_value_t = 3)]
+        wait_seconds: u32,
+        /// Directory holding `.api_token` and `.api_url`.
+        #[arg(long, env = "WA_MCP_STORE_DIR", default_value = "./store")]
+        store_dir: PathBuf,
+        /// Base URL of the running `whatsapp-mcp-rs daemon` HTTP API (auto-discovers `.api_url` when omitted).
+        #[arg(long, env = "WA_MCP_API_URL")]
+        api_url: Option<String>,
+        /// Optional bearer token (defaults to reading `store/.api_token` if present).
+        #[arg(long, env = "WA_MCP_API_TOKEN")]
+        api_token: Option<String>,
     },
 }
 

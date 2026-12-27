@@ -5,7 +5,7 @@ pub(super) const CATALOG_CORE: &[ToolCatalogEntry] = &[
         name: "discover_tools",
         toolset: "core",
         mutating: false,
-        summary: "Search all 87 WhatsApp MCP tools by intent and check which toolsets are enabled.",
+        summary: "Search all 88 WhatsApp MCP tools by intent and check which toolsets are enabled.",
         keywords: &[
             "discover",
             "find tool",

@@ -11,11 +11,15 @@ use serde::Deserialize;
 
 use super::check_write_global;
 use crate::daemon::http_api::{
-    ApiError, ApiState, audit_http_mutation, check_api_chat_visible, check_api_write,
-    is_chat_visible_and_allowed, run_outbound_send, verify_bearer, verify_reply_quote_on_api,
+    ApiError, ApiState, audit_http_mutation, check_api_chat_visible, check_api_read,
+    check_api_write, is_chat_visible_and_allowed, run_outbound_send, verify_bearer,
+    verify_reply_quote_on_api,
 };
 use crate::domain::models::{
-    ActionResult, CallLinkInfo, ChatLabelsSnapshot, OutboundSafetyStatus, SendResult,
+    ActionResult, CallLinkInfo, ChatLabelsSnapshot, OutboundSafetyStatus, PresenceInfo, SendResult,
+};
+use crate::domain::presence::{
+    PresenceWaitSecs, STEALTH_PRESENCE_NOTE, pace_locked_presence_response, validate_presence_jid,
 };
 use crate::error::AppError;
 
@@ -71,6 +75,69 @@ pub(super) struct SetChatLabelsPayload {
     chat_jid: String,
     action: String,
     label_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PresencePayload {
+    jid: String,
+    #[serde(default)]
+    wait_seconds: Option<u32>,
+}
+
+pub(super) async fn handle_presence(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(p): Json<PresencePayload>,
+) -> Result<Json<PresenceInfo>, ApiError> {
+    verify_bearer(&state, &headers)?;
+    let wait_secs = PresenceWaitSecs::try_from(p.wait_seconds.unwrap_or(3))?;
+    let normalized = validate_presence_jid(&p.jid)?;
+    check_api_read(&state, &normalized)?;
+
+    if !state.chat_lock.is_unlocked()
+        && let Some(ref store) = state.store
+    {
+        let candidates = store.resolve_jid_equivalents(&normalized);
+        if candidates
+            .iter()
+            .any(|c| !matches!(store.is_chat_locked(c), Ok(false)))
+        {
+            let health = state.gateway.health().await?;
+            pace_locked_presence_response(
+                &state.presence_cooldown,
+                &candidates,
+                &normalized,
+                health.protocol.status,
+                wait_secs,
+            )
+            .await;
+            let note = if health.protocol.stealth_presence == Some(true) {
+                STEALTH_PRESENCE_NOTE
+            } else {
+                ""
+            };
+            return Ok(Json(PresenceInfo::unknown(normalized, note)));
+        }
+    }
+
+    let out = state.gateway.check_presence(&normalized, wait_secs).await?;
+    if !state.chat_lock.is_unlocked()
+        && let Some(ref store) = state.store
+        && store
+            .resolve_jid_equivalents(&normalized)
+            .iter()
+            .any(|c| !matches!(store.is_chat_locked(c), Ok(false)))
+    {
+        let health = state.gateway.health().await?;
+        let note = if health.protocol.stealth_presence == Some(true) {
+            STEALTH_PRESENCE_NOTE
+        } else {
+            ""
+        };
+        return Ok(Json(PresenceInfo::unknown(normalized, note)));
+    }
+
+    Ok(Json(out))
 }
 
 pub(super) async fn handle_kill_switch(

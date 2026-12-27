@@ -8,7 +8,7 @@ mod state;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -20,15 +20,22 @@ use crate::config::QrMode;
 use crate::domain::browser::BrowserChoice;
 use crate::domain::chat_lock::ChatLockHub;
 use crate::domain::pairing::PairingHub;
+use crate::domain::presence::PresenceHub;
 use crate::domain::protocol::ProtocolHealth;
 use crate::domain::security::SecurityPolicy;
 use crate::domain::webhooks::WebhookDispatcher;
 use crate::storage::sqlite::SqliteMessageStore;
 
+#[cfg(test)]
+pub(super) use session::handle_pairing_qr_code;
+#[cfg(test)]
+pub(super) use state::handle_state_event;
+
 pub(super) struct ProtocolEventContext {
     pub(super) health: ProtocolHealth,
     pub(super) store: SqliteMessageStore,
     pub(super) pairing: Arc<PairingHub>,
+    pub(super) presence: Arc<PresenceHub>,
     pub(super) qr_mode: QrMode,
     pub(super) browser: BrowserChoice,
     pub(super) browser_bin: Option<PathBuf>,
@@ -40,6 +47,8 @@ pub(super) struct ProtocolEventContext {
     pub(super) security_policy: Option<SecurityPolicy>,
     pub(super) active_calls: Arc<RwLock<ActiveCallRegistry>>,
     pub(super) qr_visible: AtomicBool,
+    pub(super) relink_pending: Arc<AtomicBool>,
+    pub(super) next_qr_open_browser: Arc<AtomicU8>,
     pub(super) webhooks: Option<WebhookDispatcher>,
     pub(super) webhook_policy: Option<SecurityPolicy>,
 }
@@ -67,6 +76,7 @@ pub(super) async fn handle_protocol_event(
         Event::IncomingCall(call) => calls::handle_incoming_call(call, client, ctx).await,
         Event::MissedCall(missed) => calls::handle_missed_call(missed, ctx),
         Event::CallEndedElsewhere(ended) => calls::handle_call_ended_elsewhere(ended, ctx),
+        Event::Presence(_) => state::handle_state_event(event, ctx),
         _ => state::handle_state_event(event, ctx),
     }
 }

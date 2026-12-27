@@ -113,6 +113,7 @@ pub fn build_router_full_with_chat_lock(
         gateway: gateway.clone(),
         pairing,
         chat_lock,
+        presence_cooldown: Arc::new(crate::domain::presence::PresenceHub::new()),
         api_token,
         security: security.clone(),
         store: store.clone(),
@@ -259,6 +260,7 @@ fn is_read_only_api_route(method: &Method, path: &str) -> bool {
             | "/api/business/collections"
             | "/api/business/order"
             | "/api/newsletter/messages"
+            | "/api/presence"
     )
 }
 

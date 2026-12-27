@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage:
 #   ./packaging/deb/build-deb.sh <version> <deb_arch> <binary_path> [out_dir]
 # Example:
-#   ./packaging/deb/build-deb.sh 0.5.0 amd64 target/release/whatsapp-mcp-rs dist
+#   ./packaging/deb/build-deb.sh 0.5.1 amd64 target/release/whatsapp-mcp-rs dist
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
     echo "usage: $0 <version> <deb_arch: amd64|arm64> <binary_path> [out_dir]" >&2
@@ -21,7 +21,7 @@ OUT_DIR="${4:-dist}"
 case "$VERSION" in
     [0-9]*) ;;
     *)
-        echo "error: invalid Debian version '$VERSION' (must start with a digit, e.g. 0.5.0)" >&2
+        echo "error: invalid Debian version '$VERSION' (must start with a digit, e.g. 0.5.1)" >&2
         exit 1
         ;;
 esac
@@ -148,6 +148,7 @@ Commands:
   status                 Show systemd service status and live /api/health
   logs [journalctl args] Show recent daemon logs (e.g. `whatsapp-mcp logs -f`)
   health                 Query /api/health JSON from the running daemon
+  presence <target>      Check an individual contact online status or last seen
   stats [--json]         Show RAM/CPU/disk usage and MCP tool latencies/tokens
   doctor                 Run local security, SQLite, LID, and connectivity self-check
   browsers               Detect installed desktop browsers on this machine
@@ -221,6 +222,9 @@ case "$cmd" in
     health)
         exec "$BIN" health --store-dir "$STORE_DIR" "${URL_ARGS[@]}" "$@"
         ;;
+    presence)
+        exec "$BIN" presence --store-dir "$STORE_DIR" "${URL_ARGS[@]}" "$@"
+        ;;
     stats)
         exec "$BIN" stats --store-dir "$STORE_DIR" "${URL_ARGS[@]}" "$@"
         ;;
@@ -273,12 +277,16 @@ _whatsapp_mcp_rs() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "daemon mcp health stats browsers set-lock-code unlock lock doctor vault help --help --version" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "daemon mcp health presence stats browsers set-lock-code unlock lock doctor vault help --help --version" -- "${cur}") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
         daemon)
-            COMPREPLY=( $(compgen -W "--store-dir --api-bind --strict-port --allow-remote --allowed-hosts --api-token --read-only-api-token --wa-version --pair-phone --device-name --device-tag --device-platform --qr-mode --browser --browser-bin --read-only --allow-recipients --allow-chats --send-dirs --max-media-mb --media-retention-days --confirm-send --no-scrub --untrusted-fence --max-sends-per-minute --max-sends-per-day --kill-switch --send-jitter-ms --dedup-window-secs --auto-reject-calls --online-presence --toolsets --enable-http-mcp --webhook-url --webhook-secret --webhook-events --webhook-include-content --help" -- "${cur}") )
+            if [[ "${prev}" == "--qr-mode" ]]; then
+                COMPREPLY=( $(compgen -W "auto web terminal none" -- "${cur}") )
+                return 0
+            fi
+            COMPREPLY=( $(compgen -W "--store-dir --api-bind --strict-port --allow-remote --allowed-hosts --api-token --read-only-api-token --wa-version --pair-phone --device-name --device-tag --device-platform --qr-mode --browser --browser-bin --read-only --allow-recipients --allow-chats --send-dirs --max-media-mb --media-retention-days --confirm-send --no-scrub --untrusted-fence --max-sends-per-minute --max-sends-per-day --kill-switch --send-jitter-ms --dedup-window-secs --auto-reject-calls --online-presence --auto-relink-on-logout --no-auto-relink --toolsets --enable-http-mcp --webhook-url --webhook-secret --webhook-events --webhook-include-content --help" -- "${cur}") )
             ;;
         mcp)
             COMPREPLY=( $(compgen -W "--store-dir --api-url --api-token --read-only --allow-recipients --allow-chats --send-dirs --max-media-mb --confirm-send --no-scrub --untrusted-fence --max-sends-per-minute --max-sends-per-day --kill-switch --send-jitter-ms --dedup-window-secs --toolsets --help" -- "${cur}") )
@@ -294,6 +302,9 @@ _whatsapp_mcp_rs() {
             ;;
         health|doctor|lock)
             COMPREPLY=( $(compgen -W "--store-dir --api-url --api-token --help" -- "${cur}") )
+            ;;
+        presence)
+            COMPREPLY=( $(compgen -W "--wait-seconds --store-dir --api-url --api-token --help" -- "${cur}") )
             ;;
         stats)
             COMPREPLY=( $(compgen -W "--store-dir --api-url --api-token --window-hours --json --help" -- "${cur}") )
@@ -318,7 +329,7 @@ _whatsapp_mcp() {
     local cur
     cur="${COMP_WORDS[COMP_CWORD]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "qr login run pair on start off stop restart status logs health stats doctor browsers set-lock-code unlock lock vault mcp daemon version help" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "qr login run pair on start off stop restart status logs health presence stats doctor browsers set-lock-code unlock lock vault mcp daemon version help" -- "${cur}") )
     fi
 }
 complete -F _whatsapp_mcp whatsapp-mcp
@@ -334,6 +345,7 @@ _whatsapp_mcp_rs() {
         'daemon:Run the persistent WhatsApp daemon and HTTP control API'
         'mcp:Run the MCP server over stdio'
         'health:Query /api/health JSON from the running daemon'
+        'presence:Check an individual contact online presence or last seen'
         'stats:Show RAM/CPU/disk consumption and MCP tool telemetry'
         'browsers:Detect installed desktop browsers'
         'set-lock-code:Configure local PBKDF2 secret code for restricted chats'
@@ -377,6 +389,7 @@ _whatsapp_mcp() {
         'status:Show systemd status and live /api/health'
         'logs:Show recent systemd journal logs'
         'health:Query /api/health JSON'
+        'presence:Check an individual contact online presence or last seen'
         'stats:Show resource and MCP tool usage stats'
         'doctor:Run security and SQLite self-check'
         'browsers:List detected desktop browsers'
@@ -401,7 +414,12 @@ complete -c whatsapp-mcp-rs -f
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "daemon" -d "Run persistent WhatsApp daemon and HTTP API"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "mcp" -d "Run MCP server over stdio"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "health" -d "Query /api/health JSON"
+complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "presence" -d "Check an individual contact online presence or last seen"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "stats" -d "Show resource and tool usage stats"
+complete -c whatsapp-mcp-rs -n "__fish_seen_subcommand_from daemon" -l qr-mode -r -f -a "auto web terminal none" -d "QR code display mode"
+complete -c whatsapp-mcp-rs -n "__fish_seen_subcommand_from daemon" -l auto-relink-on-logout -d "Auto-relink once on LoggedOut"
+complete -c whatsapp-mcp-rs -n "__fish_seen_subcommand_from daemon" -l no-auto-relink -d "Disable automatic relink on LoggedOut"
+complete -c whatsapp-mcp-rs -n "__fish_seen_subcommand_from presence" -l wait-seconds -r -d "Active probe wait timeout (1-5s)"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "browsers" -d "Detect installed desktop browsers"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "set-lock-code" -d "Configure local PBKDF2 secret code"
 complete -c whatsapp-mcp-rs -n "__fish_use_subcommand" -a "unlock" -d "Unlock restricted chats from terminal"
@@ -422,6 +440,7 @@ complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "restart" -d "Restart sys
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "status" -d "Show service status and health"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "logs" -d "Show daemon logs"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "health" -d "Query /api/health JSON"
+complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "presence" -d "Check an individual contact online presence or last seen"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "stats" -d "Show resource and tool usage stats"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "doctor" -d "Run security and SQLite self-check"
 complete -c whatsapp-mcp -n "__fish_use_subcommand" -a "browsers" -d "Detect installed desktop browsers"
@@ -447,13 +466,13 @@ fi
 cat > "${STAGE}/usr/lib/systemd/user/${PKG_NAME}.service" <<'EOF'
 [Unit]
 Description=whatsapp-mcp-rs local WhatsApp daemon and MCP HTTP server
-After=network-online.target
+After=network-online.target graphical-session.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 EnvironmentFile=-%h/.config/whatsapp-mcp-rs/env
-ExecStart=/usr/bin/whatsapp-mcp-rs daemon --store-dir %h/.config/whatsapp-mcp-rs/store --qr-mode none
+ExecStart=/usr/bin/whatsapp-mcp-rs daemon --store-dir %h/.config/whatsapp-mcp-rs/store --qr-mode auto
 Restart=on-failure
 RestartSec=5
 
@@ -519,7 +538,7 @@ Depends: libc6 (>= 2.35), libgcc-s1, ca-certificates
 Recommends: xdg-utils
 Suggests: ffmpeg
 Description: Native Rust WhatsApp daemon and Model Context Protocol (MCP) server
- Single-binary WhatsApp multi-device daemon and MCP server with 87 bilingual
+ Single-binary WhatsApp multi-device daemon and MCP server with 88 bilingual
  tools, SQLite WAL plus FTS5 full-text search, LID contact resolution, 14
  defense-in-depth security controls, AES-256-GCM encrypted vaults, invisible
  PBKDF2-protected locked chats, and live telemetry. Includes global

@@ -6,8 +6,10 @@ mod extractor;
 mod gateway;
 mod media_ops;
 mod ops_chats_social;
-mod ops_groups_contacts;
+mod ops_contacts_business;
+mod ops_groups;
 mod ops_messaging;
+mod ops_session_presence;
 mod ops_v5;
 mod retry_backend;
 mod supervisor;
@@ -17,6 +19,7 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::watch;
@@ -27,7 +30,8 @@ use crate::config::AppConfig;
 use crate::domain::chat_lock::ChatLockHub;
 use crate::domain::jid::normalize_recipient;
 use crate::domain::pairing::PairingHub;
-use crate::domain::protocol::{ProtocolHealth, VersionSource, WaVersion};
+use crate::domain::presence::PresenceHub;
+use crate::domain::protocol::{ConnectionStatus, ProtocolHealth, VersionSource, WaVersion};
 use crate::domain::updater::StagedUpdater;
 use crate::domain::webhooks::WebhookDispatcher;
 use crate::error::{AppError, AppResult};
@@ -36,6 +40,9 @@ use crate::storage::sqlite::SqliteMessageStore;
 pub use extractor::{ExtractedEvent, ExtractedMessageFields, extract_message_payload};
 
 pub(super) const MAX_ACTIVE_CALLS: usize = 128;
+pub(super) const NEXT_QR_OPEN_DEFAULT: u8 = 0;
+pub(super) const NEXT_QR_OPEN_FORCE: u8 = 1;
+pub(super) const NEXT_QR_OPEN_SUPPRESS: u8 = 2;
 
 /// Bounded FIFO registry mapping active call IDs to `(peer, creator)` JIDs.
 #[derive(Debug, Default)]
@@ -102,9 +109,13 @@ pub struct NativeWhatsAppAdapter {
     pub(super) store: SqliteMessageStore,
     pub(super) health: ProtocolHealth,
     pub(super) pairing: Arc<PairingHub>,
+    pub(super) presence: Arc<PresenceHub>,
+    auto_relink: Arc<RwLock<supervisor::AutoRelinkTracker>>,
     pub(super) chat_lock: Arc<ChatLockHub>,
     pub(super) client_slot: Arc<RwLock<Option<Arc<Client>>>>,
     pub(super) relink_tx: watch::Sender<u64>,
+    pub(super) relink_pending: Arc<AtomicBool>,
+    pub(super) next_qr_open_browser: Arc<AtomicU8>,
     pub(super) updater: StagedUpdater,
     pub(super) shutdown_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
     pub(super) webhooks: Arc<RwLock<Option<WebhookDispatcher>>>,
@@ -127,15 +138,21 @@ impl NativeWhatsAppAdapter {
         };
         let (relink_tx, _) = watch::channel(0u64);
         let updater = StagedUpdater::new(config.store_dir.clone());
+        let health = ProtocolHealth::new(version_source);
+        health.set_stealth_presence(config.stealth_presence);
 
         Ok(Self {
             config,
             store,
-            health: ProtocolHealth::new(version_source),
+            health,
             pairing,
+            presence: Arc::new(PresenceHub::new()),
+            auto_relink: Arc::new(RwLock::new(supervisor::AutoRelinkTracker::default())),
             chat_lock: Arc::new(ChatLockHub::new()),
             client_slot: Arc::new(RwLock::new(None)),
             relink_tx,
+            relink_pending: Arc::new(AtomicBool::new(false)),
+            next_qr_open_browser: Arc::new(AtomicU8::new(NEXT_QR_OPEN_DEFAULT)),
             updater,
             shutdown_tx: Arc::new(RwLock::new(None)),
             webhooks: Arc::new(RwLock::new(None)),
@@ -186,6 +203,10 @@ impl NativeWhatsAppAdapter {
         self.chat_lock.clone()
     }
 
+    pub fn presence(&self) -> Arc<PresenceHub> {
+        self.presence.clone()
+    }
+
     pub fn health_tracker(&self) -> &ProtocolHealth {
         &self.health
     }
@@ -212,6 +233,20 @@ impl NativeWhatsAppAdapter {
     }
 
     pub(super) fn active_client(&self) -> AppResult<Arc<Client>> {
+        let snap = self.health.snapshot();
+        if snap.last_event.as_deref() == Some("account_locked") {
+            return Err(AppError::Gateway(
+                "account_locked: WhatsApp account is locked (403). Session files were preserved; resolve the lock in the WhatsApp app before reconnecting.".to_string(),
+            ));
+        }
+        if matches!(
+            snap.status,
+            ConnectionStatus::LoggedOut | ConnectionStatus::AwaitingRelink
+        ) {
+            return Err(AppError::Gateway(
+                "session_logged_out: WhatsApp session is logged out and awaiting relink. Call `relink_session` (MCP), click Relink Session in /qr, or POST /api/auth/relink to scan a fresh QR (messages.db is preserved).".to_string(),
+            ));
+        }
         self.client_slot
             .read()
             .map_err(|_| AppError::Protocol("client slot lock poisoned".to_string()))?
