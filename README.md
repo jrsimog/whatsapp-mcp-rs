@@ -1,7 +1,7 @@
 <div align="center">
 
 <p align="center">
-  <img src="docs/assets/logo.png" alt="whatsapp-mcp-rs logo" width="200" />
+  <img src="https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/docs/assets/logo.png" alt="whatsapp-mcp-rs logo" width="200" />
 </p>
 
 <h1 align="center">whatsapp-mcp-rs</h1>
@@ -10,8 +10,8 @@
 
 Built for low memory overhead, millisecond full-text search, layered anti-ban and prompt-injection security, 87 bilingual MCP tools across 8 composable toolsets, and zero-collision developer networking.
 
-[![WhatsApp MCP Native Rust](docs/assets/badge.svg)](https://jrsimog.github.io/whatsapp-mcp-rs/)
-[![pactox](docs/assets/pactox-badge.svg)](https://github.com/jrsimog/pactox)
+[![WhatsApp MCP Native Rust](https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/docs/assets/badge.svg)](https://jrsimog.github.io/whatsapp-mcp-rs/)
+[![pactox](https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/docs/assets/pactox-badge.svg)](https://github.com/jrsimog/pactox)
 [![CI](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/ci.yml)
 [![Supply Chain](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/supply-chain.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/supply-chain.yml)
 [![Binary Size](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/binary-size.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/binary-size.yml)

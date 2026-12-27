@@ -1,0 +1,72 @@
+name: Bug report
+description: Report a bug in the daemon, MCP server, CLI, or packaging
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please **sanitize all logs and screenshots** before submitting: remove real phone numbers, JIDs, API tokens, and private message content.
+        For security vulnerabilities, use a [private Security Advisory](https://github.com/jrsimog/whatsapp-mcp-rs/security/advisories/new) instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: whatsapp-mcp-rs version
+      description: Output of `whatsapp-mcp-rs --version` (or commit SHA).
+      placeholder: "0.5.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: Installation method
+      options:
+        - npx / npm
+        - uvx / pipx / PyPI
+        - cargo binstall / cargo install
+        - Homebrew
+        - install.sh / GitHub Release binary
+        - Debian .deb package
+        - Docker
+        - Built from source
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, architecture, and MCP client
+      placeholder: "Ubuntu 24.04 x86_64, Claude Code 1.x / Claude Desktop / Cursor"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the sanitized command, flags, or MCP tool call that triggered the issue.
+      placeholder: |
+        1. Start daemon with ...
+        2. Call MCP tool ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+      description: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or error output
+      render: text
+      description: Paste relevant stderr/stdout logs with all phone numbers, JIDs, and tokens redacted.
+    validations:
+      required: false
