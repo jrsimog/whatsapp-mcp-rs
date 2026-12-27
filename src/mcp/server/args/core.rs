@@ -15,7 +15,7 @@ pub struct DiscoverToolsArgs {
     pub toolset: Option<String>,
     /// Include tools from disabled toolsets so the caller knows how to enable them (default true).
     pub include_disabled: Option<bool>,
-    /// Maximum ranked tools to return (default 8, max 87).
+    /// Maximum ranked tools to return (default 8, max 88).
     pub limit: Option<usize>,
 }
 

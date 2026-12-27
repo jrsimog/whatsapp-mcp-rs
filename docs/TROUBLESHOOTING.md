@@ -17,9 +17,11 @@ Practical fixes for the most common pairing, Signal encryption, anti-ban safety 
    - From the CLI/API: `POST /api/auth/relink` with your Bearer token.
 3. Scan the fresh QR code in **WhatsApp -> Linked Devices**.
 
+When a session terminates with `session_logged_out`, the daemon returns an actionable remediation hint pointing to `relink_session`, `POST /api/auth/relink`, or `/qr/relink`. With `--auto-relink-on-logout` (or `--qr-mode auto` in a GUI session), the daemon attempts at most one automatic session reset while leaving `messages.db` and `scheduled_messages` intact; it never wipes sessions on `TemporaryBan`, `ClientOutdated`, `StreamReplaced`, or `AccountLocked`. Pass `--no-auto-relink` (`WA_NO_AUTO_RELINK=true`) to disable automatic relinking explicitly.
+
 ## 2. Outbound Sends Blocked by Kill-Switch, Daily Budget, or Circuit Breaker
 
-`v0.5.0` protects your WhatsApp account with `OutboundSafetyController`:
+`v0.5.0+` protects your WhatsApp account with `OutboundSafetyController`:
 - **Inspect current state:** call `get_health` (`outbound_safety` block) or `whatsapp-mcp-rs health` to inspect `kill_switch_enabled`, `circuit_breaker_open`, `sends_last_minute`, `sends_last_24h`, and `circuit_cooldown_remaining_secs`.
 - **Kill-switch active (`outbound send kill-switch is engaged`):** resume delivery via MCP (`set_outbound_kill_switch(enabled: false)`) or HTTP (`POST /api/security/kill-switch` with `{"enabled":false}`).
 - **3-strike circuit breaker open:** after 3 consecutive upstream protocol/socket send errors, sends pause for **60 seconds** automatically so the connection can stabilize without hammering WhatsApp servers.
@@ -91,3 +93,10 @@ The daemon webhook dispatcher enforces strict SSRF and cryptographic checks:
 1. **SSRF & HTTPS Enforcement:** `--webhook-url` must use `https://` and resolve only to public IP addresses (blocking `localhost`, `.local`, `.internal`, `169.254.169.254`, private RFC1918/ULA/CGNAT ranges, embedded URL credentials, and HTTP redirects). DNS results are pinned per delivery via `reqwest::ClientBuilder::resolve` to prevent DNS-rebinding TOCTOU attacks.
 2. **HMAC Signature & Replay Window Verification:** When `--webhook-secret` (`WA_WEBHOOK_SECRET`) is set, verify `X-WA-Signature-256` (`sha256=<64-hex>`) over `"{X-WA-Timestamp}." + raw_request_body` and reject stale timestamps outside your clock-skew tolerance (e.g., 300 seconds, matching `verify_webhook_signature_with_tolerance`).
 3. **Privacy Default:** `message` webhook payloads omit message text bodies unless `--webhook-include-content` (`WA_WEBHOOK_INCLUDE_CONTENT=true`) is explicitly enabled.
+
+## 11. `check_presence` / `/api/presence` Always Returns `unknown`
+
+1. **Stealth presence reciprocity:** by default, the daemon connects with stealth `unavailable` presence (`stealth_presence: true`). WhatsApp hides remote online status and last seen unless this device advertises online presence via `--online-presence` (`WA_ONLINE_PRESENCE=true`).
+2. **Invalid target or timeout:** presence checks accept individual phone numbers, `@s.whatsapp.net`, or `@lid` targets with `wait_seconds` in `1..=5`. Groups (`@g.us`), channels (`@newsletter`), and broadcasts (`@broadcast`) are rejected with HTTP `400`.
+3. **Cooldown or locked chats:** probes enforce a 20-second per-JID cooldown in memory, and locked chats always return an identical zero-oracle `unknown` response until unlocked.
+4. **CLI test:** run `whatsapp-mcp-rs presence 15550002222 --wait-seconds 3` against a running daemon.

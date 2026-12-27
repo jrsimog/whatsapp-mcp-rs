@@ -401,6 +401,7 @@ impl WhatsAppGateway for SlowStressGateway {
                 last_error: None,
                 remediation_hint: None,
                 uptime_seconds: 100,
+                stealth_presence: None,
             },
             store: StoreStats::default(),
             update_status: None,

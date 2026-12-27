@@ -1,6 +1,6 @@
 # Performance, Memory, and Telemetry Study
 
-Empirical baseline (`v0.3.0` / `v0.4.0` live 55,789-message corpus on Linux `x86_64`) paired with the automated Criterion microbenchmark, stress-test, packaging-verifier, and 76-case bilingual tool-selection evaluation suite in `v0.5.0`.
+Empirical baseline (`v0.3.0` / `v0.4.0` live 55,789-message corpus on Linux `x86_64`) paired with the automated Criterion microbenchmark, stress-test, packaging-verifier, and 78-case bilingual tool-selection evaluation suite in `v0.5.1`.
 
 ## 1. Test Environment and Build Configuration (Empirical Baseline)
 
@@ -77,7 +77,7 @@ Measured live over 55,789 messages (`stdio` client round-trip, `include_context=
 1. **73% to 80% Token Reduction per Search:** Setting `include_context = false` by default, omitting `null` fields and internal CDN pointers (`direct_path`, `media_url`), and serializing compact JSON reduced typical 20-message `list_messages` payloads from **~41.5 KB (~10,400 tokens)** to **5.3 to 11.2 KB (~1,330 to 2,790 tokens)**.
 2. **Identity Completeness:** Bidirectional LID synchronization resolved **2,629 `@lid` mappings** automatically (up from `0` in `v0.2.0`) and filtered `status@broadcast` noise cleanly from `list_chats`.
 
-## 6. Automated Microbenchmark, Concurrency, and Eval Suite (`v0.5.0`)
+## 6. Automated Microbenchmark, Concurrency, and Eval Suite (`v0.5.1`)
 
 ### Criterion Hot-Path Benchmarks (`benches/core_benchmarks.rs`)
 
@@ -111,11 +111,11 @@ The stress tests in `tests/stress_tests.rs` verify:
 | **`lean`** (`compact`) | **14** | Lowest prompt schema footprint while keeping `discover_tools` enabled to look up any disabled tool on demand |
 | **`core`** | **19** | Strictly read-only search, fuzzy contacts, unanswered triage, chat analytics, diagnostics, calls, statuses, poll tallies, and locked-chat session control |
 | **`default`** (`core,messaging,media,admin`) | **52** (`53` with `--confirm-send`) | Full daily WhatsApp control within the `< 9,500` token contract budget without `groups`, `contacts`, `business`, or `automation` schemas |
-| **`all`** | **86** (`87` with `--confirm-send`) | All 8 toolsets active |
+| **`all`** | **87** (`88` with `--confirm-send`) | All 8 toolsets active |
 
 `tests/tool_selection_eval_tests.rs` and [`pactox`](https://github.com/jrsimog/pactox) (`.github/workflows/mcp-contract.yml`) validate three contract invariants on every CI run:
-1. Exact **1:1 catalog parity** between `TOOL_CATALOG` in `src/mcp/server/discovery.rs` and all **87** registered tools in `WhatsAppMcpServer::list_registered_tools()`.
-2. Bilingual English/Spanish ranking quality across **76 labeled queries** (`evals/tool_selection_eval.json`), asserting **>= 85% Top-1 accuracy** and **>= 96% Top-3 recall**.
+1. Exact **1:1 catalog parity** between `TOOL_CATALOG` in `src/mcp/server/discovery.rs` and all **88** registered tools in `WhatsAppMcpServer::list_registered_tools()`.
+2. Bilingual English/Spanish ranking quality across **78 labeled queries** (`evals/tool_selection_eval.json`), asserting **>= 85% Top-1 accuracy** and **>= 96% Top-3 recall**.
 3. Deterministic live `stdio` contract audit via `pactox` against [`mcp.lock.json`](../mcp.lock.json) and [`.pactox.toml`](../.pactox.toml), sustaining **Score `100/100 (Grade A)`** at **`~9,447` tokens/turn** (under the `max_total = 9500` gate) with `0` schema compatibility or tool-poisoning findings.
 
 ## 7. Reproducibility and Ongoing Telemetry

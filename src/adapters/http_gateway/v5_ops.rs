@@ -3,8 +3,9 @@
 use super::{HttpWhatsAppGateway, interactive_wait_timeout};
 use crate::domain::models::{
     ActionResult, CallLinkInfo, ChatLabelsSnapshot, CommunitySummary, GroupInviteOutcome,
-    NewsletterMessageSummary, OutboundSafetyStatus, RelinkStatus,
+    NewsletterMessageSummary, OutboundSafetyStatus, PresenceInfo, RelinkStatus,
 };
+use crate::domain::presence::PresenceWaitSecs;
 use crate::domain::updater::{UpdateApplyResult, UpdateStatus};
 use crate::error::AppResult;
 
@@ -196,6 +197,21 @@ impl HttpWhatsAppGateway {
                 "newsletter_jid": newsletter_jid,
                 "count": count,
                 "before_server_id": before_server_id,
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn impl_check_presence(
+        &self,
+        jid: &str,
+        wait_secs: PresenceWaitSecs,
+    ) -> AppResult<PresenceInfo> {
+        self.post_json(
+            "/api/presence",
+            &serde_json::json!({
+                "jid": jid,
+                "wait_seconds": wait_secs.as_secs(),
             }),
         )
         .await

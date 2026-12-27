@@ -24,3 +24,10 @@ On first run, this stdlib-only wrapper downloads the pinned release archive matc
 
 - `WHATSAPP_MCP_RS_BINARY_PATH`: use a local `whatsapp-mcp-rs` binary and skip downloading.
 - `WHATSAPP_MCP_RS_CACHE_DIR`: override the directory used to cache the verified binary.
+
+## Links
+
+- Repository: https://github.com/jrsimog/whatsapp-mcp-rs
+- Documentation: https://jrsimog.github.io/whatsapp-mcp-rs/
+- Support: https://ko-fi.com/jrsimog · https://paypal.me/jrsimog
+- License: MIT

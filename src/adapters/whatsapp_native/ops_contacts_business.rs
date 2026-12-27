@@ -1,268 +1,22 @@
-use chrono::Utc;
+//! Contacts, blocking, profile, newsletter, and business catalog operations for [`NativeWhatsAppAdapter`].
+
+use tracing::warn;
 use whatsapp_rust::features::{
-    CatalogOptions, CollectionOptions, PreviousDescription, ProfilePictureRequest,
-    ProfilePictureTarget,
+    CatalogOptions, CollectionOptions, ProfilePictureRequest, ProfilePictureTarget,
 };
 use whatsapp_rust::prelude::Jid;
 use whatsapp_rust::wacore::iq::contacts::{ProfilePictureLookup, ProfilePictureType};
-use whatsapp_rust::wacore::iq::groups::{
-    GroupCreateOptions, GroupDescription, GroupParticipantOptions, GroupSubject, ParticipantType,
-};
 
 use super::NativeWhatsAppAdapter;
-use super::events::ts_to_opt;
-use crate::domain::browser::open_browser_window;
 use crate::domain::jid::extract_phone;
 use crate::domain::models::{
-    ActionResult, BlockedContactInfo, BusinessPayload, GroupDetails, GroupMembershipRequestInfo,
-    GroupParticipantInfo, NewsletterSummary, NumberCheckResult, ProfilePictureInfo, RelinkStatus,
+    ActionResult, BlockedContactInfo, BusinessPayload, NewsletterSummary, NumberCheckResult,
+    ProfilePictureInfo,
 };
-use crate::domain::updater::{UpdateApplyResult, UpdateStatus};
 use crate::error::{AppError, AppResult};
-use crate::storage::sqlite::{UpsertChat, UpsertContact};
+use crate::storage::sqlite::UpsertContact;
 
 impl NativeWhatsAppAdapter {
-    pub(super) async fn impl_get_group_info(&self, group_jid: &str) -> AppResult<GroupDetails> {
-        let client = self.active_client()?;
-        let (norm, jid) = self.parse_jid(group_jid)?;
-        let meta = client
-            .groups()
-            .fetch_metadata(&jid)
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed fetching group metadata: {e}")))?;
-        let participants: Vec<GroupParticipantInfo> = meta
-            .participants
-            .into_iter()
-            .map(|p| GroupParticipantInfo {
-                jid: p.jid.to_string(),
-                phone_number: p.phone_number.map(|n| n.to_string()),
-                is_admin: matches!(
-                    p.participant_type,
-                    ParticipantType::Admin | ParticipantType::SuperAdmin
-                ),
-                is_super_admin: matches!(p.participant_type, ParticipantType::SuperAdmin),
-            })
-            .collect();
-        Ok(GroupDetails {
-            jid: norm,
-            subject: meta.subject.unwrap_or_default(),
-            description: meta.description,
-            participant_count: participants.len(),
-            participants,
-            is_locked: meta.is_locked,
-            is_announce: meta.is_announcement,
-            ephemeral_expiration: meta.ephemeral.and_then(|e| e.expiration).unwrap_or(0),
-        })
-    }
-
-    pub(super) async fn impl_create_group(
-        &self,
-        subject: &str,
-        participants: &[String],
-    ) -> AppResult<ActionResult> {
-        let client = self.active_client()?;
-        let mut opts_parts = Vec::with_capacity(participants.len());
-        for raw in participants {
-            let (_, jid) = self.parse_jid(raw)?;
-            opts_parts.push(GroupParticipantOptions::new(jid));
-        }
-        let options = GroupCreateOptions::builder()
-            .subject(subject.trim())
-            .participants(opts_parts)
-            .build();
-        let created = client
-            .groups()
-            .create_group(options)
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed creating group: {e}")))?;
-        let gid = created.metadata.id.to_string();
-        let _ = self.store.upsert_chat(UpsertChat {
-            jid: &gid,
-            name: Some(subject.trim()),
-            last_message_time: Some(Utc::now()),
-        });
-        Ok(ActionResult {
-            success: true,
-            message: format!("Created group '{}' ({gid})", subject.trim()),
-            id: Some(gid),
-        })
-    }
-
-    pub(super) async fn impl_update_group_subject(
-        &self,
-        group_jid: &str,
-        subject: &str,
-    ) -> AppResult<ActionResult> {
-        let client = self.active_client()?;
-        let (norm, jid) = self.parse_jid(group_jid)?;
-        let subj = GroupSubject::new(subject.trim())
-            .map_err(|e| AppError::Validation(format!("invalid group subject: {e}")))?;
-        client
-            .groups()
-            .set_subject(jid, subj)
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed updating group subject: {e}")))?;
-        let _ = self.store.upsert_chat(UpsertChat {
-            jid: &norm,
-            name: Some(subject.trim()),
-            last_message_time: None,
-        });
-        Ok(ActionResult {
-            success: true,
-            message: format!("Updated subject for group {norm}"),
-            id: Some(norm),
-        })
-    }
-
-    pub(super) async fn impl_update_group_description(
-        &self,
-        group_jid: &str,
-        description: Option<&str>,
-    ) -> AppResult<ActionResult> {
-        let client = self.active_client()?;
-        let (norm, jid) = self.parse_jid(group_jid)?;
-        let desc = match description.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(d) => Some(
-                GroupDescription::new(d)
-                    .map_err(|e| AppError::Validation(format!("invalid group description: {e}")))?,
-            ),
-            None => None,
-        };
-        client
-            .groups()
-            .set_description(jid, desc, PreviousDescription::Resolve)
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed updating group description: {e}")))?;
-        Ok(ActionResult {
-            success: true,
-            message: format!("Updated description for group {norm}"),
-            id: Some(norm),
-        })
-    }
-
-    pub(super) async fn impl_manage_group_participants(
-        &self,
-        group_jid: &str,
-        action: &str,
-        participants: &[String],
-    ) -> AppResult<ActionResult> {
-        if participants.is_empty() {
-            return Err(AppError::Validation(
-                "participants must not be empty".to_string(),
-            ));
-        }
-        let client = self.active_client()?;
-        let (norm, jid) = self.parse_jid(group_jid)?;
-        let mut parsed = Vec::with_capacity(participants.len());
-        for raw in participants {
-            parsed.push(self.parse_jid(raw)?.1);
-        }
-        match action.trim().to_ascii_lowercase().as_str() {
-            "add" => {
-                client
-                    .groups()
-                    .add_participants(jid, &parsed)
-                    .await
-                    .map_err(|e| AppError::Gateway(format!("failed adding participants: {e}")))?;
-            }
-            "remove" => {
-                client
-                    .groups()
-                    .remove_participants(jid, &parsed)
-                    .await
-                    .map_err(|e| AppError::Gateway(format!("failed removing participants: {e}")))?;
-            }
-            "promote" => {
-                client
-                    .groups()
-                    .promote_participants(jid, &parsed)
-                    .await
-                    .map_err(|e| {
-                        AppError::Gateway(format!("failed promoting participants: {e}"))
-                    })?;
-            }
-            "demote" => {
-                client
-                    .groups()
-                    .demote_participants(jid, &parsed)
-                    .await
-                    .map_err(|e| AppError::Gateway(format!("failed demoting participants: {e}")))?;
-            }
-            other => {
-                return Err(AppError::Validation(format!(
-                    "unsupported group participant action '{other}': expected add, remove, promote, or demote"
-                )));
-            }
-        }
-        Ok(ActionResult {
-            success: true,
-            message: format!(
-                "Executed '{action}' for {} participant(s) in {norm}",
-                parsed.len()
-            ),
-            id: Some(norm),
-        })
-    }
-
-    pub(super) async fn impl_get_group_invite_link(
-        &self,
-        group_jid: &str,
-        reset: bool,
-    ) -> AppResult<ActionResult> {
-        let client = self.active_client()?;
-        let (_, jid) = self.parse_jid(group_jid)?;
-        let link = client
-            .groups()
-            .get_invite_link(jid, reset)
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed getting invite link: {e}")))?;
-        Ok(ActionResult {
-            success: true,
-            message: link.clone(),
-            id: Some(link),
-        })
-    }
-
-    pub(super) async fn impl_get_group_membership_requests(
-        &self,
-        group_jid: &str,
-    ) -> AppResult<Vec<GroupMembershipRequestInfo>> {
-        let client = self.active_client()?;
-        let (_, jid) = self.parse_jid(group_jid)?;
-        let reqs = client
-            .groups()
-            .get_membership_requests(jid)
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed fetching membership requests: {e}")))?;
-        Ok(reqs
-            .into_iter()
-            .map(|r| GroupMembershipRequestInfo {
-                jid: r.jid.to_string(),
-                timestamp: r
-                    .request_time
-                    .and_then(|s| ts_to_opt(s as i64))
-                    .unwrap_or_else(Utc::now),
-            })
-            .collect())
-    }
-
-    pub(super) async fn impl_leave_group(&self, group_jid: &str) -> AppResult<ActionResult> {
-        let client = self.active_client()?;
-        let (norm, jid) = self.parse_jid(group_jid)?;
-        client
-            .groups()
-            .leave(jid)
-            .await
-            .map_err(|e| AppError::Gateway(format!("failed leaving group: {e}")))?;
-        Ok(ActionResult {
-            success: true,
-            message: format!("Left group {norm}"),
-            id: Some(norm),
-        })
-    }
-
-    // --- Block 3: Contacts, Blocking, Profile, Newsletters ---
-
     pub(super) async fn impl_save_contact(
         &self,
         jid: &str,
@@ -281,12 +35,14 @@ impl NativeWhatsAppAdapter {
             )
             .await
             .map_err(|e| AppError::Gateway(format!("failed saving contact: {e}")))?;
-        let _ = self.store.upsert_contact(UpsertContact {
+        if let Err(err) = self.store.upsert_contact(UpsertContact {
             jid: &norm,
             phone: &extract_phone(&norm),
             push_name: first_name,
             full_name,
-        });
+        }) {
+            warn!(jid = %norm, %err, "failed persisting saved contact");
+        }
         Ok(ActionResult {
             success: true,
             message: format!("Saved contact {norm}"),
@@ -406,11 +162,13 @@ impl NativeWhatsAppAdapter {
         }
         let client = self.active_client()?;
         if let Some(name) = push_name.map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = client
-                .profile()
-                .set_push_name(name)
-                .await
-                .map_err(|e| AppError::Gateway(format!("failed updating push name: {e}")))?;
+            drop(
+                client
+                    .profile()
+                    .set_push_name(name)
+                    .await
+                    .map_err(|e| AppError::Gateway(format!("failed updating push name: {e}")))?,
+            );
         }
         if let Some(status) = status_text {
             client
@@ -494,8 +252,6 @@ impl NativeWhatsAppAdapter {
             id: Some(norm),
         })
     }
-
-    // --- Block 3: Business ---
 
     pub(super) async fn impl_get_business_catalog(
         &self,
@@ -639,7 +395,6 @@ impl NativeWhatsAppAdapter {
             client.contacts().is_on_whatsapp(&jids).await.map_err(|e| {
                 AppError::Gateway(format!("failed checking numbers on WhatsApp: {e}"))
             })?;
-
         let mut discovered_lids: Vec<(String, String)> = Vec::new();
         let mut results = Vec::with_capacity(checked.len());
         for (idx, item) in checked.into_iter().enumerate() {
@@ -663,91 +418,11 @@ impl NativeWhatsAppAdapter {
                 is_business: item.is_business,
             });
         }
-        if !discovered_lids.is_empty() {
-            let _ = self.store.upsert_lid_mappings_batch(&discovered_lids);
+        if !discovered_lids.is_empty()
+            && let Err(err) = self.store.upsert_lid_mappings_batch(&discovered_lids)
+        {
+            warn!(%err, "failed persisting discovered LID mappings");
         }
         Ok(results)
-    }
-
-    pub(super) async fn impl_trigger_relink(
-        &self,
-        wait_seconds: u64,
-        open_browser: bool,
-    ) -> AppResult<RelinkStatus> {
-        let next = self.relink_tx.borrow().saturating_add(1);
-        let _ = self.relink_tx.send(next);
-
-        let wait_cap = wait_seconds.min(180);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_cap);
-        let mut opened = false;
-        let mut last_qr_url: Option<String> = None;
-
-        loop {
-            let snap = self.health.snapshot();
-            if snap.status == crate::domain::protocol::ConnectionStatus::Connected {
-                return Ok(RelinkStatus {
-                    status: "connected".to_string(),
-                    qr_url: None,
-                    connected_jid: snap.connected_jid,
-                    message: "WhatsApp session re-linked and connected.".to_string(),
-                });
-            }
-            if let Some(token) = self.pairing.current_token() {
-                let url = format!(
-                    "{}/qr?token={token}",
-                    self.config.local_browser_base_url().trim_end_matches('/')
-                );
-                if open_browser && !opened {
-                    let _ = open_browser_window(
-                        &url,
-                        380,
-                        520,
-                        self.config.browser,
-                        self.config.browser_bin.as_deref(),
-                    );
-                    opened = true;
-                }
-                last_qr_url = Some(url);
-                if wait_cap == 0 {
-                    break;
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-
-        let snap = self.health.snapshot();
-        Ok(RelinkStatus {
-            status: if snap.status == crate::domain::protocol::ConnectionStatus::Connected {
-                "connected".to_string()
-            } else {
-                "awaiting_qr".to_string()
-            },
-            qr_url: last_qr_url,
-            connected_jid: snap.connected_jid,
-            message: "In-process relink triggered (session.db* cleared; messages.db preserved). Scan the QR code to finish pairing.".to_string(),
-        })
-    }
-
-    pub(super) async fn impl_check_update(&self, background: bool) -> AppResult<UpdateStatus> {
-        if background {
-            Ok(self.updater.trigger_background_check())
-        } else {
-            self.updater.check_and_stage_now().await
-        }
-    }
-
-    pub(super) async fn impl_apply_update(
-        &self,
-        confirm_restart: bool,
-    ) -> AppResult<UpdateApplyResult> {
-        let tx = match self.shutdown_tx.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-        self.updater
-            .apply_staged(confirm_restart, None, tx.as_ref())
     }
 }

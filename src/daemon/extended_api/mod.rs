@@ -100,6 +100,7 @@ pub fn mount_extended_routes(router: Router<ApiState>) -> Router<ApiState> {
             "/api/newsletter/messages",
             post(v5_routes::handle_newsletter_messages),
         )
+        .route("/api/presence", post(v5_routes::handle_presence))
 }
 
 pub(super) fn check_write_global(state: &ApiState) -> Result<(), ApiError> {

@@ -8,7 +8,7 @@
 
 **Single-binary native Rust WhatsApp daemon and Model Context Protocol server.**
 
-Built for low memory overhead, millisecond full-text search, layered anti-ban and prompt-injection security, 87 bilingual MCP tools across 8 composable toolsets, and zero-collision developer networking.
+Built for low memory overhead, millisecond full-text search, layered anti-ban and prompt-injection security, 88 bilingual MCP tools across 8 composable toolsets, and zero-collision developer networking.
 
 [![WhatsApp MCP Native Rust](https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/docs/assets/badge.svg)](https://jrsimog.github.io/whatsapp-mcp-rs/)
 [![pactox](https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/docs/assets/pactox-badge.svg)](https://github.com/jrsimog/pactox)
@@ -18,10 +18,11 @@ Built for low memory overhead, millisecond full-text search, layered anti-ban an
 [![Coverage](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/coverage.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/coverage.yml)
 [![MCP Contract](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/mcp-contract.yml/badge.svg)](https://github.com/jrsimog/whatsapp-mcp-rs/actions/workflows/mcp-contract.yml)
 [![MCP](https://img.shields.io/badge/MCP-2025--11--25%20%7C%202026--07--28-8A2BE2?logo=modelcontextprotocol&logoColor=white)](https://modelcontextprotocol.io/)
-[![Release](https://img.shields.io/badge/version-0.5.0-blue)](https://github.com/jrsimog/whatsapp-mcp-rs/releases)
+[![Release](https://img.shields.io/badge/version-0.5.1-blue)](https://github.com/jrsimog/whatsapp-mcp-rs/releases)
 [![Rust](https://img.shields.io/badge/rust-1.95%2B-orange)](#prerequisites)
 [![Platform](https://img.shields.io/badge/validated%20on-Linux%20%7C%20macOS%20%7C%20Windows-success)](#platform-and-environment)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B.svg?logo=kofi&logoColor=white)](https://ko-fi.com/jrsimog)
 [![M8ven Verified](https://m8ven.ai/badge/mcp/jrsimog-whatsapp-mcp-rs-swmajw?v=d654532b992ea21807db568475e3c25a&variant=verified)](https://m8ven.ai/mcp/jrsimog-whatsapp-mcp-rs-swmajw?s=readme)
 
 [Website](https://jrsimog.github.io/whatsapp-mcp-rs/) | [Architecture](docs/ARCHITECTURE.md) | [Security Model](docs/SECURITY.md) | [Technical Reference](docs/REFERENCE.md) | [Benchmark Study](docs/BENCHMARK.md) | [Troubleshooting](docs/TROUBLESHOOTING.md) | [Changelog](CHANGELOG.md)
@@ -38,7 +39,7 @@ Connecting an AI assistant to personal messaging requires strict security bounda
 - **Fast Local Search & Conversation Intelligence:** Embedded SQLite WAL (split writer + **2 to 6** read-only WAL readers + `spawn_blocking` offload), `FTS5` with accent folding (`unicode61 remove_diacritics 2`), fuzzy multi-token contact matching, unanswered-chat triage (`list_unanswered_chats`), conversation analytics (`get_chat_analytics`), and clean Markdown/JSONL/TXT exports (`export_chat`).
 - **Unified Contact Identity:** Synchronizes **@lid to @s.whatsapp.net** mappings read-only from `session.db` so direct chats, group messages, quote isolation checks, and address-book names stay linked cleanly.
 - **Defense-in-Depth & Anti-Ban Security:** Dual-scope constant-time Bearer tokens (`--api-token` + `--read-only-api-token`), fail-closed non-loopback binds (`--allow-remote` + token `>= 16` chars), global `Host`/`Origin` DNS-rebinding middleware (`--allowed-hosts`), runtime outbound kill-switch (`--kill-switch`, `set_outbound_kill_switch`), per-minute & 24-hour send budgets (`--max-sends-per-minute`, `--max-sends-per-day`) with 3-strike 60s circuit breaker and CSPRNG human jitter (`--send-jitter-ms`), cross-chat reply-quote isolation, path-sandboxed & size-capped uploads (`--send-dirs`, `--max-media-mb`), automatic media TTL retention cleanup (`--media-retention-days`), optional two-step `--confirm-send` with resolved recipient display names, hardened two-layer random-nonce prompt-injection fencing (`--untrusted-fence compat|strict|off`) with ANSI/Unicode-smuggling/homoglyph/Base64/hidden-CSS/remote-image-beacon defanging and pure-Rust Office/PDF/EPUB/Publisher inspection, 100% invisible restricted/locked chats with zero-oracle PBKDF2 local unlock, and compile-time `unsafe_code = "forbid"` / `unwrap_used = "deny"` lints.
-- **87 Bilingual Tools & Full MCP `2026-07-28` Spec:** Exposes **52 default annotated tools** (`--toolsets default`), an **ultra-compact 14-tool `--toolsets lean`** profile with bilingual `discover_tools`, a **19-tool `--toolsets core`** read-only surface, and opt-in **`groups` (14)**, **`contacts` (10)**, **`business` (6)**, and **`automation` (4)** toolsets (**87 tools total**). Ships static **MCP Resources** (`whatsapp://health`, `whatsapp://chats/recent`, `whatsapp://chats/unread`, `whatsapp://outbox/scheduled`) with live **`resources/subscribe`** push notifications, parameterized **Resource Templates** (`whatsapp://chat/{jid}/messages`, `whatsapp://chat/{jid}/analytics`), **Argument Completions** (`completion/complete`), **5 MCP Prompts** (`unread_digest`, `chat_summary`, `draft_reply`, `awaiting_replies`, `group_briefing`), and multimodal inspection for images, stickers, PDFs, video keyframes, and inline audio (`<= 5 MB`).
+- **88 Bilingual Tools & Full MCP `2026-07-28` Spec:** Exposes **52 default annotated tools** (`--toolsets default`), an **ultra-compact 14-tool `--toolsets lean`** profile with bilingual `discover_tools`, a **19-tool `--toolsets core`** read-only surface, and opt-in **`groups` (14)**, **`contacts` (11)**, **`business` (6)**, and **`automation` (4)** toolsets (**88 tools total**). Ships static **MCP Resources** (`whatsapp://health`, `whatsapp://chats/recent`, `whatsapp://chats/unread`, `whatsapp://outbox/scheduled`) with live **`resources/subscribe`** push notifications, parameterized **Resource Templates** (`whatsapp://chat/{jid}/messages`, `whatsapp://chat/{jid}/analytics`), **Argument Completions** (`completion/complete`), **5 MCP Prompts** (`unread_digest`, `chat_summary`, `draft_reply`, `awaiting_replies`, `group_briefing`), and multimodal inspection for images, stickers, PDFs, video keyframes, and inline audio (`<= 5 MB`).
 - **Rich Protocol Coverage:** Persistent SQLite scheduled outbox (`schedule_message`), static/animated/audio `.webp` stickers (`send_sticker` with optional `audio_path`), uncompressed document sends (`as_document: true`), view-once images/videos/voice notes (`view_once: true`), pure-Rust VoIP call rejection (`reject_call`, `--auto-reject-calls`) and reusable call links (`create_call_link`), WhatsApp Business labels (`list_labels`, `manage_label`, `set_chat_labels`), WhatsApp Communities (`list_communities`, `manage_community`), Group governance (`update_group_settings`, `handle_group_membership_requests`, `join_group_by_invite`), and Channel post feeds (`get_newsletter_messages`).
 - **Signed Webhooks, Encrypted Vaults & Staged Auto-Updater:** Optional `--webhook-url` streams HMAC-SHA256 signed `message`, `connection`, and `call` events with replay-window verification (`verify_webhook_signature_with_tolerance`) and DNS-pinned SSRF protection; `vault export --encrypt` / `vault merge` creates atomic `0600` `.wmv` schema v2 backups encrypted at rest with PBKDF2-HMAC-SHA256 (600,000 rounds) + AES-256-GCM; `StagedUpdater` verifies SHA-256 digests in the background and swaps binaries atomically only on explicit user confirmation (`apply_update(confirm_restart: true)`).
 - **Continuous MCP Contract Governance (`pactox`):** Every pull request and push to `main` audits the live `stdio` server against [`mcp.lock.json`](mcp.lock.json) and [`.pactox.toml`](.pactox.toml) using [`pactox`](https://github.com/jrsimog/pactox) (**100/100 Grade A**, `~9,447` tokens/turn under the `9,500` budget ceiling), blocking breaking schema changes, multi-LLM JSON Schema rejections (Claude, Gemini, OpenAI, Cursor, VS Code), invisible Unicode/ANSI tool-poisoning bytes, and token bloat while publishing SARIF 2.1.0 results to GitHub Code Scanning.
@@ -88,10 +89,10 @@ curl -fsSL https://raw.githubusercontent.com/jrsimog/whatsapp-mcp-rs/main/instal
 ### Ubuntu / Debian `.deb` Package (`amd64` / `arm64`, includes `systemd --user` unit & completions)
 
 ```bash
-curl -fsSLO https://github.com/jrsimog/whatsapp-mcp-rs/releases/download/v0.5.0/whatsapp-mcp-rs_0.5.0_amd64.deb
-curl -fsSLO https://github.com/jrsimog/whatsapp-mcp-rs/releases/download/v0.5.0/whatsapp-mcp-rs_0.5.0_amd64.deb.sha256
-sha256sum -c whatsapp-mcp-rs_0.5.0_amd64.deb.sha256
-sudo apt install ./whatsapp-mcp-rs_0.5.0_amd64.deb
+curl -fsSLO https://github.com/jrsimog/whatsapp-mcp-rs/releases/download/v0.5.1/whatsapp-mcp-rs_0.5.1_amd64.deb
+curl -fsSLO https://github.com/jrsimog/whatsapp-mcp-rs/releases/download/v0.5.1/whatsapp-mcp-rs_0.5.1_amd64.deb.sha256
+sha256sum -c whatsapp-mcp-rs_0.5.1_amd64.deb.sha256
+sudo apt install ./whatsapp-mcp-rs_0.5.1_amd64.deb
 whatsapp-mcp qr
 whatsapp-mcp on
 ```
@@ -108,7 +109,7 @@ docker run -it --rm -v wa-data:/data -p 127.0.0.1:18785:18785 \
 
 ## Verified System Profile
 
-Measured live on **Linux `x86_64`** (14-thread laptop CPU, `rustc 1.96.0`) over the empirical baseline corpus of **55,789 messages**, **313 chats**, **2,280 contacts**, and **2,629 LID mappings**. Full kernel accounting methodology, Criterion microbenchmarks (`benches/core_benchmarks.rs`), [`pactox`](https://github.com/jrsimog/pactox) contract audit verification (**100/100 Grade A**), 76-case bilingual tool-selection evals, and reproducibility steps are documented in [docs/BENCHMARK.md](docs/BENCHMARK.md).
+Measured live on **Linux `x86_64`** (14-thread laptop CPU, `rustc 1.96.0`) over the empirical baseline corpus of **55,789 messages**, **313 chats**, **2,280 contacts**, and **2,629 LID mappings**. Full kernel accounting methodology, Criterion microbenchmarks (`benches/core_benchmarks.rs`), [`pactox`](https://github.com/jrsimog/pactox) contract audit verification (**100/100 Grade A**), 78-case bilingual tool-selection evals, and reproducibility steps are documented in [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 | Indicator | Measured Baseline Value |
 | :--- | :--- |
@@ -128,12 +129,12 @@ Measured live on **Linux `x86_64`** (14-thread laptop CPU, `rustc 1.96.0`) over 
 ```mermaid
 flowchart LR
     Clients["MCP Hosts (stdio or Streamable HTTP /mcp)"] -->|"Dual-Scope Bearer + Host/Origin + Nonce Fence"| Security["SecurityPolicy + OutboundSafetyController"]
-    Security --> McpServer["rmcp Server (87 Tools + Templates + Completions)"]
+    Security --> McpServer["rmcp Server (88 Tools + Templates + Completions)"]
     McpServer -->|"2-6 WAL Readers / Dedicated Writer"| Sqlite["SQLite WAL + FTS5 + Scheduled Outbox"]
     McpServer -->|"Mutating Actions"| Api["Axum Control Plane (127.0.0.1:18785 + Fallback)"]
     Scheduler["Outbox Scheduler Worker"] -->|"Kill-Switch + Budget + Jitter"| Api
     Api -->|"One-Time Token + Single WS + Relink"| Qr["Browser UI (/qr, /unlock)"]
-    Api -->|"WhatsAppGateway Port (74 ops)"| Native["Native Protocol Supervisor (whatsapp-rust 0.9)"]
+    Api -->|"WhatsAppGateway Port (75 ops)"| Native["Native Protocol Supervisor (whatsapp-rust 0.9)"]
     Native -->|"Read-Only LID Sync"| Session["session.db"]
     Native -->|"SSRF + DNS-Pinned HMAC"| Webhooks["WebhookDispatcher"]
     Native -->|"Background SHA-256 Stage"| Updater["StagedUpdater"]
@@ -158,7 +159,8 @@ Deep architectural explanations, supervision state machines, `EXPLAIN QUERY PLAN
   whatsapp-mcp-rs daemon --store-dir ~/.config/whatsapp-mcp-rs/store
   ```
   Opens a single-socket responsive `180x180 px` SVG QR popup that displays a green `OK` badge and auto-closes once linked (if expired, click **Relink Session** to trigger an in-process reset and fresh QR code). Choose a browser with `--browser chrome|chromium|brave|edge|firefox|safari|system` or `--browser-bin <PATH>`, and inspect installed browsers with `whatsapp-mcp-rs browsers`.
-- **Terminal Compact QR (headless/SSH):** pass `--qr-mode terminal`.
+- **Terminal Compact QR (headless/SSH):** pass `--qr-mode terminal` (or `--qr-mode auto`, which picks `web` when a GUI session is detected and `none` in headless environments; the Debian `systemd --user` unit uses `--qr-mode auto`).
+- **Safe Logged-Out Relink:** pass `--auto-relink-on-logout` (`WA_AUTO_RELINK_ON_LOGOUT`) or `--no-auto-relink` (`WA_NO_AUTO_RELINK`) to control 1-shot anti-ban auto-relink on `LoggedOut` while preserving `messages.db` and `scheduled_messages`.
 - **8-Character Phone Pairing Code (no camera):** pass `--pair-phone 15550001111`.
 - **Restricted/Locked Chats (optional):** configure a local PBKDF2 verifier with `whatsapp-mcp-rs set-lock-code` (or sync WhatsApp Chat Lock settings automatically via `HistorySync`), and unlock temporarily via browser (`unlock_locked_chats`) or terminal (`whatsapp-mcp-rs unlock` / `lock`). Locked chats stay 100% invisible across every MCP tool, completion, and resource until unlocked.
 
@@ -224,7 +226,7 @@ Or configure `.vscode/mcp.json` manually:
 
 ## Toolsets and Security Profiles
 
-Every registered tool carries official MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). Startup presets scope the active schema surface: **`--toolsets default`** enables **52** tools (`53` with `--confirm-send`), **`--toolsets lean`** shrinks to **14** daily tools with `discover_tools` included, **`--toolsets core`** exposes **19** read-only/local tools, and **`--toolsets all`** exposes **86** (`87` with `--confirm-send`) tools across all 8 toolsets:
+Every registered tool carries official MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). Startup presets scope the active schema surface: **`--toolsets default`** enables **52** tools (`53` with `--confirm-send`), **`--toolsets lean`** shrinks to **14** daily tools with `discover_tools` included, **`--toolsets core`** exposes **19** read-only/local tools, and **`--toolsets all`** exposes **87** (`88` with `--confirm-send`) tools across all 8 toolsets:
 
 | Toolset | Tools Included | Default Role |
 | :--- | :--- | :--- |
@@ -233,7 +235,7 @@ Every registered tool carries official MCP `ToolAnnotations` (`readOnlyHint`, `d
 | **`media`** (6 tools, default) | `send_file`, `send_audio_message`, `send_sticker`, `download_media`, `post_status`, `revoke_status` | Sandboxed uploads (`as_document`, `view_once`), voice notes, static/animated/audio `.webp` stickers, multimodal downloads, and statuses |
 | **`admin`** (18 tools, default) | `edit_message`, `delete_message`, `forward_message`, `fetch_history`, `export_chat`, `reject_call`, `archive_chat`, `pin_chat`, `mute_chat`, `lock_chat`, `star_message`, `mark_chat_as_read`, `delete_message_for_me`, `clear_chat`, `delete_chat`, `relink_session`, `check_update`, `apply_update` | Edits/revokes, history backfill, clean chat exports, VoIP call rejection, chat organization, hot relink, and staged updates |
 | **`groups`** (14 tools, opt-in) | `get_group_info`, `create_group`, `update_group_subject`, `update_group_description`, `manage_group_participants`, `get_group_invite_link`, `get_group_membership_requests`, `handle_group_membership_requests`, `update_group_settings`, `join_group_by_invite`, `leave_group`, `create_call_link`, `list_communities`, `manage_community` | Group lifecycle, governance settings, join-request approval, invite preview/join, VoIP call links, and WhatsApp Communities |
-| **`contacts`** (10 tools, opt-in) | `save_contact`, `remove_contact`, `check_numbers`, `list_blocked_contacts`, `set_contact_blocked`, `get_profile_picture`, `update_profile`, `list_newsletters`, `manage_newsletter`, `get_newsletter_messages` | Address book, number checks, blocklist, profile pictures/status, and WhatsApp Channels + post feeds |
+| **`contacts`** (11 tools, opt-in) | `save_contact`, `remove_contact`, `check_numbers`, `check_presence`, `list_blocked_contacts`, `set_contact_blocked`, `get_profile_picture`, `update_profile`, `list_newsletters`, `manage_newsletter`, `get_newsletter_messages` | Address book, number checks, on-demand presence/last seen, blocklist, profile pictures/status, and WhatsApp Channels + post feeds |
 | **`business`** (6 tools, opt-in) | `get_business_catalog`, `get_business_collections`, `get_business_order`, `list_labels`, `manage_label`, `set_chat_labels` | WhatsApp Business catalog, collections, orders, and chat label taxonomy/tagging |
 | **`automation`** (4 tools, opt-in) | `schedule_message`, `list_scheduled_messages`, `cancel_scheduled_message`, `set_outbound_kill_switch` | Durable SQLite scheduled outbox and runtime outbound emergency kill-switch |
 
@@ -285,11 +287,17 @@ Follows the Diataxis documentation structure:
 | :--- | :--- | :--- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Explanation | Modular hexagonal slices, supervision & relink state machine, split WAL reader pool + scheduled outbox worker, read-only LID sync, webhooks, staged updater, query plans, and `ADR-001` to `ADR-014` |
 | [docs/SECURITY.md](docs/SECURITY.md) | How-To / Security | Trust boundaries, threat matrix (`T1` to `T14`), dual-scope tokens, anti-ban kill-switch/circuit-breaker/jitter, cross-chat quote isolation, schema v2 AES-256-GCM vaults, and hardened profiles |
-| [docs/REFERENCE.md](docs/REFERENCE.md) | Reference | All 87 MCP tools across 8 toolsets + `lean` preset, MCP `2026-07-28` resources/templates/completions/prompts, 11 CLI subcommands, configuration precedence, env vars, HTTP endpoints, and webhooks |
-| [docs/BENCHMARK.md](docs/BENCHMARK.md) | Empirical Study | Kernel memory methodology (`Private_Dirty` vs `PSS` vs `RSS`), 55.7k-message corpus metrics, Criterion hot-path benchmarks, `pactox` MCP contract budget audit, 76-case bilingual tool-selection evals, stress suite, and reproducibility commands |
+| [docs/REFERENCE.md](docs/REFERENCE.md) | Reference | All 88 MCP tools across 8 toolsets + `lean` preset, MCP `2026-07-28` resources/templates/completions/prompts, 12 CLI subcommands, configuration precedence, env vars, HTTP endpoints, and webhooks |
+| [docs/BENCHMARK.md](docs/BENCHMARK.md) | Empirical Study | Kernel memory methodology (`Private_Dirty` vs `PSS` vs `RSS`), 55.7k-message corpus metrics, Criterion hot-path benchmarks, `pactox` MCP contract budget audit, 78-case bilingual tool-selection evals, stress suite, and reproducibility commands |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | How-To / Runbook | Practical fixes for Signal "Waiting for this message" relinks, PDF/audio/video dependencies, remote bind rules, Host/Origin 403 errors, locked chats, kill-switch/circuit-breaker resets, encrypted vaults, and webhooks |
 | [SECURITY.md](SECURITY.md) | Policy | Coordinated vulnerability disclosure policy, supported versions, and cryptographic verification guarantees |
-| [CHANGELOG.md](CHANGELOG.md) | Release Notes | `v0.5.0`, `v0.4.0`, and `v0.3.0` release history |
+| [CHANGELOG.md](CHANGELOG.md) | Release Notes | `v0.5.1`, `v0.5.0`, `v0.4.0`, and `v0.3.0` release history |
+
+---
+
+## Support
+
+If `whatsapp-mcp-rs` saves you time or powers your daily AI workflows, you can support ongoing development on [Ko-fi](https://ko-fi.com/jrsimog) or via [PayPal](https://paypal.me/jrsimog).
 
 ---
 

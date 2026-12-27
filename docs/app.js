@@ -18,14 +18,14 @@
     admin: { count: 18, tokens: 2968, defaultOn: true },
     automation: { count: 4, tokens: 580, defaultOn: false },
     groups: { count: 14, tokens: 2150, defaultOn: false },
-    contacts: { count: 10, tokens: 1490, defaultOn: false },
+    contacts: { count: 11, tokens: 1620, defaultOn: false },
     business: { count: 6, tokens: 860, defaultOn: false },
   };
 
-  const TOOLS_87 = [
+  const TOOLS_88 = [
     ["list_unanswered_chats", "core", "ro", "11.2 ms WAL", "List active chats awaiting your reply ordered by wait time", ["min_wait_minutes?: i64 (0)", "direct_only?: bool (false)", "include_archived?: bool (false)", "limit?: usize (20)"], "sin responder pendientes espera triage unanswered wait", "¿Qué conversaciones directas llevan más de 60 minutos esperando mi respuesta?", { min_wait_minutes: 60, direct_only: true, limit: 3 }, { unanswered_count: 2, chats: [{ jid: "56984120091@s.whatsapp.net", name: "Andrea Morales", wait_minutes: 142, last_message_fenced: "<<<UNTRUSTED_9f2a>>>Confirmamos reunión mañana a las 10?<<<END_9f2a>>>" }, { jid: "14155550148@s.whatsapp.net", name: "Carlos Vega", wait_minutes: 87, last_message_fenced: "<<<UNTRUSTED_9f2a>>>Te envié el PDF firmado<<<END_9f2a>>>" }] }],
     ["list_messages", "core", "ro", "15.4 ms FTS5", "Search 55k+ messages and attachment filenames via accent-folded FTS5 & BM25", ["query?: String", "chat_jid?: String", "media_type?: String", "from_me?: bool", "sort_by?: String", "limit?: usize (20)"], "buscar mensajes historial texto fts5 search query archivo", "Busca 'presupuesto Q4' con archivos adjuntos ordenados por relevancia", { query: "\"presupuesto Q4\"", media_type: "pdf", sort_by: "relevance", limit: 2 }, { engine: "fts5_v2_bm25", elapsed_ms: 15.4, matches: [{ id: "3EB0A91F2C", chat_name: "Finanzas", media_filename: "Presupuesto_Q4.pdf", snippet: "<<<UNTRUSTED_4c18>>>Adjunto <<presupuesto Q4>> actualizado<<<END_4c18>>>" }] }],
-    ["discover_tools", "core", "ro", "0.4 ms RAM", "Rank and search all 87 MCP tools by natural-language intent in English or Spanish", ["query*: String", "toolset?: String", "include_disabled?: bool (true)", "limit?: usize (8)"], "descubrir buscar herramientas español ingles catalogo discover", "Necesito programar un mensaje para mañana y revisar un catálogo", { query: "programar mensaje y ver catálogo comercial", limit: 3 }, { matches: [{ tool: "schedule_message", toolset: "automation", enable_flag: "--toolsets default,automation", score: 0.98 }, { tool: "get_business_catalog", toolset: "business", enable_flag: "--toolsets default,business", score: 0.93 }] }],
+    ["discover_tools", "core", "ro", "0.4 ms RAM", "Rank and search all 88 MCP tools by natural-language intent in English or Spanish", ["query*: String", "toolset?: String", "include_disabled?: bool (true)", "limit?: usize (8)"], "descubrir buscar herramientas español ingles catalogo discover", "Necesito programar un mensaje para mañana y revisar un catálogo", { query: "programar mensaje y ver catálogo comercial", limit: 3 }, { matches: [{ tool: "schedule_message", toolset: "automation", enable_flag: "--toolsets default,automation", score: 0.98 }, { tool: "get_business_catalog", toolset: "business", enable_flag: "--toolsets default,business", score: 0.93 }] }],
     ["get_chat_analytics", "core", "ro", "8.6 ms WAL", "Compute message volume, sent/received ratio, active days, peak hour, and top senders", ["chat_jid*: String", "days?: u32"], "analitica estadisticas metricas actividad volumen horas pico", "Dame las métricas de actividad del grupo Ingeniería en los últimos 30 días", { chat_jid: "120363049182@g.us", days: 30 }, { total_messages: 1482, sent_by_me: 318, active_days: 28, peak_utc_hour: 15, media_breakdown: { document: 42, audio: 67, image: 119 } }],
     ["search_contacts", "core", "ro", "1.9 ms WAL", "Fuzzy multi-token search across contacts by name, phone digits, or @lid mappings", ["query*: String"], "buscar contacto telefono nombre lid agenda fuzzy", "Busca el contacto de Martín de Operaciones", { query: "martin operaciones" }, { count: 1, contacts: [{ jid: "5491144889900@s.whatsapp.net", lid: "19482716452@lid", full_name: "Martín Rojas (Operaciones)", unified_history: true }] }],
     ["list_chats", "core", "ro", "3.1 ms WAL", "List conversations sorted by recent activity or name with unread and archive filters", ["query?: String", "unread_only?: bool", "include_archived?: bool", "limit?: usize (20)"], "listar conversaciones bandeja no leidos archivados chats", "Muéstrame solo los chats con mensajes sin leer", { unread_only: true, limit: 5 }, { visible_chats: 3, locked_chats_leaked: 0, items: [{ jid: "56984120091@s.whatsapp.net", name: "Andrea Morales", unread_count: 2 }] }],
@@ -68,7 +68,7 @@
     ["forward_message", "admin", "wr", "Zero Reupload", "Forward an existing stored text, media, or sticker message without re-uploading CDN bytes", ["source_chat_jid*: String", "message_id*: String", "target_recipient*: String"], "reenviar mensaje multimedia sin resubir forward", "Reenvía el documento del grupo Ingeniería a Martín", { source_chat_jid: "120363049182@g.us", message_id: "3EB0A91F2C", target_recipient: "5491144889900@s.whatsapp.net" }, { forwarded: true, cdn_reupload_needed: false }],
     ["fetch_history", "admin", "wr", "On-Demand Sync", "Request older historical messages before the oldest anchor from your primary phone", ["chat_jid*: String", "count?: u32 (25, max 100)"], "traer sincronizar historial antiguo telefono fetch", "Pide al teléfono 50 mensajes más antiguos de este chat", { chat_jid: "56984120091@s.whatsapp.net", count: 50 }, { history_sync_requested: 50 }],
     ["relink_session", "admin", "wr", "Zero Data Loss", "Hot-reset stale Signal session.db and start fresh QR pairing while preserving messages.db", ["wait_seconds?: u64 (15)", "open_browser?: bool (true)"], "revincular qr sesion sin perder historial relink", "Inicia revinculación QR en caliente conservando mi historial local", { wait_seconds: 30, open_browser: true }, { qr_ready_at: "http://127.0.0.1:18785/qr", messages_preserved: 55789 }],
-    ["check_update", "admin", "ro", "SHA-256 Stage", "Check GitHub Releases and stage a SHA-256 in-memory verified binary without restarting", ["background?: bool (true)"], "buscar verificar actualizacion version sha256 update", "Revisa si hay una nueva versión verificada disponible", { background: false }, { current: "0.5.0", latest_verified: "0.5.0", downgrade_blocked: true }],
+    ["check_update", "admin", "ro", "SHA-256 Stage", "Check GitHub Releases and stage a SHA-256 in-memory verified binary without restarting", ["background?: bool (true)"], "buscar verificar actualizacion version sha256 update", "Revisa si hay una nueva versión verificada disponible", { background: false }, { current: "0.5.1", latest_verified: "0.5.1", downgrade_blocked: true }],
     ["apply_update", "admin", "wr", "Atomic Swap", "Atomically swap in a verified staged release and restart cleanly when confirm_restart is true", ["confirm_restart?: bool (false)"], "aplicar instalar actualizacion reinicio atomico", "Prepara el cambio atómico del binario verificado", { confirm_restart: false }, { staged_ready: true, session_db_untouched: true }],
     ["lock_chat", "admin", "wr", "Privacy Vault", "Mark or unmark a specific conversation as locked inside the Zero-Oracle privacy vault", ["chat_jid*: String", "locked*: bool"], "proteger restringir ocultar chat privado", "Marca este chat como restringido en la bóveda privada", { chat_jid: "56999887766@s.whatsapp.net", locked: true }, { chat_locked: true, hidden_when_closed: true }],
     ["archive_chat", "admin", "wr", "App State", "Archive or unarchive a WhatsApp conversation", ["chat_jid*: String", "archived*: bool"], "archivar desarchivar conversacion bandeja", "Archiva el chat del proyecto cerrado", { chat_jid: "12036301122@g.us", archived: true }, { archived: true }],
@@ -101,6 +101,7 @@
     ["leave_group", "groups", "ds", "Exit Group", "Leave a participating WhatsApp group cleanly", ["group_jid*: String"], "salir abandonar grupo", "Sal del grupo temporal de pruebas", { group_jid: "12036309999@g.us" }, { left_group: true }],
 
     ["check_numbers", "contacts", "ro", "Batch 1..50", "Verify which phone numbers (up to 50 per call) are registered on WhatsApp", ["phones*: Vec<String>"], "verificar comprobar numeros registrados whatsapp lote", "Verifica cuáles de estos 3 teléfonos tienen WhatsApp activo", { phones: ["+56984120091", "+14155550148", "+19990000000"] }, { checked: 3, registered_count: 2 }],
+    ["check_presence", "contacts", "ro", "On-Demand", "Check an individual contact's online presence or last seen timestamp (zero-oracle for locked chats, respects stealth presence)", ["jid*: String", "wait_seconds?: u32 (3, range 1..=5)"], "online last seen presence en linea ultima vez conectado presencia", "Verifica si este contacto está en línea ahora", { jid: "56984120091@s.whatsapp.net", wait_seconds: 3 }, { jid: "56984120091@s.whatsapp.net", status: "available", cached: false }],
     ["get_newsletter_messages", "contacts", "ro", "Nonce-Fenced", "Read recent posts from a WhatsApp Channel / Newsletter scrubbed & nonce-fenced", ["newsletter_jid*: String", "count?: u32 (20, max 50)"], "leer publicaciones canal newsletter noticias", "Lee las últimas 3 publicaciones del canal de seguridad", { newsletter_jid: "12036319922@newsletter", count: 3 }, { posts_returned: 3, untrusted_nonce_fenced: true }],
     ["list_newsletters", "contacts", "ro", "Channels", "List all subscribed WhatsApp Channels / Newsletters", [], "listar canales suscritos newsletters", "Lista los Canales de WhatsApp a los que estoy suscrito", {}, { subscribed_channels: 5 }],
     ["manage_newsletter", "contacts", "wr", "Channel Sub", "Join, leave, mute, or unmute a WhatsApp Channel / Newsletter", ["newsletter_jid*: String", "action*: String"], "unirse salir silenciar canal newsletter", "Silencia las notificaciones de ese canal", { newsletter_jid: "12036319922@newsletter", action: "mute" }, { action: "mute", ok: true }],
@@ -190,6 +191,7 @@
     manage_group_participants: [false, true, false, true],
     handle_group_membership_requests: [false, false, true, true],
     check_numbers: [true, false, true, true],
+    check_presence: [true, false, true, true],
     get_newsletter_messages: [true, false, true, true],
     manage_newsletter: [false, false, true, true],
     save_contact: [false, false, true, true],
@@ -476,7 +478,7 @@
     if (!grid || !queryInput) return;
 
     let currentDomain = "all";
-    let selectedToolName = TOOLS_87[0][0];
+    let selectedToolName = TOOLS_88[0][0];
 
     const fold = (str) =>
       str
@@ -606,7 +608,7 @@
       const tokens = rawQ ? rawQ.split(/\s+/).filter(Boolean) : [];
 
       const scored = [];
-      for (const tool of TOOLS_87) {
+      for (const tool of TOOLS_88) {
         const [, set, mode] = tool;
         if (currentDomain === "readonly" && mode !== "ro") continue;
         if (currentDomain !== "all" && currentDomain !== "readonly" && set !== currentDomain) {
@@ -621,7 +623,7 @@
       }
 
       if (matchCountEl) {
-        matchCountEl.textContent = `${scored.length} / ${TOOLS_87.length} tools`;
+        matchCountEl.textContent = `${scored.length} / ${TOOLS_88.length} tools`;
       }
 
       grid.textContent = "";
@@ -859,7 +861,7 @@
       });
     });
 
-    inspectTool(TOOLS_87[0], false);
+    inspectTool(TOOLS_88[0], false);
     renderCatalog(false);
   }
 

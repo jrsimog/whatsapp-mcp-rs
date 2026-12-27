@@ -6,10 +6,13 @@ use std::sync::atomic::Ordering;
 
 use tracing::{info, warn};
 use whatsapp_rust::prelude::Client;
-use whatsapp_rust::wacore::types::events as wa_events;
+use whatsapp_rust::wacore::types::events::{self as wa_events, ConnectFailureReason};
 
 use super::ProtocolEventContext;
-use crate::config::QrMode;
+use crate::adapters::whatsapp_native::{
+    NEXT_QR_OPEN_DEFAULT, NEXT_QR_OPEN_FORCE, NEXT_QR_OPEN_SUPPRESS,
+};
+use crate::config::EffectiveQrMode;
 use crate::domain::browser::open_browser_window;
 use crate::domain::qr::{
     CLEAR_TERMINAL_AND_SCROLLBACK, format_connected_banner, render_compact_qr,
@@ -109,37 +112,60 @@ pub(super) fn handle_pair_success(pair: &wa_events::PairSuccess, ctx: &ProtocolE
     }
 }
 
-pub(super) fn handle_pairing_qr_code(qr: &wa_events::PairingQrCode, ctx: &ProtocolEventContext) {
+pub(in crate::adapters::whatsapp_native) fn handle_pairing_qr_code(
+    qr: &wa_events::PairingQrCode,
+    ctx: &ProtocolEventContext,
+) {
+    if ctx.relink_pending.load(Ordering::Acquire) {
+        info!("ignoring stale pairing QR while session relink is pending");
+        return;
+    }
     ctx.health.mark_awaiting_qr();
     ctx.qr_visible.store(true, Ordering::SeqCst);
     let timeout_secs = qr.timeout.as_secs();
-    match ctx.qr_mode {
-        QrMode::Web => present_web_qr(&qr.code, timeout_secs, ctx),
-        QrMode::Terminal => present_terminal_qr(&qr.code, timeout_secs),
-        QrMode::None => info!(timeout_secs, "pairing QR received (--qr-mode none)"),
+    let effective = ctx.qr_mode.resolve();
+    let published = match ctx.pairing.publish_qr(&qr.code, timeout_secs) {
+        Ok(pair) => Some(pair),
+        Err(err) => {
+            warn!("failed preparing SVG pairing QR: {err}");
+            None
+        }
+    };
+    if let Some((token, is_first)) = published
+        && is_first
+    {
+        let override_mode = ctx
+            .next_qr_open_browser
+            .swap(NEXT_QR_OPEN_DEFAULT, Ordering::AcqRel);
+        let should_open = match override_mode {
+            NEXT_QR_OPEN_FORCE => true,
+            NEXT_QR_OPEN_SUPPRESS => false,
+            _ => effective == EffectiveQrMode::Web,
+        };
+        if should_open {
+            open_web_qr_window(&token, ctx);
+        }
+    }
+    match effective {
+        EffectiveQrMode::Web => {}
+        EffectiveQrMode::Terminal => present_terminal_qr(&qr.code, timeout_secs),
+        EffectiveQrMode::None => info!(timeout_secs, "pairing QR received (--qr-mode none)"),
     }
 }
 
-fn present_web_qr(code: &str, timeout_secs: u64, ctx: &ProtocolEventContext) {
-    match ctx.pairing.publish_qr(code, timeout_secs) {
-        Ok((token, is_first)) => {
-            let url = format!(
-                "{}/qr?token={token}",
-                ctx.browser_base_url.trim_end_matches('/')
-            );
-            if is_first {
-                eprintln!(
-                    "Abre esta ventana de vinculación (enlace de un solo uso y socket exclusivo):\n  {url}"
-                );
-                match open_browser_window(&url, 380, 520, ctx.browser, ctx.browser_bin.as_deref()) {
-                    Ok(launched) => info!(browser = %launched, "opened pairing QR window"),
-                    Err(err) => warn!(
-                        "no se pudo abrir navegador automáticamente ({err}); abre la URL manualmente"
-                    ),
-                }
-            }
+fn open_web_qr_window(token: &str, ctx: &ProtocolEventContext) {
+    let url = format!(
+        "{}/qr?token={token}",
+        ctx.browser_base_url.trim_end_matches('/')
+    );
+    eprintln!(
+        "Abre esta ventana de vinculación (enlace de un solo uso y socket exclusivo):\n  {url}"
+    );
+    match open_browser_window(&url, 380, 520, ctx.browser, ctx.browser_bin.as_deref()) {
+        Ok(launched) => info!(browser = %launched, "opened pairing QR window"),
+        Err(err) => {
+            warn!("no se pudo abrir navegador automáticamente ({err}); abre la URL manualmente")
         }
-        Err(err) => warn!("failed preparing SVG pairing QR: {err}"),
     }
 }
 
@@ -166,7 +192,7 @@ fn present_terminal_qr(code: &str, timeout_secs: u64) {
 pub(super) fn handle_pairing_qr_exhausted(ctx: &ProtocolEventContext) {
     ctx.pairing.mark_expired();
     if ctx.qr_visible.swap(false, Ordering::SeqCst) {
-        if ctx.qr_mode == QrMode::Terminal && std::io::stderr().is_terminal() {
+        if ctx.qr_mode.resolve() == EffectiveQrMode::Terminal && std::io::stderr().is_terminal() {
             eprint!("{CLEAR_TERMINAL_AND_SCROLLBACK}");
         }
         eprintln!("[INFO] Tiempo de QR agotado. Esperando reconexión o nuevo código...");
@@ -199,8 +225,25 @@ pub(super) fn handle_client_outdated(ctx: &ProtocolEventContext) {
 pub(super) fn handle_logged_out(lo: &wa_events::LoggedOut, ctx: &ProtocolEventContext) {
     clear_active_calls(ctx);
     let detail = format!("reason={:?}, on_connect={}", lo.reason, lo.on_connect);
-    ctx.health.mark_logged_out(detail.clone());
-    emit_connection_webhook(ctx.webhooks.as_ref(), "logged_out", &detail);
+    match lo.reason {
+        ConnectFailureReason::TempBanned => {
+            ctx.health.mark_temporary_ban(detail.clone());
+            emit_connection_webhook(ctx.webhooks.as_ref(), "temporary_ban", &detail);
+        }
+        ConnectFailureReason::ClientOutdated => {
+            ctx.health.mark_client_outdated(detail.clone());
+            emit_connection_webhook(ctx.webhooks.as_ref(), "client_outdated", &detail);
+        }
+        ConnectFailureReason::AccountLocked => {
+            ctx.health.mark_account_locked(detail.clone());
+            emit_connection_webhook(ctx.webhooks.as_ref(), "logged_out", &detail);
+        }
+        _ => {
+            ctx.presence.clear();
+            ctx.health.mark_logged_out(detail.clone());
+            emit_connection_webhook(ctx.webhooks.as_ref(), "logged_out", &detail);
+        }
+    }
 }
 
 pub(super) fn handle_temporary_ban(ban: &wa_events::TemporaryBan, ctx: &ProtocolEventContext) {
@@ -219,14 +262,33 @@ pub(super) fn handle_stream_replaced(ctx: &ProtocolEventContext) {
 
 pub(super) fn handle_connect_failure(cf: &wa_events::ConnectFailure, ctx: &ProtocolEventContext) {
     let detail = format!("{:?}", cf.reason);
-    if cf.reason.is_logged_out() {
-        clear_active_calls(ctx);
-        ctx.health.mark_logged_out(detail.clone());
-        emit_connection_webhook(ctx.webhooks.as_ref(), "logged_out", &detail);
-    } else {
-        ctx.health
-            .mark_reconnecting(format!("connect failure: {detail}"));
-        emit_connection_webhook(ctx.webhooks.as_ref(), "connect_failure", &detail);
+    match cf.reason {
+        ConnectFailureReason::LoggedOut | ConnectFailureReason::UnknownLogout => {
+            clear_active_calls(ctx);
+            ctx.presence.clear();
+            ctx.health.mark_logged_out(detail.clone());
+            emit_connection_webhook(ctx.webhooks.as_ref(), "logged_out", &detail);
+        }
+        ConnectFailureReason::AccountLocked => {
+            clear_active_calls(ctx);
+            ctx.health.mark_account_locked(detail.clone());
+            emit_connection_webhook(ctx.webhooks.as_ref(), "logged_out", &detail);
+        }
+        ConnectFailureReason::TempBanned => {
+            clear_active_calls(ctx);
+            ctx.health.mark_temporary_ban(detail.clone());
+            emit_connection_webhook(ctx.webhooks.as_ref(), "temporary_ban", &detail);
+        }
+        ConnectFailureReason::ClientOutdated => {
+            clear_active_calls(ctx);
+            ctx.health.mark_client_outdated(detail.clone());
+            emit_connection_webhook(ctx.webhooks.as_ref(), "client_outdated", &detail);
+        }
+        _ => {
+            ctx.health
+                .mark_reconnecting(format!("connect failure: {detail}"));
+            emit_connection_webhook(ctx.webhooks.as_ref(), "connect_failure", &detail);
+        }
     }
 }
 

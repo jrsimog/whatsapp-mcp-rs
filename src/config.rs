@@ -1,30 +1,113 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use crate::domain::browser::BrowserChoice;
 use crate::error::{AppError, AppResult};
+
+/// Concrete QR presentation mode after resolving [`QrMode::Auto`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveQrMode {
+    Web,
+    Terminal,
+    None,
+}
 
 /// How QR pairing codes are presented to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QrMode {
     #[default]
     Web,
+    Auto,
     Terminal,
     None,
 }
 
 impl QrMode {
     pub fn parse(raw: &str) -> AppResult<Self> {
+        raw.parse()
+    }
+
+    pub fn resolve_with_gui(self, has_gui: bool) -> EffectiveQrMode {
+        match self {
+            Self::Auto if has_gui => EffectiveQrMode::Web,
+            Self::Auto => EffectiveQrMode::None,
+            Self::Web => EffectiveQrMode::Web,
+            Self::Terminal => EffectiveQrMode::Terminal,
+            Self::None => EffectiveQrMode::None,
+        }
+    }
+
+    pub fn resolve(self) -> EffectiveQrMode {
+        match self {
+            Self::Auto => self.resolve_with_gui(has_graphical_session()),
+            Self::Web => EffectiveQrMode::Web,
+            Self::Terminal => EffectiveQrMode::Terminal,
+            Self::None => EffectiveQrMode::None,
+        }
+    }
+}
+
+impl FromStr for QrMode {
+    type Err = AppError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
             "web" | "browser" => Ok(Self::Web),
             "terminal" | "tty" => Ok(Self::Terminal),
             "none" | "off" => Ok(Self::None),
             other => Err(AppError::Validation(format!(
-                "unsupported qr mode '{other}': expected web, terminal, or none"
+                "unsupported qr mode '{other}': expected auto, web, terminal, or none"
             ))),
         }
     }
+}
+
+fn has_non_empty_env(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| !raw.trim().is_empty())
+}
+
+/// Evaluates whether a graphical session is available from environment variables.
+///
+/// On Linux, requires a non-empty `DISPLAY` or `WAYLAND_DISPLAY`.
+/// On macOS and Windows, returns `true` unless `SSH_CONNECTION` or `SSH_TTY` is set.
+pub fn has_graphical_session_from_env(
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    ssh_connection: Option<&str>,
+    ssh_tty: Option<&str>,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (ssh_connection, ssh_tty);
+        has_non_empty_env(display) || has_non_empty_env(wayland_display)
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let _ = (display, wayland_display);
+        !has_non_empty_env(ssh_connection) && !has_non_empty_env(ssh_tty)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (ssh_connection, ssh_tty);
+        has_non_empty_env(display) || has_non_empty_env(wayland_display)
+    }
+}
+
+/// Detects whether the current process has a graphical desktop session.
+pub fn has_graphical_session() -> bool {
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let ssh_connection = std::env::var("SSH_CONNECTION").ok();
+    let ssh_tty = std::env::var("SSH_TTY").ok();
+    has_graphical_session_from_env(
+        display.as_deref(),
+        wayland_display.as_deref(),
+        ssh_connection.as_deref(),
+        ssh_tty.as_deref(),
+    )
 }
 
 /// Functional categories of MCP tools that can be selectively enabled.
@@ -201,6 +284,7 @@ pub struct AppConfig {
     pub auto_reject_calls: bool,
     pub dedup_window_secs: Option<u64>,
     pub stealth_presence: bool,
+    pub auto_relink_on_logout: Option<bool>,
     pub toolsets: String,
     pub enable_http_mcp: bool,
 }
@@ -270,6 +354,7 @@ impl Default for AppConfig {
             auto_reject_calls: false,
             dedup_window_secs: None,
             stealth_presence: true,
+            auto_relink_on_logout: None,
             toolsets: "default".to_string(),
             enable_http_mcp: true,
         }
@@ -310,6 +395,7 @@ impl fmt::Debug for AppConfig {
             .field("auto_reject_calls", &self.auto_reject_calls)
             .field("dedup_window_secs", &self.dedup_window_secs)
             .field("stealth_presence", &self.stealth_presence)
+            .field("auto_relink_on_logout", &self.auto_relink_on_logout)
             .field("toolsets", &self.toolsets)
             .field("enable_http_mcp", &self.enable_http_mcp)
             .finish()

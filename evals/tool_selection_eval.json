@@ -74,5 +74,7 @@
   {"id": 73, "lang": "es", "query": "etiquetar chat y asignar etiqueta business", "expected": "set_chat_labels"},
   {"id": 74, "lang": "es", "query": "programar mensaje para enviar mas tarde", "expected": "schedule_message"},
   {"id": 75, "lang": "en", "query": "activate emergency kill switch to pause sends", "expected": "set_outbound_kill_switch"},
-  {"id": 76, "lang": "es", "query": "enviar sticker con audio o sonido al chat", "expected": "send_sticker"}
+  {"id": 76, "lang": "es", "query": "enviar sticker con audio o sonido al chat", "expected": "send_sticker"},
+  {"id": 77, "lang": "en", "query": "check if a contact is online or last seen", "expected": "check_presence"},
+  {"id": 78, "lang": "es", "query": "ver si esta en linea o ultima vez conectado", "expected": "check_presence"}
 ]

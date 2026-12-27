@@ -49,6 +49,7 @@ impl WhatsAppGateway for TestGateway {
                 last_error: None,
                 remediation_hint: None,
                 uptime_seconds: 1,
+                stealth_presence: None,
             },
             store: StoreStats::default(),
             update_status: None,
@@ -492,6 +493,7 @@ fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
         "get_business_collections",
         "get_business_order",
         "check_numbers",
+        "check_presence",
         "relink_session",
         "check_update",
         "apply_update",
@@ -576,7 +578,7 @@ fn exposes_all_registered_tools_and_annotations_and_respects_filters() {
         "mcp-stdio".to_string(),
         dir.path().to_path_buf(),
     );
-    assert_eq!(all_srv.active_tools().len(), 86);
+    assert_eq!(all_srv.active_tools().len(), 87);
     assert!(
         all_srv
             .active_tools()

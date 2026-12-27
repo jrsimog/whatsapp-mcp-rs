@@ -3,7 +3,7 @@
 Zero-dependency npm wrapper for the official `whatsapp-mcp-rs` native Rust binary: a high-performance WhatsApp daemon and Model Context Protocol (MCP) server (`2026-07-28`).
 
 - **6.1 MB private RAM**, **5.70 ms MCP cold start**, local **SQLite WAL + FTS5** accent-folded search, and transparent `LID <-> PN` conversation unification
-- **87 bilingual MCP tools** across modular toolsets (`lean`, `default`, `groups`, `contacts`, `business`, `automation`, `all`) plus URI resource templates, live subscriptions, completions, and prompts
+- **88 bilingual MCP tools** across modular toolsets (`lean`, `default`, `groups`, `contacts`, `business`, `automation`, `all`) plus URI resource templates, live subscriptions, completions, and prompts
 - **Layered defense-in-depth & `100/100` `pactox` contract grade**: random-nonce prompt-injection fencing, pure-Rust Office/PDF/EPUB/Publisher document extraction, cross-chat reply-quote isolation, zero-oracle PBKDF2 restricted chat locker, runtime outbound kill-switch, anti-ban daily/per-minute rate caps with circuit breaker, scoped `--read-only-api-token`, `AES-256-GCM` encrypted `.wmv` vaults, and continuous MCP contract auditing via [`pactox`](https://github.com/jrsimog/pactox)
 
 ## Usage
@@ -34,4 +34,5 @@ On install (or first run), this wrapper downloads the pinned release archive mat
 
 - Repository: https://github.com/jrsimog/whatsapp-mcp-rs
 - Documentation: https://jrsimog.github.io/whatsapp-mcp-rs/
+- Support: https://ko-fi.com/jrsimog · https://paypal.me/jrsimog
 - License: MIT
