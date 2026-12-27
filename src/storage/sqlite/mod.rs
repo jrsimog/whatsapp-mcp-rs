@@ -4,12 +4,15 @@
 mod chats;
 mod contacts_lid;
 mod extras;
+mod intelligence;
 mod messages;
+mod outbox;
 mod schema;
+pub mod search;
 mod session_inspector;
 mod types;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -18,6 +21,8 @@ use rusqlite::{Connection, OpenFlags};
 use crate::domain::security::{enforce_private_dir, enforce_private_file};
 use crate::error::{AppError, AppResult};
 
+pub use crate::domain::text::{normalize_for_search, truncate_content_around_query};
+pub use outbox::EnqueueScheduledMessage;
 pub use types::{
     ChatStatePatch, StoredEvent, StoredPoll, StoredPollVote, UpsertChat, UpsertContact,
     UpsertMessage, VaultChatRow, VaultContactRow, VaultLidRow, VaultMessageRow, VaultPayload,
@@ -31,6 +36,7 @@ pub struct SqliteMessageStore {
     writer: Arc<Mutex<Connection>>,
     readers: Arc<Vec<Mutex<Connection>>>,
     next_reader: Arc<AtomicUsize>,
+    store_dir: Option<PathBuf>,
 }
 
 impl SqliteMessageStore {
@@ -41,7 +47,7 @@ impl SqliteMessageStore {
             enforce_private_dir(parent)?;
         }
 
-        let writer = Connection::open(path)?;
+        let mut writer = Connection::open(path)?;
         writer.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -53,15 +59,28 @@ impl SqliteMessageStore {
             "#,
         )?;
 
-        Self::init_schema(&writer)?;
+        Self::init_schema(&mut writer)?;
         enforce_private_file(path)?;
 
+        let store_dir = if path.as_os_str() == ":memory:" {
+            None
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        };
         let readers = Self::open_reader_pool(path);
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
             readers: Arc::new(readers),
             next_reader: Arc::new(AtomicUsize::new(0)),
+            store_dir,
         })
+    }
+
+    /// Returns the parent directory owning this SQLite store when backed by a filesystem path.
+    pub fn store_dir(&self) -> Option<&Path> {
+        self.store_dir.as_deref()
     }
 
     fn open_reader_pool(path: &Path) -> Vec<Mutex<Connection>> {

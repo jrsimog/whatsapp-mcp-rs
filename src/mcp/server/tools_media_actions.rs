@@ -1,7 +1,9 @@
+//! Media download and message mutation MCP tools.
+
+mod download;
+
 use std::time::Instant;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use rmcp::{
     ErrorData as McpError,
     handler::server::wrapper::Parameters,
@@ -15,7 +17,8 @@ use super::args::{
 };
 use super::{WhatsAppMcpServer, json_ok, to_mcp_err};
 use crate::domain::jid::normalize_recipient;
-use crate::domain::security::PendingSendAction;
+use crate::domain::security::{PendingSendAction, protect_untrusted_content};
+use download::{DownloadFlags, build_download_blocks};
 
 #[tool_router(router = media_actions_router, vis = "pub(super)")]
 impl WhatsAppMcpServer {
@@ -32,10 +35,6 @@ impl WhatsAppMcpServer {
         &self,
         Parameters(args): Parameters<DownloadMediaArgs>,
     ) -> Result<CallToolResult, McpError> {
-        use crate::domain::media_inspector::{MediaInspectOptions, inspect_local_media};
-        use crate::domain::security::protect_untrusted_content;
-
-        const MAX_INLINE_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
         let start = Instant::now();
         let target = args.chat_jid.clone();
         let include_locked = self.locked_chats_unlocked().await;
@@ -43,22 +42,19 @@ impl WhatsAppMcpServer {
             self.check_chat_read(&args.chat_jid)?;
             self.ensure_chat_visible(&args.chat_jid, include_locked)?;
             let _ = normalize_recipient(&args.chat_jid).map_err(to_mcp_err)?;
-            let want_transcribe = args.transcribe.unwrap_or(false);
-            let want_inline_image = args.inline_image.unwrap_or(false);
-            let want_extract_text = args.extract_text.unwrap_or(false);
-            let want_inline_audio = args.inline_audio.unwrap_or(false);
+            let flags = DownloadFlags::from_args(&args);
             let mut out = self
                 .gateway
-                .download_media(&args.message_id, &args.chat_jid, want_transcribe)
+                .download_media(&args.message_id, &args.chat_jid, flags.transcribe)
                 .await
                 .map_err(to_mcp_err)?;
 
-            let raw_transcript_for_inspect = out.transcript.clone();
+            let raw_transcript = out.transcript.clone();
             let mut security_report = None;
             if self.security.scrub_inbound
-                && let Some(ref raw_transcript) = raw_transcript_for_inspect
+                && let Some(ref raw) = raw_transcript
             {
-                let protected = protect_untrusted_content("audio_transcript", raw_transcript, true);
+                let protected = protect_untrusted_content("audio_transcript", raw, true);
                 out.transcript = Some(protected.wrapped_text);
                 security_report = Some(protected.report);
             }
@@ -66,95 +62,21 @@ impl WhatsAppMcpServer {
             let mut payload = serde_json::to_value(&out).map_err(|e| {
                 McpError::internal_error(format!("failed serializing response: {e}"), None)
             })?;
-            let mut blocks: Vec<ContentBlock> = Vec::new();
-            let mut handled_inline = false;
-
-            if (want_extract_text || want_inline_audio || want_inline_image || want_transcribe)
-                && let Some(ref path_str) = out.file_path
-            {
-                let media_root = self.store_dir.join("media");
-                let raw_path = std::path::Path::new(path_str);
-                let opts = MediaInspectOptions {
-                    extract_text: want_extract_text,
-                    inline_visuals: want_inline_image,
-                    inline_audio: want_inline_audio,
-                    transcribe: want_transcribe,
-                    max_pages: args.max_pages,
-                    max_frames: args.max_frames,
-                };
-                if media_root.exists()
-                    && let Ok(inspected) = inspect_local_media(
-                        &self.store_dir,
-                        &media_root,
-                        raw_path,
-                        out.mime_type.as_deref(),
-                        raw_transcript_for_inspect.as_deref(),
-                        &opts,
-                    )
-                    .await
-                {
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert(
-                            "inspection".to_string(),
-                            serde_json::to_value(&inspected.summary).unwrap_or_default(),
-                        );
-                    }
-                    security_report = Some(inspected.summary.security);
-                    for visual in inspected.inline_visuals {
-                        blocks.push(ContentBlock::image(visual.base64_data, visual.mime_type));
-                    }
-                    if let Some(audio) = inspected.inline_audio {
-                        blocks.push(ContentBlock::audio(audio.base64_data, audio.mime_type));
-                    }
-                    handled_inline = true;
-                }
-            }
-
-            if !handled_inline
-                && want_inline_image
-                && let Some(ref path) = out.file_path
-            {
-                let mime = out
-                    .mime_type
-                    .as_deref()
-                    .map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase())
-                    .filter(|m| !m.is_empty())
-                    .or_else(|| {
-                        std::path::Path::new(path)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .and_then(|ext| match ext.to_ascii_lowercase().as_str() {
-                                "jpg" | "jpeg" => Some("image/jpeg".to_string()),
-                                "png" => Some("image/png".to_string()),
-                                "webp" => Some("image/webp".to_string()),
-                                "gif" => Some("image/gif".to_string()),
-                                _ => None,
-                            })
-                    })
-                    .unwrap_or_default();
-                if mime.starts_with("image/")
-                    && let Ok(meta) = tokio::fs::metadata(path).await
-                    && meta.len() <= MAX_INLINE_IMAGE_BYTES
-                    && let Ok(bytes) = tokio::fs::read(path).await
-                {
-                    blocks.push(ContentBlock::image(B64.encode(bytes), mime));
-                    security_report
-                        .get_or_insert_with(|| protect_untrusted_content("image", "", true).report);
-                }
-            }
-
-            if let Some(report) = security_report
-                && let Some(obj) = payload.as_object_mut()
-            {
-                obj.entry("security".to_string())
-                    .or_insert_with(|| serde_json::to_value(report).unwrap_or_default());
-            }
+            let mut blocks = build_download_blocks(
+                self,
+                &args,
+                flags,
+                &out,
+                raw_transcript.as_deref(),
+                &mut payload,
+                security_report,
+            )
+            .await?;
 
             let text = serde_json::to_string(&payload).map_err(|e| {
                 McpError::internal_error(format!("failed serializing response: {e}"), None)
             })?;
             blocks.insert(0, ContentBlock::text(text));
-
             Ok(CallToolResult::success(blocks))
         }
         .await;
@@ -261,16 +183,18 @@ impl WhatsAppMcpServer {
 
             if self.security.confirm_send {
                 let preview = format!("delete_message: {}", args.message_id);
-                let draft = self.pending_sends.stage(
-                    "delete_message",
-                    &norm,
-                    &preview,
-                    PendingSendAction::DeleteMessage {
-                        chat_jid: args.chat_jid,
-                        message_id: args.message_id,
-                        admin_sender_jid: args.admin_sender_jid,
-                    },
-                );
+                let draft = self
+                    .stage_draft(
+                        "delete_message",
+                        &norm,
+                        &preview,
+                        PendingSendAction::DeleteMessage {
+                            chat_jid: args.chat_jid,
+                            message_id: args.message_id,
+                            admin_sender_jid: args.admin_sender_jid,
+                        },
+                    )
+                    .await;
                 return json_ok(&draft);
             }
 
@@ -319,36 +243,37 @@ impl WhatsAppMcpServer {
 
             if self.security.confirm_send {
                 let preview = format!("forward {} -> {norm_target}", args.message_id);
-                let draft = self.pending_sends.stage(
-                    "forward_message",
-                    &norm_target,
-                    &preview,
-                    PendingSendAction::ForwardMessage {
-                        source_chat_jid: args.source_chat_jid,
-                        message_id: args.message_id,
-                        target_recipient: args.target_recipient,
-                    },
-                );
+                let draft = self
+                    .stage_draft(
+                        "forward_message",
+                        &norm_target,
+                        &preview,
+                        PendingSendAction::ForwardMessage {
+                            source_chat_jid: args.source_chat_jid,
+                            message_id: args.message_id,
+                            target_recipient: args.target_recipient,
+                        },
+                    )
+                    .await;
                 return json_ok(&draft);
             }
 
-            self.security
-                .check_outbound_rate_limit()
-                .map_err(to_mcp_err)?;
             let fwd_payload = format!("{}|{}", args.source_chat_jid, args.message_id);
             let in_flight = self
                 .security
                 .begin_outbound_mutation("forward_message", &args.target_recipient, &fwd_payload)
                 .map_err(to_mcp_err)?;
             let out = self
-                .gateway
-                .forward_message(
+                .dispatch_outbound_forward(
                     &args.source_chat_jid,
-                    &args.message_id,
                     &args.target_recipient,
+                    self.gateway.forward_message(
+                        &args.source_chat_jid,
+                        &args.message_id,
+                        &args.target_recipient,
+                    ),
                 )
-                .await
-                .map_err(to_mcp_err)?;
+                .await?;
             in_flight.mark_committed();
             json_ok(&out)
         }
@@ -389,6 +314,4 @@ impl WhatsAppMcpServer {
         .await;
         self.record_outcome("mark_read", start, Some(&target), true, res)
     }
-
-    // --- Block 2A: Chat & Message Organization ---
 }

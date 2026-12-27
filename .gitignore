@@ -5,3 +5,5 @@
 *.db-shm
 /store/
 .env
+__pycache__/
+*.py[cod]

@@ -41,6 +41,7 @@ fn sample_msg(
         file_sha256: None,
         file_enc_sha256: None,
         file_length: None,
+        sticker_audio: None,
     }
 }
 
@@ -907,5 +908,515 @@ fn read_own_lid_from_session_db_strips_device_suffix() {
     assert_eq!(
         SqliteMessageStore::read_own_pn_from_session_db(&sess_path).as_deref(),
         Some("56944423580@s.whatsapp.net")
+    );
+}
+
+#[test]
+fn persists_migrates_and_clears_sticker_audio_metadata() {
+    use whatsapp_mcp_rs::domain::models::StickerAudioMeta;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_messages.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chats (
+                jid TEXT PRIMARY KEY,
+                name TEXT,
+                is_group INTEGER NOT NULL DEFAULT 0,
+                last_message_time INTEGER,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT NOT NULL,
+                chat_jid TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                timestamp INTEGER NOT NULL,
+                is_from_me INTEGER NOT NULL DEFAULT 0,
+                media_type TEXT,
+                filename TEXT,
+                mime_type TEXT,
+                direct_path TEXT,
+                media_url TEXT,
+                media_key BLOB,
+                file_sha256 BLOB,
+                file_enc_sha256 BLOB,
+                file_length INTEGER,
+                PRIMARY KEY (id, chat_jid)
+            );",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteMessageStore::open(&db_path).unwrap();
+    let chat = "56944423580@s.whatsapp.net";
+    let mut msg = sample_msg("stk-aud-1", chat, chat, "[Audio Sticker]", 0, false);
+    msg.media_type = Some("sticker".to_string());
+    msg.mime_type = Some("image/webp".to_string());
+    msg.direct_path = Some("/v/stk".to_string());
+    msg.media_url = Some("https://mmg.whatsapp.net/stk".to_string());
+    msg.media_key = Some(vec![1u8; 32]);
+    msg.file_sha256 = Some(vec![2u8; 32]);
+    msg.file_enc_sha256 = Some(vec![3u8; 32]);
+    msg.file_length = Some(4096);
+    msg.sticker_audio = Some(Box::new(StickerAudioMeta {
+        url: Some("https://mmg.whatsapp.net/aud".to_string()),
+        direct_path: Some("/v/aud".to_string()),
+        media_key: Some(vec![4u8; 32]),
+        file_sha256: Some(vec![5u8; 32]),
+        file_enc_sha256: Some(vec![6u8; 32]),
+        file_length: Some(2048),
+        mime_type: Some("audio/ogg; codecs=opus".to_string()),
+        media_key_timestamp: Some(1_700_000_000),
+        seconds: Some(2),
+    }));
+    store.upsert_message(&msg).unwrap();
+
+    let fetched = store
+        .get_message_by_id_and_chat("stk-aud-1", chat)
+        .unwrap()
+        .expect("stored audio sticker");
+    assert!(fetched.has_sticker_audio);
+    assert_eq!(
+        fetched
+            .sticker_audio
+            .as_ref()
+            .and_then(|a| a.direct_path.as_deref()),
+        Some("/v/aud")
+    );
+    let json_out = serde_json::to_value(&fetched).unwrap();
+    assert_eq!(json_out["has_sticker_audio"], serde_json::json!(true));
+    assert!(json_out.get("sticker_audio").is_none());
+
+    store.mark_message_deleted(chat, "stk-aud-1").unwrap();
+    let deleted = store
+        .get_message_by_id_and_chat("stk-aud-1", chat)
+        .unwrap()
+        .expect("deleted row");
+    assert!(deleted.is_deleted);
+    assert!(!deleted.has_sticker_audio);
+    assert!(deleted.sticker_audio.is_none());
+}
+
+#[test]
+fn migrates_legacy_fts5_to_index_filenames_and_supports_bm25_or_prefix_name_and_media_filters() {
+    use whatsapp_mcp_rs::domain::models::MessageSortBy;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_fts.db");
+
+    {
+        let _ = SqliteMessageStore::open(&db_path).unwrap();
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch(
+                r#"
+                DROP TRIGGER IF EXISTS messages_ai;
+                DROP TRIGGER IF EXISTS messages_ad;
+                DROP TRIGGER IF EXISTS messages_au;
+                DROP TABLE IF EXISTS messages_fts;
+                CREATE VIRTUAL TABLE messages_fts USING fts5(
+                    content,
+                    content='messages',
+                    content_rowid='rowid',
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                INSERT INTO chats (jid, name, is_group, last_message_time, updated_at)
+                VALUES ('56911112222@s.whatsapp.net', 'Carolina Rojas', 0, 1700000100, 1700000100);
+                INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, mime_type)
+                VALUES ('legacy-doc-1', '56911112222@s.whatsapp.net', '56911112222@s.whatsapp.net', '[Document]', 1700000100, 0, 'document', 'Contrato_Arriendo_2026.pdf', 'application/pdf');
+                INSERT INTO messages_fts (rowid, content) VALUES (1, '[Document]');
+                "#,
+            )
+            .unwrap();
+    }
+
+    let store = SqliteMessageStore::open(&db_path).unwrap();
+    store
+        .upsert_contact(UpsertContact {
+            jid: "56911112222@s.whatsapp.net",
+            phone: "56911112222",
+            push_name: Some("Caro"),
+            full_name: Some("Carolina Rojas"),
+        })
+        .unwrap();
+
+    let by_filename_prefix = store
+        .list_messages(&MessageQuery {
+            query: Some("arriend".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_filename_prefix.len(), 1);
+    assert_eq!(by_filename_prefix[0].id, "legacy-doc-1");
+
+    let newer_weak = sample_msg(
+        "m-weak",
+        "56911112222@s.whatsapp.net",
+        "56911112222@s.whatsapp.net",
+        "Texto largo con una mención aislada de presupuesto al pasar en una charla.",
+        600,
+        true,
+    );
+    store.upsert_message(&newer_weak).unwrap();
+
+    let mut older_strong = sample_msg(
+        "m-strong",
+        "56911112222@s.whatsapp.net",
+        "56911112222@s.whatsapp.net",
+        "Presupuesto oficial aprobado: presupuesto Q1 y presupuesto Q2.",
+        60,
+        false,
+    );
+    older_strong.media_type = Some("document".to_string());
+    older_strong.filename = Some("Presupuesto_2026.xlsx".to_string());
+    older_strong.mime_type =
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string());
+    store.upsert_message(&older_strong).unwrap();
+
+    let recent_order = store
+        .list_messages(&MessageQuery {
+            query: Some("presupuest".to_string()),
+            sort_by: MessageSortBy::Recent,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(recent_order[0].id, "m-weak");
+
+    let bm25_order = store
+        .list_messages(&MessageQuery {
+            query: Some("presupuest".to_string()),
+            sort_by: MessageSortBy::Relevance,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(bm25_order[0].id, "m-strong");
+
+    let or_and_exclude = store
+        .list_messages(&MessageQuery {
+            query: Some("arriendo OR presupuesto -charla".to_string()),
+            chat_jid: Some("carolina rojas".to_string()),
+            from_me: Some(false),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(or_and_exclude.len(), 2);
+
+    let pdf_only = store
+        .list_messages(&MessageQuery {
+            media_type: Some("pdf".to_string()),
+            sender_phone_number: Some("Carolina".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(pdf_only.len(), 1);
+    assert_eq!(pdf_only[0].id, "legacy-doc-1");
+
+    store
+        .set_chat_locked("56911112222@s.whatsapp.net", true)
+        .unwrap();
+    let locked_by_name = store
+        .list_messages(&MessageQuery {
+            chat_jid: Some("Carolina Rojas".to_string()),
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(locked_by_name.is_empty());
+}
+
+/// Regression tests for FTS5 negation, leading exclusion, compound exclusion, and OR NOT precedence.
+#[test]
+fn fts5_search_handles_negation_and_or_not_precedence() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("fts_neg.db")).unwrap();
+    let chat = "56922223333@s.whatsapp.net";
+
+    store
+        .upsert_message(&sample_msg("n1", chat, chat, "spam factura", 10, false))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg("n2", chat, chat, "solo factura", 20, false))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg(
+            "n3",
+            chat,
+            chat,
+            "factura contrato_viejo",
+            30,
+            false,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg("n4", chat, chat, "factura nueva", 40, false))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg(
+            "n5",
+            chat,
+            chat,
+            "arriendo y charla",
+            50,
+            false,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg("n6", chat, chat, "arriendo limpio", 60, false))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg(
+            "n7",
+            chat,
+            chat,
+            "presupuesto limpio",
+            70,
+            false,
+        ))
+        .unwrap();
+
+    let leading_exclude = store
+        .list_messages(&MessageQuery {
+            query: Some("-spam factura".to_string()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    let leading_ids: Vec<&str> = leading_exclude.iter().map(|m| m.id.as_str()).collect();
+    assert!(
+        leading_ids.contains(&"n2"),
+        "expected 'solo factura' in leading exclude results: {leading_ids:?}"
+    );
+    assert!(
+        !leading_ids.contains(&"n1"),
+        "expected 'spam factura' excluded in leading exclude results: {leading_ids:?}"
+    );
+
+    let purely_negative = store
+        .list_messages(&MessageQuery {
+            query: Some("-spam".to_string()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        !purely_negative.iter().any(|m| m.id == "n1"),
+        "purely negative query must not return message containing 'spam'"
+    );
+
+    let compound_exclude = store
+        .list_messages(&MessageQuery {
+            query: Some("-contrato_viejo factura".to_string()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    let compound_ids: Vec<&str> = compound_exclude.iter().map(|m| m.id.as_str()).collect();
+    assert!(
+        !compound_ids.contains(&"n3"),
+        "compound exclusion must exclude 'factura contrato_viejo': {compound_ids:?}"
+    );
+    assert!(
+        compound_ids.contains(&"n4"),
+        "compound exclusion must keep 'factura nueva' without requiring 'viejo': {compound_ids:?}"
+    );
+
+    let precedence = store
+        .list_messages(&MessageQuery {
+            query: Some("arriendo OR presupuesto -charla".to_string()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    let prec_ids: Vec<&str> = precedence.iter().map(|m| m.id.as_str()).collect();
+    assert!(
+        !prec_ids.contains(&"n5"),
+        "OR NOT precedence must exclude 'arriendo y charla': {prec_ids:?}"
+    );
+    assert!(
+        prec_ids.contains(&"n6"),
+        "OR NOT precedence must include 'arriendo limpio': {prec_ids:?}"
+    );
+    assert!(
+        prec_ids.contains(&"n7"),
+        "OR NOT precedence must include 'presupuesto limpio': {prec_ids:?}"
+    );
+}
+
+/// Regression test ensuring FTS5 supports leading negated exact phrases combined with positive terms.
+#[test]
+fn fts5_handles_negated_exact_phrase_with_leading_minus() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("fts_neg_phrase.db")).unwrap();
+    let chat = "56933334444@s.whatsapp.net";
+
+    store
+        .upsert_message(&sample_msg(
+            "p1",
+            chat,
+            chat,
+            "borrador secreto factura",
+            10,
+            false,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg(
+            "p2",
+            chat,
+            chat,
+            "entrega final factura",
+            20,
+            false,
+        ))
+        .unwrap();
+
+    let rows = store
+        .list_messages(&MessageQuery {
+            query: Some("-\"borrador secreto\" factura".to_string()),
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
+    assert!(
+        ids.contains(&"p2"),
+        "expected 'entrega final factura' to be returned: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"p1"),
+        "expected 'borrador secreto factura' to be excluded: {ids:?}"
+    );
+}
+
+/// Regression test ensuring cancelled scheduled outbox rows are never overwritten by worker transitions.
+#[test]
+fn outbox_mark_sent_and_retry_never_overwrite_cancelled_row() {
+    use whatsapp_mcp_rs::storage::sqlite::EnqueueScheduledMessage;
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("outbox_cancel.db")).unwrap();
+
+    let row = store
+        .enqueue_scheduled_message(EnqueueScheduledMessage {
+            recipient: "56944445555@s.whatsapp.net",
+            recipient_name: Some("Peer"),
+            message: "scheduled payload",
+            reply_to_message_id: None,
+            mentions: &[],
+            send_at: Utc::now() + Duration::minutes(5),
+        })
+        .unwrap();
+
+    let cancelled = store.cancel_scheduled_message(&row.id).unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+
+    store
+        .mark_scheduled_sent(&row.id, Some("WA-SENT-999"))
+        .unwrap();
+    let after_sent = store.get_scheduled_message(&row.id).unwrap().unwrap();
+    assert_eq!(
+        after_sent.status, "cancelled",
+        "mark_scheduled_sent must not overwrite cancelled row"
+    );
+    assert!(
+        after_sent.sent_message_id.is_none(),
+        "mark_scheduled_sent must not populate sent_message_id on cancelled row"
+    );
+
+    store
+        .mark_scheduled_retry_or_failed(&row.id, "network timeout", 3, 10)
+        .unwrap();
+    let after_retry = store.get_scheduled_message(&row.id).unwrap().unwrap();
+    assert_eq!(
+        after_retry.status, "cancelled",
+        "mark_scheduled_retry_or_failed must not overwrite cancelled row"
+    );
+    assert!(
+        after_retry.sent_message_id.is_none(),
+        "mark_scheduled_retry_or_failed must not populate sent_message_id on cancelled row"
+    );
+}
+
+/// Regression test ensuring relevance ordering with include_locked=false is invariant to locked-chat corpus frequency.
+#[test]
+fn restricted_relevance_search_order_is_invariant_to_locked_chat_messages() {
+    use whatsapp_mcp_rs::domain::models::MessageSortBy;
+
+    let dir = TempDir::new().unwrap();
+    let store = SqliteMessageStore::open(&dir.path().join("fts_idf_oracle.db")).unwrap();
+    let visible_jid = "56955556666@s.whatsapp.net";
+    let locked_jid = "56955557777@s.whatsapp.net";
+
+    store
+        .upsert_message(&sample_msg(
+            "m_alpha",
+            visible_jid,
+            visible_jid,
+            "alpha",
+            100,
+            false,
+        ))
+        .unwrap();
+    store
+        .upsert_message(&sample_msg(
+            "m_beta",
+            visible_jid,
+            visible_jid,
+            "beta",
+            200,
+            false,
+        ))
+        .unwrap();
+
+    let before_ids: Vec<String> = store
+        .list_messages(&MessageQuery {
+            query: Some("alpha OR beta".to_string()),
+            sort_by: MessageSortBy::Relevance,
+            include_locked: false,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(before_ids.len(), 2);
+
+    store.set_chat_locked(locked_jid, true).unwrap();
+    for i in 0..20 {
+        store
+            .upsert_message(&sample_msg(
+                &format!("m_locked_{i}"),
+                locked_jid,
+                locked_jid,
+                "beta",
+                300 + i,
+                false,
+            ))
+            .unwrap();
+    }
+
+    let after_ids: Vec<String> = store
+        .list_messages(&MessageQuery {
+            query: Some("alpha OR beta".to_string()),
+            sort_by: MessageSortBy::Relevance,
+            include_locked: false,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        after_ids, before_ids,
+        "locked-chat messages must not shift relevance ordering for visible search results"
     );
 }

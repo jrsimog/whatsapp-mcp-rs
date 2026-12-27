@@ -3,16 +3,9 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::{is_false, is_zero_u32};
 use crate::domain::protocol::HealthSnapshot;
 use crate::domain::updater::UpdateStatus;
-
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
 
 /// Stored emoji reaction on a WhatsApp message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +13,29 @@ pub struct ReactionRecord {
     pub sender: String,
     pub emoji: String,
     pub timestamp: DateTime<Utc>,
+}
+
+/// Encrypted CDN metadata for the companion audio clip embedded inside an audio sticker.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerAudioMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sha256: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_enc_sha256: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_key_timestamp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u32>,
 }
 
 /// Stored WhatsApp message metadata and decrypted text/caption content.
@@ -51,6 +67,8 @@ pub struct MessageRecord {
     pub is_forwarded: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_starred: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_sticker_audio: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<ReactionRecord>,
     #[serde(skip_serializing)]
@@ -65,6 +83,8 @@ pub struct MessageRecord {
     pub file_enc_sha256: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_length: Option<u64>,
+    #[serde(default, skip_serializing)]
+    pub sticker_audio: Option<Box<StickerAudioMeta>>,
 }
 
 /// Summary representation of a chat returned by `list_chats`, `get_chat`, etc.
@@ -123,6 +143,8 @@ pub struct DraftConfirmation {
     pub expires_in_seconds: u64,
     pub action: String,
     pub recipient: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_name: Option<String>,
     pub preview: String,
 }
 
@@ -134,6 +156,27 @@ pub struct MessageContext {
     pub after: Vec<MessageRecord>,
 }
 
+/// Sort order for `list_messages`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageSortBy {
+    /// Chronological descending order (`timestamp DESC`).
+    #[default]
+    Recent,
+    /// Best FTS5 BM25 match first (`bm25(messages_fts, 1.0, 2.0) ASC, timestamp DESC`).
+    Relevance,
+}
+
+impl MessageSortBy {
+    /// Parses `"recent"` (default) or `"relevance"` / `"bm25"` / `"score"` / `"rank"`.
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("relevance" | "bm25" | "score" | "rank") => Self::Relevance,
+            _ => Self::Recent,
+        }
+    }
+}
+
 /// Query criteria for `list_messages`.
 #[derive(Debug, Clone, Default)]
 pub struct MessageQuery {
@@ -142,6 +185,10 @@ pub struct MessageQuery {
     pub sender_phone_number: Option<String>,
     pub chat_jid: Option<String>,
     pub query: Option<String>,
+    pub media_type: Option<String>,
+    pub from_me: Option<bool>,
+    pub sort_by: MessageSortBy,
+    pub max_content_chars: Option<usize>,
     pub allowed_chats: Option<HashSet<String>>,
     pub include_locked: bool,
     pub starred_only: bool,
@@ -241,6 +288,24 @@ pub struct StoreStats {
     pub reactions: u64,
 }
 
+/// Live status of outbound anti-ban rate limiters, circuit breaker, and kill-switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundSafetyStatus {
+    pub kill_switch_enabled: bool,
+    pub circuit_breaker_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_cooldown_remaining_secs: Option<u64>,
+    pub consecutive_gateway_failures: u32,
+    pub sends_last_minute: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sends_per_minute: Option<u32>,
+    pub sends_last_24h: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sends_per_day: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_jitter_ms: Option<u64>,
+}
+
 /// Combined health payload returned by `/api/health` and the `get_health` MCP tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -248,6 +313,8 @@ pub struct HealthResponse {
     pub store: StoreStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_status: Option<UpdateStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_safety: Option<OutboundSafetyStatus>,
 }
 
 /// Outcome of sending a message, file, voice note, or forward.
@@ -268,7 +335,7 @@ pub struct ActionResult {
     pub id: Option<String>,
 }
 
-/// Outcome of downloading encrypted media for a message (with optional transcription).
+/// Outcome of downloading encrypted media for a message (with optional companion sticker audio and transcription).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadResult {
     pub success: bool,
@@ -276,143 +343,9 @@ pub struct DownloadResult {
     pub file_path: Option<String>,
     pub mime_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
-}
-
-/// Clean status/story update record filtered from `status@broadcast`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StatusUpdateRecord {
-    pub id: String,
-    pub sender: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sender_name: Option<String>,
-    pub content: String,
-    pub timestamp: DateTime<Utc>,
-    pub is_from_me: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub media_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mime_type: Option<String>,
-}
-
-/// Single option vote tally inside [`PollResults`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PollOptionSummary {
-    pub name: String,
-    pub vote_count: usize,
-    pub voters: Vec<String>,
-}
-
-/// Decrypted poll tally returned by `get_poll_results`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PollResults {
-    pub message_id: String,
-    pub chat_jid: String,
-    pub question: String,
-    pub options: Vec<PollOptionSummary>,
-    pub total_votes: usize,
-}
-
-/// Participant entry inside [`GroupDetails`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupParticipantInfo {
-    pub jid: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phone_number: Option<String>,
-    pub is_admin: bool,
-    pub is_super_admin: bool,
-}
-
-/// Full group metadata returned by `get_group_info`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupDetails {
-    pub jid: String,
-    pub subject: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    pub participant_count: usize,
-    pub participants: Vec<GroupParticipantInfo>,
-    pub is_locked: bool,
-    pub is_announce: bool,
-    pub ephemeral_expiration: u32,
-}
-
-/// Pending group join request returned by `get_group_membership_requests`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupMembershipRequestInfo {
-    pub jid: String,
-    pub timestamp: DateTime<Utc>,
-}
-
-/// Blocked contact entry from your own blocklist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlockedContactInfo {
-    pub jid: String,
-}
-
-/// Profile picture lookup outcome.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfilePictureInfo {
-    pub jid: String,
-    pub has_picture: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-}
-
-/// Subscribed WhatsApp Channel / Newsletter summary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewsletterSummary {
-    pub jid: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subscriber_count: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub invite_code: Option<String>,
-    pub muted: bool,
-}
-
-/// WhatsApp Business catalog/collections/order wrapper.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BusinessPayload {
-    pub jid: String,
-    pub kind: String,
-    pub data: serde_json::Value,
-}
-
-/// Registration status for a single phone/JID returned by `check_numbers` (`IsOnWhatsApp`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NumberCheckResult {
-    pub input: String,
-    pub jid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lid: Option<String>,
-    pub is_registered: bool,
-    pub is_business: bool,
-}
-
-/// Outcome of triggering an in-process session relink (`POST /api/auth/relink` / `relink_session`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelinkStatus {
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qr_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connected_jid: Option<String>,
-    pub message: String,
-}
-
-/// Structured two-layer prompt-injection security report attached to untrusted media/text extractions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UntrustedContentReport {
-    pub source_kind: String,
-    pub risk_level: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub injection_signals: Vec<String>,
-    pub nonce: String,
-    pub verification_required: bool,
-    pub warning: String,
 }

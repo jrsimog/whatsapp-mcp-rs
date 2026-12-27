@@ -3,6 +3,7 @@
 mod chats_messages;
 mod contacts_business;
 mod social_groups;
+mod v5_routes;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -30,7 +31,6 @@ use crate::error::AppError;
 
 pub fn mount_extended_routes(router: Router<ApiState>) -> Router<ApiState> {
     router
-        // Block 2A: Chat & Message organization
         .route("/api/chat/archive", post(handle_archive_chat))
         .route("/api/chat/pin", post(handle_pin_chat))
         .route("/api/chat/mute", post(handle_mute_chat))
@@ -40,16 +40,13 @@ pub fn mount_extended_routes(router: Router<ApiState>) -> Router<ApiState> {
         .route("/api/chat/delete", post(handle_delete_chat))
         .route("/api/message/star", post(handle_star_message))
         .route("/api/message/delete-for-me", post(handle_delete_for_me))
-        // Block 2B: Statuses
         .route("/api/status/text", post(handle_post_status_text))
         .route("/api/status/media", post(handle_post_status_media))
         .route("/api/status/revoke", post(handle_revoke_status))
-        // Block 2C: Polls & Events
         .route("/api/poll/vote", post(handle_vote_poll))
         .route("/api/poll/results", post(handle_poll_results))
         .route("/api/event/create", post(handle_create_event))
         .route("/api/event/respond", post(handle_respond_event))
-        // Block 3: Groups
         .route("/api/group/info", post(handle_group_info))
         .route("/api/group/create", post(handle_create_group))
         .route("/api/group/subject", post(handle_group_subject))
@@ -58,7 +55,6 @@ pub fn mount_extended_routes(router: Router<ApiState>) -> Router<ApiState> {
         .route("/api/group/invite-link", post(handle_group_invite_link))
         .route("/api/group/requests", post(handle_group_requests))
         .route("/api/group/leave", post(handle_leave_group))
-        // Block 3: Contacts, Blocking, Profile, Newsletters
         .route("/api/contact/save", post(handle_save_contact))
         .route("/api/contact/remove", post(handle_remove_contact))
         .route("/api/contacts/blocked", get(handle_list_blocked))
@@ -68,16 +64,42 @@ pub fn mount_extended_routes(router: Router<ApiState>) -> Router<ApiState> {
         .route("/api/profile/update", post(handle_update_profile))
         .route("/api/newsletters", get(handle_list_newsletters))
         .route("/api/newsletter/manage", post(handle_manage_newsletter))
-        // Block 3: Business
         .route("/api/business/catalog", post(handle_business_catalog))
         .route(
             "/api/business/collections",
             post(handle_business_collections),
         )
         .route("/api/business/order", post(handle_business_order))
-        // Rich messaging: locations & contact cards
         .route("/api/send-location", post(handle_send_location))
         .route("/api/send-contact", post(handle_send_contact))
+        .route(
+            "/api/security/kill-switch",
+            post(v5_routes::handle_kill_switch),
+        )
+        .route("/api/send-sticker", post(v5_routes::handle_send_sticker))
+        .route("/api/call/reject", post(v5_routes::handle_reject_call))
+        .route("/api/call/link", post(v5_routes::handle_create_call_link))
+        .route("/api/labels", get(v5_routes::handle_list_labels))
+        .route("/api/label/manage", post(v5_routes::handle_manage_label))
+        .route("/api/chat/labels", post(v5_routes::handle_set_chat_labels))
+        .route(
+            "/api/group/settings",
+            post(v5_routes::handle_group_settings),
+        )
+        .route(
+            "/api/group/requests/handle",
+            post(v5_routes::handle_group_requests_action),
+        )
+        .route("/api/group/join", post(v5_routes::handle_join_group))
+        .route("/api/communities", get(v5_routes::handle_list_communities))
+        .route(
+            "/api/community/manage",
+            post(v5_routes::handle_manage_community),
+        )
+        .route(
+            "/api/newsletter/messages",
+            post(v5_routes::handle_newsletter_messages),
+        )
 }
 
 pub(super) fn check_write_global(state: &ApiState) -> Result<(), ApiError> {

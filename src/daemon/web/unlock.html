@@ -25,30 +25,30 @@
     .badges { display: flex; flex-wrap: wrap; gap: 6px; }
     .badge { width: auto; margin: 0; padding: 6px 10px; border-radius: 999px; border: 1px solid #334155; background: #0f172a; color: #cbd5e1; font-size: 12px; font-weight: 600; cursor: pointer; transition: background .15s, border-color .15s, color .15s; }
     .badge:hover { border-color: #64748b; color: #f8fafc; }
+    .badge:focus-visible { outline: 2px solid #22c55e; outline-offset: 2px; }
     .badge.active { background: rgba(34, 197, 94, 0.16); border-color: #22c55e; color: #4ade80; }
     .custom-wrap { display: none; margin-top: 12px; padding: 14px 12px 10px; border-radius: 10px; border: 1px solid #1e293b; background: #0f172a; }
     .custom-wrap.visible { display: block; }
-    .slider-stage { position: relative; padding-top: 30px; }
+    .slider-stage { position: relative; padding-top: 26px; }
     .slider-bubble { position: absolute; top: 0; left: 0; transform: translateX(-50%); padding: 3px 8px; border-radius: 999px; background: #22c55e; color: #052e16; font-size: 11px; font-weight: 800; line-height: 1.25; white-space: nowrap; pointer-events: none; box-shadow: 0 4px 12px rgba(34, 197, 94, 0.35); }
     .slider-bubble::after { content: ""; position: absolute; left: 50%; top: 100%; transform: translateX(-50%); border: 5px solid transparent; border-top-color: #22c55e; }
-    .range-slider { -webkit-appearance: none; appearance: none; width: 100%; height: 8px; border-radius: 999px; background: linear-gradient(to right, #22c55e 0%, #22c55e var(--pct, 25%), #1e293b var(--pct, 25%), #1e293b 100%); outline: none; cursor: pointer; margin: 6px 0; }
-    .range-slider:focus-visible { box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.45); }
-    .range-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 22px; height: 22px; border-radius: 50%; background: #4ade80; border: 3px solid #052e16; box-shadow: 0 0 0 2px #22c55e, 0 4px 10px rgba(0, 0, 0, .45); cursor: grab; transition: transform .12s; }
+    .range-slider { --slider-track-size: 0.5rem; --slider-thumb-size: 1.375rem; --slider-track-radius: 999px; --slider-track-color: #334155; --slider-fill-color: #22c55e; --slider-progress: 8.82%; -webkit-appearance: none; appearance: none; inline-size: 100%; block-size: 2.25rem; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; cursor: pointer; }
+    .range-slider:focus-visible { outline: 2px solid var(--slider-fill-color); outline-offset: 4px; border-radius: 6px; }
+    .range-slider::-webkit-slider-runnable-track { block-size: var(--slider-track-size); border: 0; border-radius: var(--slider-track-radius); background: linear-gradient(to right, var(--slider-fill-color) 0%, var(--slider-fill-color) var(--slider-progress), var(--slider-track-color) var(--slider-progress), var(--slider-track-color) 100%); }
+    .range-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; inline-size: var(--slider-thumb-size); block-size: var(--slider-thumb-size); margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2); border-radius: 50%; background: #4ade80; border: 3px solid #052e16; box-shadow: 0 0 0 2px #22c55e, 0 4px 10px rgba(0, 0, 0, .45); cursor: grab; transition: transform .12s; }
     .range-slider::-webkit-slider-thumb:active { cursor: grabbing; transform: scale(1.08); }
-    .range-slider::-moz-range-thumb { width: 22px; height: 22px; border-radius: 50%; background: #4ade80; border: 3px solid #052e16; box-shadow: 0 0 0 2px #22c55e, 0 4px 10px rgba(0, 0, 0, .45); cursor: grab; box-sizing: border-box; }
-    .range-slider::-moz-range-track { height: 8px; border-radius: 999px; background: transparent; }
-    .slider-scale { display: flex; justify-content: space-between; font-size: 11px; color: #64748b; margin-top: 2px; }
+    .range-slider::-moz-range-track { block-size: var(--slider-track-size); border: 0; border-radius: var(--slider-track-radius); background: var(--slider-track-color); }
+    .range-slider::-moz-range-progress { block-size: var(--slider-track-size); border-radius: var(--slider-track-radius); background: var(--slider-fill-color); }
+    .range-slider::-moz-range-thumb { inline-size: var(--slider-thumb-size); block-size: var(--slider-thumb-size); border-radius: 50%; background: #4ade80; border: 3px solid #052e16; box-shadow: 0 0 0 2px #22c55e, 0 4px 10px rgba(0, 0, 0, .45); cursor: grab; box-sizing: border-box; }
+    .slider-scale { display: flex; justify-content: space-between; font-size: 11px; color: #94a3b8; margin-top: 2px; }
     .code-input:disabled, .toggle-vis:disabled, .badge:disabled, .range-slider:disabled { opacity: .45; cursor: not-allowed; }
     .submit-btn { width: 100%; margin-top: 16px; padding: 10px; border-radius: 8px; border: 0; background: #22c55e; color: #052e16; font-weight: 700; font-size: 14px; cursor: pointer; transition: opacity .15s; }
+    .submit-btn:focus-visible { outline: 2px solid #4ade80; outline-offset: 2px; }
     .submit-btn:disabled { opacity: .45; cursor: not-allowed; }
     .ok-banner { display: none; margin-top: 16px; padding: 12px; border-radius: 10px; background: rgba(34, 197, 94, 0.14); border: 1.5px solid #22c55e; text-align: center; color: #4ade80; }
     .ok-banner.visible { display: block; }
     .ok-banner-title { font-size: 20px; font-weight: 800; letter-spacing: 0.08em; line-height: 1.1; }
     .ok-banner-sub { font-size: 12px; color: #cbd5e1; margin-top: 4px; }
-    .expired-banner { display: none; margin-top: 8px; padding: 14px 12px; border-radius: 10px; background: rgba(248, 113, 113, 0.1); border: 1px solid #ef4444; text-align: center; }
-    .expired-banner.visible { display: block; }
-    .expired-title { font-size: 14px; font-weight: 700; color: #f87171; }
-    .expired-sub { font-size: 12.5px; color: #cbd5e1; margin-top: 6px; line-height: 1.4; }
     .msg { margin-top: 12px; font-size: 13px; min-height: 18px; }
     .err { color: #f87171; }
     .warn { color: #fbbf24; }
@@ -65,7 +65,7 @@
     <div id="f" role="group" aria-label="__GROUP_ARIA__">
       <label for="code">__CODE_LABEL__</label>
       <div class="code-wrap">
-        <input id="code" class="code-input masked" type="text" placeholder="__CODE_LABEL__" autocomplete="off" aria-autocomplete="none" autocapitalize="off" autocorrect="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" autofocus />
+        <input id="code" class="code-input masked" type="text" placeholder="__CODE_LABEL__" autocomplete="off" aria-autocomplete="none" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" autofocus />
         <button id="toggleVis" class="toggle-vis" type="button" aria-label="__SHOW_ARIA__" aria-pressed="false" title="__SHOW_TITLE__">
           <svg id="eyeOpen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
           <svg id="eyeClosed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none;"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
@@ -78,17 +78,18 @@
           <button type="button" class="badge" data-minutes="7" aria-pressed="false">7 min</button>
           <button type="button" class="badge" data-minutes="8" aria-pressed="false">8 min</button>
           <button type="button" class="badge" data-minutes="9" aria-pressed="false">9 min</button>
-          <button type="button" class="badge" data-custom="true" aria-pressed="false">__CUSTOM_LABEL__</button>
+          <button id="customBadge" type="button" class="badge" data-custom="true" aria-pressed="false" aria-controls="customWrap" aria-expanded="false">__CUSTOM_LABEL__</button>
         </div>
         <div id="customWrap" class="custom-wrap">
           <div class="slider-stage">
             <div id="ttlBubble" class="slider-bubble" aria-live="polite">6 min</div>
-            <input id="ttlMin" class="range-slider" type="range" min="3" max="15" step="1" value="6" aria-label="__SLIDER_ARIA__" />
+            <input id="ttlMin" class="range-slider" type="range" min="0" max="34" step="1" value="2" aria-label="__SLIDER_ARIA__" />
           </div>
           <div class="slider-scale">
             <span>3 min</span>
-            <span>9 min</span>
-            <span>15 min</span>
+            <span>1 h</span>
+            <span>12 h</span>
+            <span>24 h</span>
           </div>
         </div>
       </div>
@@ -98,14 +99,34 @@
       <div class="ok-banner-title">OK</div>
       <div id="okSub" class="ok-banner-sub"></div>
     </div>
-    <div id="expiredBanner" class="expired-banner" role="alert">
-      <div class="expired-title">__EXPIRED_TITLE__</div>
-      <div class="expired-sub">__EXPIRED_SUB__</div>
-    </div>
-    <div id="msg" class="msg"></div>
+    <div id="msg" class="msg" aria-live="polite"></div>
   </div>
   <script>
     const LANG = (document.documentElement.lang || (navigator.language || "en")).toLowerCase().startsWith("es") ? "es" : "en";
+    const CUSTOM_STOPS_MIN = [
+      3, 5, 6, 7, 8, 9, 10, 15, 20, 30, 45,
+      60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660, 720,
+      780, 840, 900, 960, 1020, 1080, 1140, 1200, 1260, 1320, 1380, 1440
+    ];
+
+    function formatDurationShort(mins) {
+      if (mins >= 60 && mins % 60 === 0) {
+        return (mins / 60) + " h";
+      }
+      return mins + " min";
+    }
+
+    function formatDurationAria(mins) {
+      if (mins >= 60 && mins % 60 === 0) {
+        const hrs = mins / 60;
+        if (LANG === "es") {
+          return hrs === 1 ? "1 hora" : (hrs + " horas");
+        }
+        return hrs === 1 ? "1 hour" : (hrs + " hours");
+      }
+      return LANG === "es" ? (mins + " minutos") : (mins + " minutes");
+    }
+
     const T = LANG === "es" ? {
       showAria: "Mostrar código secreto",
       hideAria: "Ocultar código secreto",
@@ -116,10 +137,10 @@
       lockoutMsg: (s) => "Demasiados intentos fallidos. Espera " + s + "s para volver a intentar.",
       retryReady: "Ya puedes volver a intentar.",
       enterCode: "Ingresa tu código secreto.",
-      invalidRange: "Ingresa una duración entre 3 y 15 minutos.",
+      invalidRange: "Ingresa una duración entre 3 minutos y 24 horas.",
       verifying: "Verificando...",
-      okClosing: (m) => "Desbloqueado por " + m + " min. Cerrando ventana...",
-      okCloseable: (m) => "Desbloqueado por " + m + " min. Puedes cerrar esta ventana.",
+      okClosing: (label) => "Desbloqueado por " + label + ". Cerrando ventana...",
+      okCloseable: (label) => "Desbloqueado por " + label + ". Puedes cerrar esta ventana.",
       wrongOne: "Código secreto incorrecto. Te queda 1 intento.",
       wrongMany: (n) => "Código secreto incorrecto. Te quedan " + n + " intentos.",
       wrongGeneric: "Código secreto incorrecto.",
@@ -134,17 +155,16 @@
       lockoutMsg: (s) => "Too many failed attempts. Wait " + s + "s before trying again.",
       retryReady: "You can try again now.",
       enterCode: "Enter your secret code.",
-      invalidRange: "Duration must be between 3 and 15 minutes.",
+      invalidRange: "Duration must be between 3 minutes and 24 hours.",
       verifying: "Verifying...",
-      okClosing: (m) => "Unlocked for " + m + " min. Closing window...",
-      okCloseable: (m) => "Unlocked for " + m + " min. You can close this window.",
+      okClosing: (label) => "Unlocked for " + label + ". Closing window...",
+      okCloseable: (label) => "Unlocked for " + label + ". You can close this window.",
       wrongOne: "Incorrect secret code. 1 attempt remaining.",
       wrongMany: (n) => "Incorrect secret code. " + n + " attempts remaining.",
       wrongGeneric: "Incorrect secret code.",
       netErr: "Local connection error."
     };
 
-    const formBox = document.getElementById("f");
     const input = document.getElementById("code");
     const toggleVis = document.getElementById("toggleVis");
     const eyeOpen = document.getElementById("eyeOpen");
@@ -153,8 +173,7 @@
     const msg = document.getElementById("msg");
     const okBanner = document.getElementById("okBanner");
     const okSub = document.getElementById("okSub");
-    const expiredBanner = document.getElementById("expiredBanner");
-    let unlockedDone = false;
+    const customBadge = document.getElementById("customBadge");
     const supportsTextSecurity = typeof CSS !== "undefined" && CSS.supports && CSS.supports("-webkit-text-security", "disc");
     let codeVisible = false;
     let secretBuffer = "";
@@ -233,6 +252,12 @@
       });
     }
 
+    input.addEventListener("input", () => {
+      input.removeAttribute("aria-invalid");
+      if (msg.classList.contains("err")) {
+        msg.textContent = "";
+      }
+    });
     input.addEventListener("copy", (e) => { if (!codeVisible) e.preventDefault(); });
     input.addEventListener("cut", (e) => { if (!codeVisible) e.preventDefault(); });
 
@@ -244,13 +269,36 @@
       setCodeVisible(!codeVisible);
       input.focus();
     });
+
+    const QUICK_MINUTES = [6, 7, 8, 9];
+    const INITIAL_MINUTES = Math.min(1440, Math.max(3, Math.round(Number(__INITIAL_MINUTES__) || 6)));
     const badges = Array.from(document.querySelectorAll(".badge"));
     const customWrap = document.getElementById("customWrap");
     const ttlMin = document.getElementById("ttlMin");
     const ttlBubble = document.getElementById("ttlBubble");
-    let selectedMinutes = 6;
+    let selectedMinutes = INITIAL_MINUTES;
     let isCustom = false;
+    let customDirty = false;
     let lockoutTimer = null;
+
+    function closestStopIndex(targetMin) {
+      let bestIdx = 0;
+      let bestDiff = Infinity;
+      for (let i = 0; i < CUSTOM_STOPS_MIN.length; i += 1) {
+        const diff = Math.abs(CUSTOM_STOPS_MIN[i] - targetMin);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    }
+
+    function currentSliderMinutes() {
+      const maxIdx = CUSTOM_STOPS_MIN.length - 1;
+      const idx = Math.min(maxIdx, Math.max(0, Number(ttlMin.value) || 0));
+      return CUSTOM_STOPS_MIN[idx];
+    }
 
     function setFormDisabled(disabled) {
       input.disabled = disabled;
@@ -259,22 +307,6 @@
       btn.disabled = disabled;
       badges.forEach((b) => { b.disabled = disabled; });
     }
-
-    function showExpiredState() {
-      if (unlockedDone) return;
-      if (lockoutTimer) {
-        clearInterval(lockoutTimer);
-        lockoutTimer = null;
-      }
-      clearSecretValue();
-      setCodeVisible(false);
-      setFormDisabled(true);
-      formBox.style.display = "none";
-      msg.textContent = "";
-      expiredBanner.classList.add("visible");
-    }
-
-    const expiryTimer = setTimeout(showExpiredState, __TOKEN_TTL_SECS__ * 1000);
 
     function startLockoutCountdown(seconds) {
       if (lockoutTimer) {
@@ -306,18 +338,50 @@
     }
 
     function syncSlider() {
-      const min = Number(ttlMin.min) || 3;
-      const max = Number(ttlMin.max) || 15;
-      const val = Math.min(max, Math.max(min, Number(ttlMin.value) || 6));
-      const ratio = (val - min) / (max - min);
+      const maxIdx = CUSTOM_STOPS_MIN.length - 1;
+      const idx = Math.min(maxIdx, Math.max(0, Number(ttlMin.value) || 0));
+      const mins = (isCustom && !customDirty) ? selectedMinutes : CUSTOM_STOPS_MIN[idx];
+      const ratio = maxIdx > 0 ? idx / maxIdx : 0;
       const pct = ratio * 100;
-      ttlMin.style.setProperty("--pct", pct.toFixed(2) + "%");
-      ttlBubble.textContent = val + " min";
+      ttlMin.style.setProperty("--slider-progress", pct.toFixed(2) + "%");
+      ttlMin.setAttribute("aria-valuetext", formatDurationAria(mins));
+      ttlBubble.textContent = formatDurationShort(mins);
       ttlBubble.style.left = "calc(" + pct.toFixed(2) + "% + " + (11 - ratio * 22).toFixed(2) + "px)";
     }
 
-    ttlMin.addEventListener("input", syncSlider);
-    syncSlider();
+    function applyInitialDuration(initialMin) {
+      const quickBadge = badges.find((b) => Number(b.dataset.minutes) === initialMin);
+      badges.forEach((b) => {
+        b.classList.remove("active");
+        b.setAttribute("aria-pressed", "false");
+      });
+      ttlMin.value = String(closestStopIndex(initialMin));
+      if (quickBadge) {
+        isCustom = false;
+        customDirty = false;
+        selectedMinutes = initialMin;
+        quickBadge.classList.add("active");
+        quickBadge.setAttribute("aria-pressed", "true");
+        customWrap.classList.remove("visible");
+        customBadge.setAttribute("aria-expanded", "false");
+      } else {
+        isCustom = true;
+        customDirty = false;
+        selectedMinutes = initialMin;
+        customBadge.classList.add("active");
+        customBadge.setAttribute("aria-pressed", "true");
+        customBadge.setAttribute("aria-expanded", "true");
+        customWrap.classList.add("visible");
+      }
+      syncSlider();
+    }
+
+    ttlMin.addEventListener("input", () => {
+      customDirty = true;
+      selectedMinutes = currentSliderMinutes();
+      syncSlider();
+    });
+    applyInitialDuration(INITIAL_MINUTES);
 
     badges.forEach((b) => {
       b.addEventListener("click", () => {
@@ -329,14 +393,20 @@
         b.setAttribute("aria-pressed", "true");
         if (b.dataset.custom === "true") {
           isCustom = true;
-          ttlMin.value = String(selectedMinutes);
+          ttlMin.value = String(closestStopIndex(selectedMinutes));
+          if (CUSTOM_STOPS_MIN.includes(selectedMinutes)) {
+            customDirty = true;
+          }
           syncSlider();
           customWrap.classList.add("visible");
+          customBadge.setAttribute("aria-expanded", "true");
           ttlMin.focus();
         } else {
           isCustom = false;
+          customDirty = false;
           selectedMinutes = Number(b.dataset.minutes) || 6;
           customWrap.classList.remove("visible");
+          customBadge.setAttribute("aria-expanded", "false");
         }
       });
     });
@@ -350,16 +420,18 @@
       if (!secret) {
         msg.className = "msg err";
         msg.textContent = T.enterCode;
+        input.setAttribute("aria-invalid", "true");
         input.focus();
         return;
       }
-      const minutes = isCustom ? Number(ttlMin.value) : selectedMinutes;
-      if (!Number.isInteger(minutes) || minutes < 3 || minutes > 15) {
+      const minutes = isCustom ? (customDirty ? currentSliderMinutes() : selectedMinutes) : selectedMinutes;
+      if (!Number.isInteger(minutes) || minutes < 3 || minutes > 1440) {
         msg.className = "msg err";
         msg.textContent = T.invalidRange;
         if (isCustom) ttlMin.focus();
         return;
       }
+      selectedMinutes = minutes;
       clearSecretValue();
       setCodeVisible(false);
       setFormDisabled(true);
@@ -373,40 +445,35 @@
         });
         const data = await res.json();
         if (res.ok && data.ok) {
-          unlockedDone = true;
-          clearTimeout(expiryTimer);
           setFormDisabled(true);
           btn.style.display = "none";
           const mins = Math.max(3, Math.round((data.expires_in_seconds || 360) / 60));
+          const label = formatDurationShort(mins);
           msg.textContent = "";
-          okSub.textContent = T.okClosing(mins);
+          okSub.textContent = T.okClosing(label);
           okBanner.classList.add("visible");
           setTimeout(() => {
             window.close();
-            okSub.textContent = T.okCloseable(mins);
+            okSub.textContent = T.okCloseable(label);
           }, 1400);
+        } else if (res.status === 429) {
+          startLockoutCountdown(data.retry_after_seconds || 60);
         } else {
           const rawErr = String(data.error || "");
-          if (data.expired || rawErr.toLowerCase().includes("expired unlock token")) {
-            clearTimeout(expiryTimer);
-            showExpiredState();
-          } else if (res.status === 429) {
-            startLockoutCountdown(data.retry_after_seconds || 60);
-          } else {
-            msg.className = "msg err";
-            if (rawErr.toLowerCase().includes("invalid secret code")) {
-              const rem = Number(data.remaining_attempts);
-              if (Number.isInteger(rem) && rem > 0) {
-                msg.textContent = rem === 1 ? T.wrongOne : T.wrongMany(rem);
-              } else {
-                msg.textContent = T.wrongGeneric;
-              }
+          msg.className = "msg err";
+          if (rawErr.toLowerCase().includes("invalid secret code")) {
+            const rem = Number(data.remaining_attempts);
+            if (Number.isInteger(rem) && rem > 0) {
+              msg.textContent = rem === 1 ? T.wrongOne : T.wrongMany(rem);
             } else {
-              msg.textContent = rawErr || T.wrongGeneric;
+              msg.textContent = T.wrongGeneric;
             }
-            setFormDisabled(false);
-            input.focus();
+          } else {
+            msg.textContent = rawErr || T.wrongGeneric;
           }
+          setFormDisabled(false);
+          input.setAttribute("aria-invalid", "true");
+          input.focus();
         }
       } catch (_) {
         msg.className = "msg err";
@@ -417,7 +484,7 @@
 
     btn.addEventListener("click", submitUnlock);
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
         submitUnlock();
       }

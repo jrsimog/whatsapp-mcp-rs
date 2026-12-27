@@ -1,0 +1,9 @@
+Self-hosted web fonts included in this directory are licensed under the SIL Open Font License 1.1 (OFL-1.1):
+
+1. Archivo Variable (wdth 62..125, wght 300..900)
+   Copyright (c) 2017 The Archivo Project Authors (Omni-Type)
+   License: SIL Open Font License 1.1 (https://openfontlicense.org)
+
+2. JetBrains Mono Variable (wght 400..700)
+   Copyright (c) 2020 JetBrains s.r.o.
+   License: SIL Open Font License 1.1 (https://openfontlicense.org)

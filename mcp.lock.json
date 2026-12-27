@@ -2,7 +2,7 @@
   "schema_version": "1",
   "server": {
     "name": "whatsapp-mcp-rs",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "protocol_version": "2025-11-25"
   },
   "tools": [
@@ -13,7 +13,7 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "confirm_restart": {
-            "description": "Must be explicitly set to true ONLY after the user confirms they want to restart and apply the staged update. When false, the currently running version stays untouched.",
+            "description": "Set true only after explicit user confirmation to swap the staged binary and restart.",
             "type": [
               "boolean",
               "null"
@@ -64,7 +64,7 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "background": {
-            "description": "When true (default), runs the check and download in the background and returns the current status immediately without blocking. Set false to wait for the check/stage result.",
+            "description": "Run release check and staging asynchronously (default true); set false to await completion.",
             "type": [
               "boolean",
               "null"
@@ -291,7 +291,7 @@
     },
     {
       "name": "discover_tools",
-      "description": "Discover the best WhatsApp MCP tool(s) across the full 68-tool catalog by natural-language intent (English or Spanish), including disabled toolset hints.",
+      "description": "Discover the best WhatsApp MCP tool(s) across the full 87-tool catalog by natural-language intent (English or Spanish), including disabled toolset hints.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
@@ -303,7 +303,7 @@
             ]
           },
           "limit": {
-            "description": "Maximum ranked tools to return (default 8, max 68).",
+            "description": "Maximum ranked tools to return (default 8, max 87).",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -316,7 +316,7 @@
             "type": "string"
           },
           "toolset": {
-            "description": "Optional toolset filter (`core`, `messaging`, `media`, `admin`, `groups`, `contacts`, `business`).",
+            "description": "Optional toolset filter (`core`, `messaging`, `media`, `admin`, `groups`, `contacts`, `business`, `automation`).",
             "type": [
               "string",
               "null"
@@ -346,28 +346,28 @@
             "type": "string"
           },
           "extract_text": {
-            "description": "If true and media is PDF, extract text locally (up to 10 pages, 64 KiB cap) wrapped in two-layer anti-injection defense.",
+            "description": "Extract document/PDF text locally (64 KiB cap) inside anti-injection fencing.",
             "type": [
               "boolean",
               "null"
             ]
           },
           "inline_audio": {
-            "description": "If true and media is audio or video (<= 5 MB), also return inline MCP audio content so multimodal AI models can verify spoken words directly.",
+            "description": "Return inline MCP audio block for audio/video <= 5 MB.",
             "type": [
               "boolean",
               "null"
             ]
           },
           "inline_image": {
-            "description": "If true, return inline MCP image content for images/stickers, rendered PDF pages (up to 3), or video keyframes (up to 3).",
+            "description": "Return inline MCP image blocks for images, stickers, PDF pages (<=3), or video keyframes (<=3).",
             "type": [
               "boolean",
               "null"
             ]
           },
           "max_frames": {
-            "description": "Maximum video keyframes to extract when `inline_image` is true (default 3, max 5).",
+            "description": "Max video keyframes when `inline_image` is true (default 3, max 5).",
             "format": "uint32",
             "minimum": 0,
             "type": [
@@ -376,7 +376,7 @@
             ]
           },
           "max_pages": {
-            "description": "Maximum PDF pages to extract/render (default 10 for text, 3 for page renders; capped).",
+            "description": "Max PDF pages to extract/render (default 10 text / 3 render).",
             "format": "uint32",
             "minimum": 0,
             "type": [
@@ -389,7 +389,7 @@
             "type": "string"
           },
           "transcribe": {
-            "description": "If true and media is audio or video, attempt local Whisper CLI transcription (protected by two-layer anti-injection defense).",
+            "description": "Transcribe audio/video locally via Whisper CLI inside anti-injection fencing.",
             "type": [
               "boolean",
               "null"
@@ -440,6 +440,59 @@
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": true
+      }
+    },
+    {
+      "name": "export_chat",
+      "description": "Export chronological messages from a WhatsApp chat in markdown, jsonl, or txt format.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "after": {
+            "description": "Optional ISO-8601 start timestamp.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "Optional ISO-8601 end timestamp.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chat_jid": {
+            "description": "Chat JID or phone number to export.",
+            "type": "string"
+          },
+          "format": {
+            "description": "Output format: `\"markdown\"` (default), `\"jsonl\"`, or `\"txt\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_messages": {
+            "description": "Max messages to include (default 200, max 5000).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
@@ -521,6 +574,38 @@
             "description": "Whether to include the latest message (default true).",
             "type": [
               "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "chat_jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_chat_analytics",
+      "description": "Compute local SQLite analytics for a chat: volume, reply latency, peak hours, and media breakdown.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "chat_jid": {
+            "description": "Chat JID or phone number to analyze.",
+            "type": "string"
+          },
+          "days": {
+            "description": "Optional lookback window in days (omit for all history).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -787,28 +872,28 @@
             ]
           },
           "include_archived": {
-            "description": "Whether to include archived chats (default true).",
+            "description": "Include archived chats (default true).",
             "type": [
               "boolean",
               "null"
             ]
           },
           "include_broadcasts": {
-            "description": "Whether to include broadcast/status feeds (`status@broadcast`) (default false).",
+            "description": "Include broadcast/status feeds (default false).",
             "type": [
               "boolean",
               "null"
             ]
           },
           "include_last_message": {
-            "description": "Whether to include the latest message in each chat (default true).",
+            "description": "Include latest message preview (default true).",
             "type": [
               "boolean",
               "null"
             ]
           },
           "limit": {
-            "description": "Maximum number of chats to return (default 20, max 200).",
+            "description": "Max chats to return (default 20, max 200).",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -817,14 +902,14 @@
             ]
           },
           "locked_only": {
-            "description": "Return only locked/hidden chats (requires an active unlock session; default false).",
+            "description": "Return only locked chats when unlocked (default false).",
             "type": [
               "boolean",
               "null"
             ]
           },
           "page": {
-            "description": "Zero-based page number (default 0).",
+            "description": "Zero-based page index (default 0).",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -833,7 +918,7 @@
             ]
           },
           "query": {
-            "description": "Optional filter by chat name or JID.",
+            "description": "Filter by chat name or JID.",
             "type": [
               "string",
               "null"
@@ -847,7 +932,7 @@
             ]
           },
           "unread_only": {
-            "description": "Return only chats with unread messages or marked as unread (default false).",
+            "description": "Return only unread chats (default false).",
             "type": [
               "boolean",
               "null"
@@ -879,33 +964,33 @@
     },
     {
       "name": "list_messages",
-      "description": "List or full-text search WhatsApp messages with optional date, sender, chat, reactions, and context filters.",
+      "description": "Search or list messages and attachment filenames by FTS5 query, contact/chat, media, or BM25 rank.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "after": {
-            "description": "Optional ISO-8601 timestamp; return messages strictly after this instant.",
+            "description": "ISO-8601 lower bound.",
             "type": [
               "string",
               "null"
             ]
           },
           "before": {
-            "description": "Optional ISO-8601 timestamp; return messages strictly before this instant.",
+            "description": "ISO-8601 upper bound.",
             "type": [
               "string",
               "null"
             ]
           },
           "chat_jid": {
-            "description": "Optional chat JID to filter messages by chat.",
+            "description": "Chat JID, phone, or name.",
             "type": [
               "string",
               "null"
             ]
           },
           "context_after": {
-            "description": "Number of messages after each match when include_context is true (default 1).",
+            "description": "Neighbors after match.",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -914,7 +999,7 @@
             ]
           },
           "context_before": {
-            "description": "Number of messages before each match when include_context is true (default 1).",
+            "description": "Neighbors before match.",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -922,15 +1007,22 @@
               "null"
             ]
           },
+          "from_me": {
+            "description": "Outbound (`true`) or inbound (`false`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "include_context": {
-            "description": "Whether to include neighboring context messages around matches (default false).",
+            "description": "Include neighboring messages.",
             "type": [
               "boolean",
               "null"
             ]
           },
           "limit": {
-            "description": "Maximum number of messages to return (default 20, max 200).",
+            "description": "Max results (default 20, max 200).",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -938,8 +1030,24 @@
               "null"
             ]
           },
+          "max_content_chars": {
+            "description": "Max chars per body snippet (min 40).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "media_type": {
+            "description": "Media filter (`any`, `text`, `image`, `video`, `audio`, `sticker`, `pdf`, `excel`, `word`, `md`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "page": {
-            "description": "Zero-based page number for pagination (default 0).",
+            "description": "Zero-based page.",
             "format": "uint",
             "minimum": 0,
             "type": [
@@ -948,21 +1056,28 @@
             ]
           },
           "query": {
-            "description": "Optional full-text search query powered by SQLite FTS5.",
+            "description": "FTS5 text/filename query (prefixes, `\"phrases\"`, `OR`, `-exclude`).",
             "type": [
               "string",
               "null"
             ]
           },
           "sender_phone_number": {
-            "description": "Optional phone number to filter messages by sender.",
+            "description": "Sender phone, JID, or name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sort_by": {
+            "description": "`\"recent\"` (default) or `\"relevance\"` (BM25).",
             "type": [
               "string",
               "null"
             ]
           },
           "starred_only": {
-            "description": "Return only starred messages (default false).",
+            "description": "Starred only.",
             "type": [
               "boolean",
               "null"
@@ -1013,6 +1128,53 @@
             "description": "Optional sender name, phone number, or JID substring filter.",
             "type": [
               "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_unanswered_chats",
+      "description": "List active WhatsApp threads awaiting your reply, ranked by longest wait time.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "direct_only": {
+            "description": "Return only 1:1 direct chats (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "include_archived": {
+            "description": "Include archived chats (default false).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Max conversations to return (default 20, max 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_wait_minutes": {
+            "description": "Minimum minutes since the latest inbound message (default 0).",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -1303,6 +1465,34 @@
       }
     },
     {
+      "name": "reject_call",
+      "description": "Reject an incoming WhatsApp voice or video call over pure-Rust VoIP signaling.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "call_id": {
+            "description": "Incoming call ID from `list_calls` or live webhook.",
+            "type": "string"
+          },
+          "caller_jid": {
+            "description": "Caller phone number or JID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "call_id",
+          "caller_jid"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
       "name": "relink_session",
       "description": "Trigger an in-process WhatsApp session relink (clears only session.db* while preserving messages.db and FTS5, then opens the local QR pairing window).",
       "inputSchema": {
@@ -1433,7 +1623,7 @@
     },
     {
       "name": "send_audio_message",
-      "description": "Send an audio file as a WhatsApp voice message (Ogg Opus PTT).",
+      "description": "Send an audio file as a WhatsApp voice message (Ogg Opus PTT), optionally quoting a message or as view_once.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
@@ -1444,6 +1634,20 @@
           "recipient": {
             "description": "Phone number (with country code) or full WhatsApp JID.",
             "type": "string"
+          },
+          "reply_to_message_id": {
+            "description": "Optional message ID to quote within the target chat.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "view_once": {
+            "description": "Wrap voice note as view-once ephemeral audio.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1501,10 +1705,17 @@
     },
     {
       "name": "send_file",
-      "description": "Send an image, video, audio, or document file (including PDF with proper MIME and filename) via WhatsApp.",
+      "description": "Send an image, video, audio, or document file (including uncompressed as_document or ephemeral view_once) via WhatsApp.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
+          "as_document": {
+            "description": "Send uncompressed as an original document attachment.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "caption": {
             "description": "Optional caption attached to documents, images, or videos.",
             "type": [
@@ -1524,6 +1735,13 @@
             "description": "Optional message ID to quote/reply to within the target chat.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "view_once": {
+            "description": "Wrap image or video as view-once ephemeral media.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -1691,6 +1909,48 @@
       }
     },
     {
+      "name": "send_sticker",
+      "description": "Send a static, animated, or audio WebP (.webp) sticker to a WhatsApp chat.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "audio_path": {
+            "description": "Optional local audio clip path (<= 1 MiB) for an audio sticker.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_path": {
+            "description": "Absolute path to a local `.webp` sticker file (<= 1 MiB).",
+            "type": "string"
+          },
+          "recipient": {
+            "description": "Recipient phone number or JID.",
+            "type": "string"
+          },
+          "reply_to_message_id": {
+            "description": "Optional message ID to quote within the target chat.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "recipient",
+          "media_path"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
       "name": "star_message",
       "description": "Star or unstar a specific WhatsApp message.",
       "inputSchema": {
@@ -1744,14 +2004,14 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "open_browser": {
-            "description": "Automatically open the local browser unlock window (default true).",
+            "description": "Open the local browser unlock window automatically (default true).",
             "type": [
               "boolean",
               "null"
             ]
           },
           "ttl_seconds": {
-            "description": "Duration in seconds to keep locked chats unlocked in memory (min 180 = 3 min, default 360 = 6 min, max 900 = 15 min).",
+            "description": "Seconds to keep locked chats unlocked in memory (180..=86400, default 360).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -1760,7 +2020,7 @@
             ]
           },
           "wait_seconds": {
-            "description": "Seconds to wait for the user to enter their secret code in the local browser window (default 60, max 180).",
+            "description": "Seconds to wait for browser code entry (default 60, max 180).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -1831,11 +2091,21 @@
     {
       "uri": "whatsapp://health",
       "name": "health",
-      "description": "Live protocol connection status, version, and SQLite counts.",
+      "description": "Live protocol connection status, version, outbound safety, and SQLite counts.",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "whatsapp://outbox/scheduled",
+      "name": "scheduled_outbox",
+      "description": "Pending and recent scheduled outbound messages persisted in SQLite.",
       "mimeType": "application/json"
     }
   ],
   "prompts": [
+    {
+      "name": "awaiting_replies",
+      "description": "Prioritize unanswered WhatsApp threads by wait duration and propose safe reply drafts."
+    },
     {
       "name": "chat_summary",
       "description": "Summarize recent activity, decisions, and open questions in a specific WhatsApp chat.",
@@ -1848,6 +2118,13 @@
       "description": "Read recent context from a WhatsApp chat and draft a concise reply without sending it.",
       "requiredArguments": [
         "chat_jid"
+      ]
+    },
+    {
+      "name": "group_briefing",
+      "description": "Produce an executive briefing of activity, decisions, and top contributors in a WhatsApp group.",
+      "requiredArguments": [
+        "group_jid"
       ]
     },
     {

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::domain::browser::BrowserChoice;
@@ -36,6 +37,7 @@ pub enum Toolset {
     Groups,
     Contacts,
     Business,
+    Automation,
 }
 
 impl Toolset {
@@ -47,9 +49,10 @@ impl Toolset {
             "admin" | "message_admin" => Ok(Self::Admin),
             "groups" | "group" => Ok(Self::Groups),
             "contacts" | "profile" | "social" => Ok(Self::Contacts),
-            "business" | "catalog" => Ok(Self::Business),
+            "business" | "catalog" | "labels" => Ok(Self::Business),
+            "automation" | "scheduler" | "outbox" => Ok(Self::Automation),
             other => Err(AppError::Validation(format!(
-                "unsupported toolset '{other}': expected default, all, core, messaging, media, admin, groups, contacts, or business"
+                "unsupported toolset '{other}': expected default, lean, all, core, messaging, media, admin, groups, contacts, business, or automation"
             ))),
         }
     }
@@ -96,12 +99,13 @@ impl ToolsetsFilter {
         }
     }
 
-    /// Enables every toolset including opt-in `groups`, `contacts`, and `business`.
+    /// Enables every toolset including opt-in `groups`, `contacts`, `business`, and `automation`.
     pub fn all() -> Self {
         let mut enabled = Self::default_enabled().enabled;
         enabled.insert(Toolset::Groups);
         enabled.insert(Toolset::Contacts);
         enabled.insert(Toolset::Business);
+        enabled.insert(Toolset::Automation);
         Self {
             enabled,
             lean_preset: false,
@@ -124,6 +128,7 @@ impl ToolsetsFilter {
             return Ok(Self::all());
         }
         let mut enabled = HashSet::new();
+        let mut lean_preset = false;
         for part in trimmed.split(',') {
             let p = part.trim();
             if p.is_empty() {
@@ -133,10 +138,13 @@ impl ToolsetsFilter {
                 return Ok(Self::all());
             }
             if p.eq_ignore_ascii_case("lean") || p.eq_ignore_ascii_case("compact") {
-                return Ok(Self::lean());
+                enabled.extend(Self::lean().enabled);
+                lean_preset = true;
+                continue;
             }
             if p.eq_ignore_ascii_case("default") {
                 enabled.extend(Self::default_enabled().enabled);
+                lean_preset = false;
                 continue;
             }
             enabled.insert(Toolset::parse_one(p)?);
@@ -148,7 +156,7 @@ impl ToolsetsFilter {
         }
         Ok(Self {
             enabled,
-            lean_preset: false,
+            lean_preset,
         })
     }
 
@@ -163,13 +171,14 @@ pub const DEFAULT_API_BIND: &str = "127.0.0.1:18785";
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:18785";
 
 /// Runtime configuration shared by daemon and MCP subcommands.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     pub store_dir: PathBuf,
     pub api_bind: String,
     pub api_url: String,
     pub strict_port: bool,
     pub api_token: Option<String>,
+    pub read_only_api_token: Option<String>,
     pub wa_version: Option<String>,
     pub pair_phone: Option<String>,
     pub device_name: String,
@@ -184,6 +193,12 @@ pub struct AppConfig {
     pub confirm_send: bool,
     pub scrub_inbound: bool,
     pub max_sends_per_minute: Option<u32>,
+    pub max_sends_per_day: Option<u32>,
+    pub kill_switch: bool,
+    pub send_jitter_ms: Option<u64>,
+    pub max_media_mb: Option<u64>,
+    pub media_retention_days: u32,
+    pub auto_reject_calls: bool,
     pub dedup_window_secs: Option<u64>,
     pub stealth_presence: bool,
     pub toolsets: String,
@@ -228,6 +243,7 @@ impl Default for AppConfig {
             api_url: DEFAULT_API_URL.to_string(),
             strict_port: false,
             api_token: None,
+            read_only_api_token: None,
             wa_version: None,
             pair_phone: None,
             device_name: crate::domain::protocol::resolve_device_name(
@@ -246,10 +262,86 @@ impl Default for AppConfig {
             confirm_send: false,
             scrub_inbound: true,
             max_sends_per_minute: None,
+            max_sends_per_day: None,
+            kill_switch: false,
+            send_jitter_ms: None,
+            max_media_mb: Some(crate::domain::security::DEFAULT_MAX_MEDIA_MB),
+            media_retention_days: 0,
+            auto_reject_calls: false,
             dedup_window_secs: None,
             stealth_presence: true,
             toolsets: "default".to_string(),
             enable_http_mcp: true,
         }
+    }
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("store_dir", &self.store_dir)
+            .field("api_bind", &self.api_bind)
+            .field("api_url", &self.api_url)
+            .field("strict_port", &self.strict_port)
+            .field("api_token", &self.api_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "read_only_api_token",
+                &self.read_only_api_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("wa_version", &self.wa_version)
+            .field("pair_phone", &self.pair_phone)
+            .field("device_name", &self.device_name)
+            .field("device_platform", &self.device_platform)
+            .field("qr_mode", &self.qr_mode)
+            .field("browser", &self.browser)
+            .field("browser_bin", &self.browser_bin)
+            .field("read_only", &self.read_only)
+            .field("allow_recipients", &self.allow_recipients)
+            .field("allow_chats", &self.allow_chats)
+            .field("send_dirs", &self.send_dirs)
+            .field("confirm_send", &self.confirm_send)
+            .field("scrub_inbound", &self.scrub_inbound)
+            .field("max_sends_per_minute", &self.max_sends_per_minute)
+            .field("max_sends_per_day", &self.max_sends_per_day)
+            .field("kill_switch", &self.kill_switch)
+            .field("send_jitter_ms", &self.send_jitter_ms)
+            .field("max_media_mb", &self.max_media_mb)
+            .field("media_retention_days", &self.media_retention_days)
+            .field("auto_reject_calls", &self.auto_reject_calls)
+            .field("dedup_window_secs", &self.dedup_window_secs)
+            .field("stealth_presence", &self.stealth_presence)
+            .field("toolsets", &self.toolsets)
+            .field("enable_http_mcp", &self.enable_http_mcp)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolsets_parse_combines_lean_with_additional_sets() {
+        let parsed = ToolsetsFilter::parse("lean,automation").unwrap();
+        assert!(parsed.is_lean());
+        assert!(parsed.includes(Toolset::Core));
+        assert!(parsed.includes(Toolset::Messaging));
+        assert!(parsed.includes(Toolset::Media));
+        assert!(parsed.includes(Toolset::Automation));
+        assert!(!parsed.includes(Toolset::Admin));
+        assert!(!parsed.includes(Toolset::Groups));
+    }
+
+    #[test]
+    fn app_config_debug_redacts_api_tokens() {
+        let cfg = AppConfig {
+            api_token: Some("secret-admin-tok".to_string()),
+            read_only_api_token: Some("secret-ro-tok".to_string()),
+            ..AppConfig::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("secret-admin-tok"));
+        assert!(!rendered.contains("secret-ro-tok"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }
