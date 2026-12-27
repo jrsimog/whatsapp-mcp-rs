@@ -142,3 +142,17 @@ whatsapp-mcp-rs daemon \
   --read-only-api-token "replace-with-observer-readonly-token" \
   --auto-reject-calls
 ```
+
+---
+
+## Subprocess Transparency
+
+No MCP tool accepts arbitrary shell commands, and `whatsapp-mcp-rs` never invokes `sh -c` or `cmd /c` with user-controlled input. All local process invocations are strictly hardcoded, fixed-argument helpers:
+
+| Component | Binary Invoked | Purpose & Safeguards |
+| :--- | :--- | :--- |
+| `packaging/npm` / `packaging/pypi` wrappers | `whatsapp-mcp-rs` (SHA-256 verified native binary) | Launches the compiled Rust binary directly via `spawnSync` / `subprocess` without a shell (`shell: false`). |
+| `domain::media_inspector` (optional) | `ffmpeg`, `ffprobe`, `whisper`, `pdftotext`, `pdftoppm` | Local-only media transcoding, keyframe extraction, transcription, and PDF rendering when installed; pure-Rust extractors handle all other 16 document formats in-process. |
+| `domain::browser` / `adapters::whatsapp_native` | Configured local browser, `notify-send` | Opens the loopback `/qr` or `/unlock` page and optional desktop notifications with fixed arguments. |
+| `cli::admin_cmd` | `stty` | Disables terminal echo only while reading the local chat-lock passphrase interactively. |
+| `domain::updater` | `tar`, `unzip`, `powershell` (Windows) | Unpacks release archives only after verifying the SHA-256 digest against `SHA256SUMS.txt` and never executes until explicit `apply_update(confirm_restart: true)`. |

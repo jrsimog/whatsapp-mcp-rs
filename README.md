@@ -170,7 +170,26 @@ whatsapp-mcp-rs doctor --store-dir ~/.config/whatsapp-mcp-rs/store
 
 ### 2. Connect Your MCP Client
 
-**Option A: `stdio` Transport via `npx` or local binary (zero-config `.api_url` autodiscovery)**
+**One-Click Install in VS Code**
+
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=flat-square&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect/mcp/install?name=whatsapp-mcp-rs&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22whatsapp-mcp-rs%22%2C%22mcp%22%5D%7D)
+[![Install in VS Code Insiders](https://img.shields.io/badge/VS_Code_Insiders-Install_Server-24bfa5?style=flat-square&logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=whatsapp-mcp-rs&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22whatsapp-mcp-rs%22%2C%22mcp%22%5D%7D)
+
+Or configure `.vscode/mcp.json` manually:
+
+```json
+{
+  "servers": {
+    "whatsapp-mcp-rs": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "whatsapp-mcp-rs", "mcp"]
+    }
+  }
+}
+```
+
+**Option A: `stdio` Transport for Claude Desktop, Claude Code, and Cursor (zero-config `.api_url` autodiscovery)**
 
 ```json
 {
