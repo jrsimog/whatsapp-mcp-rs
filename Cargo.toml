@@ -9,7 +9,7 @@ readme = "README.md"
 homepage = "https://jrsimog.github.io/whatsapp-mcp-rs/"
 repository = "https://github.com/jrsimog/whatsapp-mcp-rs"
 documentation = "https://jrsimog.github.io/whatsapp-mcp-rs/"
-keywords = ["mcp", "whatsapp", "model-context-protocol", "ai-agent", "sqlite"]
+keywords = ["mcp", "whatsapp", "mcp-server", "ai-agent", "sqlite"]
 categories = ["command-line-utilities", "network-programming", "authentication"]
 exclude = [
     ".ast-grep/",
